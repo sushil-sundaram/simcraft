@@ -81,6 +81,7 @@ pub(super) enum LoadKind {
     Fan,
     Package,
     PcbJoule,
+    LumpedPort,
 }
 
 impl LoadKind {
@@ -99,8 +100,8 @@ impl LoadKind {
         LoadKind::PointMass,
     ];
     pub(super) const THERMAL: [LoadKind; 7] = [LoadKind::Temperature, LoadKind::HeatFlux, LoadKind::Convection, LoadKind::Radiation, LoadKind::HeatGen, LoadKind::Package, LoadKind::PcbJoule];
-    pub(super) const ELECTRO: [LoadKind; 5] = [LoadKind::Voltage, LoadKind::Current, LoadKind::Coil, LoadKind::Magnet, LoadKind::Port];
     pub(super) const FLUID: [LoadKind; 8] = [LoadKind::Inlet, LoadKind::Outlet, LoadKind::Fan, LoadKind::Grille, LoadKind::Porous, LoadKind::Symmetry, LoadKind::MovingWall, LoadKind::Gravity];
+    pub(super) const ELECTRO: [LoadKind; 6] = [LoadKind::Voltage, LoadKind::Current, LoadKind::Coil, LoadKind::Magnet, LoadKind::Port, LoadKind::LumpedPort];
 
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -134,6 +135,7 @@ impl LoadKind {
             LoadKind::Fan => "Fan",
             LoadKind::Package => "Package 2R",
             LoadKind::PcbJoule => "Copper Loss",
+            LoadKind::LumpedPort => "Lumped Port",
         }
     }
     pub(super) fn title(self) -> &'static str {
@@ -171,6 +173,7 @@ impl LoadKind {
             LoadKind::Fan => "✇",
             LoadKind::Package => "▣",
             LoadKind::PcbJoule => "♨",
+            LoadKind::LumpedPort => "⏚",
         }
     }
     pub(super) fn sample(self) -> Load {
@@ -206,6 +209,7 @@ impl LoadKind {
             LoadKind::Fan => Load::Fan { faces: f, body: None, curve: vec![[0.0, 50.0], [60.0, 0.0]], direction: None, temperature: None },
             LoadKind::PcbJoule => Load::PcbJouleHeat { body: String::new(), from: String::new(), to: String::new(), current: 1.0, net: None },
             LoadKind::Package => Load::CompactPackage { body: String::new(), power: 1.0, theta_jc: 10.0, theta_jb: 20.0, board_side: "zmin".into() },
+            LoadKind::LumpedPort => Load::LumpedPort { from: [0.0; 3], to: [0.0; 3], impedance: 50.0, voltage: 1.0 },
         }
     }
     pub(super) fn color(self) -> Color32 {
@@ -217,7 +221,7 @@ impl LoadKind {
         Color32::from_rgb(c[0], c[1], c[2])
     }
     pub(super) fn needs_faces(self) -> bool {
-        !matches!(self, LoadKind::Gravity | LoadKind::HeatGen | LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension | LoadKind::Porous | LoadKind::Grille | LoadKind::Package | LoadKind::PcbJoule)
+        !matches!(self, LoadKind::Gravity | LoadKind::HeatGen | LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension | LoadKind::Porous | LoadKind::Grille | LoadKind::Package | LoadKind::PcbJoule | LoadKind::LumpedPort)
     }
     pub(super) fn needs_body(self) -> bool {
         matches!(self, LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension | LoadKind::Porous | LoadKind::Grille | LoadKind::Package | LoadKind::PcbJoule)
@@ -315,6 +319,10 @@ pub(super) struct Forms {
     pub pcb_from: String,
     pub pcb_to: String,
     pub pcb_amps: f64,
+    pub lp_from: [f64; 3],
+    pub lp_to: [f64; 3],
+    pub lp_z: f64,
+    pub lp_v: f64,
     pub remote_moment: [f64; 3],
     pub remote_rot: [(bool, f64); 3],
     pub remote_rigid: bool,
@@ -395,6 +403,10 @@ impl Default for Forms {
             pcb_from: String::new(),
             pcb_to: String::new(),
             pcb_amps: 1.0,
+            lp_from: [0.0; 3],
+            lp_to: [0.0, 0.0, 1.0],
+            lp_z: 50.0,
+            lp_v: 1.0,
             remote_moment: [0.0; 3],
             remote_rot: [(false, 0.0); 3],
             remote_rigid: false,
@@ -882,6 +894,7 @@ impl SimApp {
                 "busbar" => self.example_busbar(),
                 "coil" => self.example_coil(),
                 "microwave" => self.example_microwave(),
+                "dipole" => self.example_dipole(),
                 "heatsink_cht" => self.example_heatsink_cht(),
                 _ => self.example_cfd(),
             },
@@ -1072,6 +1085,17 @@ impl SimApp {
             ("set_analysis", json!({"type": "microwave_heating", "frequency_ghz": 2.45, "em_boundary": "pec", "end_time": 30, "time_steps": 30, "initial_temperature": 5})),
             ("set_mesh", json!({"element_size_mm": 1.6})),
             ("add_port", json!({"faces": ["Enclosure.xmin"], "power": 800, "polarization": "z", "profile": "te10"})),
+        ]);
+    }
+    fn example_dipole(&mut self) {
+        self.script(&[
+            ("new_model", json!({})),
+            ("add_box", json!({"name": "ArmA", "min": [-2.5, -2.5, -75], "size": [5, 5, 70], "material": "Copper C101"})),
+            ("add_box", json!({"name": "ArmB", "min": [-2.5, -2.5, 0], "size": [5, 5, 70], "material": "Copper C101"})),
+            ("add_enclosure", json!({"material": "Air", "min": [-152.5, -152.5, -225], "size": [305, 305, 445]})),
+            ("set_analysis", json!({"type": "broadband_em", "freq_min_ghz": 0.5, "freq_max_ghz": 1.5, "freq_steps": 201, "em_boundary": "open"})),
+            ("set_mesh", json!({"element_size_mm": 5})),
+            ("add_lumped_port", json!({"from": [-2.5, -2.5, -5], "to": [-2.5, -2.5, 0], "impedance": 73, "voltage": 1})),
         ]);
     }
     fn example_heatsink_cht(&mut self) {

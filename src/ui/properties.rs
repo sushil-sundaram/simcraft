@@ -174,6 +174,13 @@ fn load_to_draft(id: u32, load: &Load) -> LoadDraft {
             f.pcb_amps = *current;
             LoadKind::PcbJoule
         }
+        Load::LumpedPort { from, to, impedance, voltage } => {
+            f.lp_from = *from;
+            f.lp_to = *to;
+            f.lp_z = *impedance;
+            f.lp_v = *voltage;
+            LoadKind::LumpedPort
+        }
     };
     faces.shrink_to_fit();
     LoadDraft { id, kind, f, faces, body }
@@ -254,6 +261,7 @@ fn load_from_draft(k: LoadKind, f: &Forms, faces: Vec<String>, body: &str, is_ch
         LoadKind::Fan => Load::Fan { faces, body: (!body.is_empty()).then(|| body.to_string()), curve: parse_curve(&f.fan_curve), direction: None, temperature: None },
         LoadKind::PcbJoule => Load::PcbJouleHeat { body: body.to_string(), from: f.pcb_from.clone(), to: f.pcb_to.clone(), current: f.pcb_amps, net: None },
         LoadKind::Package => Load::CompactPackage { body: body.to_string(), power: f.pkg_power, theta_jc: f.pkg_jc, theta_jb: f.pkg_jb, board_side: f.pkg_side.clone() },
+        LoadKind::LumpedPort => Load::LumpedPort { from: f.lp_from, to: f.lp_to, impedance: f.lp_z, voltage: f.lp_v },
     }
 }
 
@@ -358,6 +366,7 @@ fn load_tool_args(k: LoadKind, f: &Forms, sel: &[String], body: &str, is_cht: bo
         }
         LoadKind::PcbJoule => ("add_pcb_copper_loss", json!({"body": body, "from": f.pcb_from, "to": f.pcb_to, "current": f.pcb_amps})),
         LoadKind::Package => ("add_compact_package", json!({"body": body, "power": f.pkg_power, "theta_jc": f.pkg_jc, "theta_jb": f.pkg_jb, "board_side": f.pkg_side})),
+        LoadKind::LumpedPort => ("add_lumped_port", json!({"from": f.lp_from, "to": f.lp_to, "impedance": f.lp_z, "voltage": f.lp_v})),
     }
 }
 
@@ -653,6 +662,21 @@ fn load_definition_ui(ui: &mut egui::Ui, p: &super::theme::Pal, units: UnitSyste
             if f.mass_offset {
                 xyz_scaled(ui, &format!("{id_salt}-pm"), &mut f.remote_pt, units.len_scale(), "", 0.5);
             }
+        }
+        LoadKind::LumpedPort => {
+            ui.label(RichText::new(format!("From ({}) — one conductor", units.len_suffix().trim())).small().color(p.weak));
+            xyz_scaled(ui, &format!("{id_salt}-lpa"), &mut f.lp_from, units.len_scale(), "", 0.5);
+            ui.label(RichText::new(format!("To ({}) — the other conductor, along one axis", units.len_suffix().trim())).small().color(p.weak));
+            xyz_scaled(ui, &format!("{id_salt}-lpb"), &mut f.lp_to, units.len_scale(), "", 0.5);
+            egui::Grid::new(format!("{id_salt}-lp")).num_columns(2).show(ui, |ui| {
+                ui.label("Impedance");
+                ui.add(egui::DragValue::new(&mut f.lp_z).speed(1.0).range(1e-3..=1e6).suffix(" Ω"));
+                ui.end_row();
+                ui.label("Source");
+                ui.add(egui::DragValue::new(&mut f.lp_v).speed(0.1).range(0.0..=1e6).suffix(" V"));
+                ui.end_row();
+            });
+            ui.label(RichText::new("0 V = passive matched termination. Broadband EM reports S-parameters, input impedance and VSWR.").small().color(p.weak));
         }
     }
 }
