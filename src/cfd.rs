@@ -44,6 +44,213 @@ enum Bc {
     Outlet(f64),
 }
 
+// ---------------------------------------------------------------- k-ω SST (Menter 2003)
+
+const SST_BSTAR: f64 = 0.09;
+const SST_A1: f64 = 0.31;
+// inner (k-ω) and outer (k-ε) constant sets: σk, σω, β, γ
+const SST_1: (f64, f64, f64, f64) = (0.85, 0.5, 0.075, 5.0 / 9.0);
+const SST_2: (f64, f64, f64, f64) = (1.0, 0.856, 0.0828, 0.44);
+
+/// k-ω SST state on the fluid cells.
+struct Sst {
+    k: Vec<f64>,
+    w: Vec<f64>,
+    k_old: Vec<f64>,
+    w_old: Vec<f64>,
+    k_in: f64,
+    w_in: f64,
+}
+
+/// One relaxed update of k and ω (Menter SST with automatic wall treatment: ω in wall cells from
+/// the viscous / log-layer blend, wall shear from Spalding's law), then ν_eff = ν + ν_t.
+#[allow(clippy::too_many_arguments)]
+fn sst_update(
+    sst: &mut Sst,
+    nb: &[[Bc; 6]],
+    uc: &[[f64; 3]],
+    uf: &[[f64; 6]],
+    wall_dist: &[f64],
+    nu: f64,
+    h: f64,
+    dt: Option<f64>,
+    ptr: &[usize],
+    adj: &[u32],
+    nu_eff: &mut [f64],
+    nu_wall: &mut [f64],
+) -> Result<usize> {
+    let nf = uc.len();
+    let (af, vol) = (h * h, h * h * h);
+    // velocity gradient ∂u_c/∂x_a from face values
+    let face_u = |i: usize, d: usize, c: usize| -> f64 {
+        let a = d / 2;
+        match nb[i][d] {
+            Bc::Fluid(j) => 0.5 * (uc[i][c] + uc[j][c]),
+            Bc::Wall => 0.0,
+            Bc::Moving(v) => if c == a { 0.0 } else { v[c] },
+            Bc::Slip => if c == a { 0.0 } else { uc[i][c] },
+            Bc::Inlet(v, _) => if c == a { if d % 2 == 1 { -v } else { v } } else { 0.0 },
+            Bc::Outlet(_) => uc[i][c],
+        }
+    };
+    let s2: Vec<f64> = (0..nf)
+        .into_par_iter()
+        .map(|i| {
+            let mut g = [[0.0; 3]; 3];
+            for c in 0..3 {
+                for a in 0..3 {
+                    g[c][a] = (face_u(i, 2 * a + 1, c) - face_u(i, 2 * a, c)) / h;
+                }
+            }
+            let mut ss = 0.0;
+            for c in 0..3 {
+                for a in 0..3 {
+                    let sij = 0.5 * (g[c][a] + g[a][c]);
+                    ss += 2.0 * sij * sij;
+                }
+            }
+            ss
+        })
+        .collect();
+    let grad = |phi: &[f64], inlet: f64| -> Vec<[f64; 3]> {
+        (0..nf)
+            .map(|i| {
+                let fv = |d: usize| match nb[i][d] {
+                    Bc::Fluid(j) => 0.5 * (phi[i] + phi[j]),
+                    Bc::Inlet(..) => inlet,
+                    _ => phi[i],
+                };
+                [(fv(1) - fv(0)) / h, (fv(3) - fv(2)) / h, (fv(5) - fv(4)) / h]
+            })
+            .collect()
+    };
+    let gk = grad(&sst.k, sst.k_in);
+    let gw = grad(&sst.w, sst.w_in);
+    // blending functions and eddy viscosity
+    let mut f1 = vec![0.0; nf];
+    let mut nut = vec![0.0; nf];
+    for i in 0..nf {
+        let (k, w, y) = (sst.k[i].max(1e-14), sst.w[i].max(1e-12), wall_dist[i].max(1e-9));
+        let kw = gk[i][0] * gw[i][0] + gk[i][1] * gw[i][1] + gk[i][2] * gw[i][2];
+        let cd = (2.0 * SST_2.1 / w * kw).max(1e-10);
+        let a = (k.sqrt() / (SST_BSTAR * w * y)).max(500.0 * nu / (y * y * w));
+        let arg1 = a.min(4.0 * SST_2.1 * k / (cd * y * y));
+        f1[i] = (arg1.powi(4)).tanh();
+        let arg2 = (2.0 * k.sqrt() / (SST_BSTAR * w * y)).max(500.0 * nu / (y * y * w));
+        let f2 = (arg2 * arg2).tanh();
+        nut[i] = SST_A1 * k / (SST_A1 * w).max(s2[i].sqrt() * f2);
+    }
+    // wall cells: ω from the viscous / log-law blend at the first cell centre (y = h/2); wall
+    // shear from Spalding's law (the same secant viscosity LVEL uses)
+    let mut w_fix: Vec<Option<f64>> = vec![None; nf];
+    let mut pk_wall: Vec<Option<f64>> = vec![None; nf];
+    for i in 0..nf {
+        if !(0..6).any(|d| matches!(nb[i][d], Bc::Wall | Bc::Moving(_))) {
+            continue;
+        }
+        let sp = (uc[i][0].powi(2) + uc[i][1].powi(2) + uc[i][2].powi(2)).sqrt();
+        let y = 0.5 * h;
+        let re = sp * y / nu;
+        let (_, secant) = lvel_law(re);
+        nu_wall[i] = nu * secant;
+        let up = (re / secant).max(1e-12).sqrt();
+        let utau = if re > 1e-9 { sp / up } else { 0.0 };
+        let w_vis = 6.0 * nu / (SST_1.2 * y * y);
+        let w_log = utau / (SST_BSTAR.sqrt() * KAPPA * y);
+        w_fix[i] = Some((w_vis * w_vis + w_log * w_log).sqrt());
+        // wall-function production u_τ³/(κy) (the half-cell velocity difference to the wall
+        // badly overestimates the log-layer shear)
+        pk_wall[i] = Some(utau.powi(3) / (KAPPA * y));
+    }
+    let blend = |f: f64, a: f64, b: f64| f * a + (1.0 - f) * b;
+    let alpha = 0.7;
+    let mut its = 0;
+    for eq in 0..2 {
+        let mut val = vec![0.0f64; adj.len()];
+        let mut b = vec![0.0f64; nf];
+        let phi = if eq == 0 { sst.k.clone() } else { sst.w.clone() };
+        let inlet = if eq == 0 { sst.k_in } else { sst.w_in };
+        for i in 0..nf {
+            let row = &adj[ptr[i]..ptr[i + 1]];
+            let di = ptr[i] + row.binary_search(&(i as u32)).unwrap();
+            let sig_i = if eq == 0 { blend(f1[i], SST_1.0, SST_2.0) } else { blend(f1[i], SST_1.1, SST_2.1) };
+            for d in 0..6 {
+                let out = if d % 2 == 1 { 1.0 } else { -1.0 };
+                let fl = uf[i][d] * out * af;
+                match nb[i][d] {
+                    Bc::Fluid(j) => {
+                        let sig_j = if eq == 0 { blend(f1[j], SST_1.0, SST_2.0) } else { blend(f1[j], SST_1.1, SST_2.1) };
+                        let gam = nu + 0.5 * (sig_i * nut[i] + sig_j * nut[j]);
+                        let dd = gam * af / h;
+                        // upwind convection plus the full diffusion (bounded k, ω)
+                        let anb = (-fl).max(0.0) + dd;
+                        val[di] += anb + fl;
+                        val[ptr[i] + row.binary_search(&(j as u32)).unwrap()] -= anb;
+                    }
+                    Bc::Inlet(..) => {
+                        let dd = (nu + sig_i * nut[i]) * af / (h / 2.0);
+                        let anb = (-fl).max(dd - fl / 2.0).max(0.0);
+                        val[di] += anb + fl;
+                        b[i] += anb * inlet;
+                    }
+                    Bc::Outlet(_) => val[di] += fl.max(0.0),
+                    _ => {}
+                }
+            }
+            let (k, w) = (sst.k[i].max(1e-14), sst.w[i].max(1e-12));
+            let pk = pk_wall[i].unwrap_or_else(|| (nut[i] * s2[i]).min(10.0 * SST_BSTAR * k * w));
+            if eq == 0 {
+                b[i] += pk * vol;
+                val[di] += SST_BSTAR * w * vol;
+            } else {
+                let gam = blend(f1[i], SST_1.3, SST_2.3);
+                let beta = blend(f1[i], SST_1.2, SST_2.2);
+                b[i] += gam * pk / nut[i].max(1e-14) * vol;
+                val[di] += beta * w * vol;
+                let cd = 2.0 * (1.0 - f1[i]) * SST_2.1 / w * (gk[i][0] * gw[i][0] + gk[i][1] * gw[i][1] + gk[i][2] * gw[i][2]);
+                if cd > 0.0 {
+                    b[i] += cd * vol;
+                } else {
+                    val[di] += -cd / w * vol;
+                }
+            }
+            if let Some(dt) = dt {
+                let old = if eq == 0 { sst.k_old[i] } else { sst.w_old[i] };
+                val[di] += vol / dt;
+                b[i] += vol / dt * old;
+            }
+            let ap = val[di].max(1e-300) / alpha;
+            b[i] += (1.0 - alpha) * ap * phi[i];
+            val[di] = ap;
+            if eq == 1
+                && let Some(wf) = w_fix[i] {
+                    val[di] += 1e30;
+                    b[i] += 1e30 * wf;
+                }
+        }
+        let mut x = phi.clone();
+        its += bicgstab_reduce(ptr, adj, &val, &b, &mut x, 0.1, 50)?;
+        for v in x.iter_mut() {
+            *v = if v.is_finite() { *v } else { 0.0 };
+        }
+        if eq == 0 {
+            sst.k = x.into_iter().map(|v| v.max(1e-14)).collect();
+        } else {
+            let wmin = 1e-6 * sst.w_in.max(1e-6);
+            sst.w = x.into_iter().map(|v| v.max(wmin)).collect();
+        }
+    }
+    for i in 0..nf {
+        let (k, w) = (sst.k[i], sst.w[i]);
+        let y = wall_dist[i].max(1e-9);
+        let arg2 = (2.0 * k.sqrt() / (SST_BSTAR * w * y)).max(500.0 * nu / (y * y * w));
+        let f2 = (arg2 * arg2).tanh();
+        let nt = SST_A1 * k / (SST_A1 * w).max(s2[i].sqrt() * f2);
+        nu_eff[i] = nu + nt.clamp(0.0, 1e5 * nu);
+    }
+    Ok(its)
+}
+
 /// Fan curve: static pressure [Pa] against flow [m³/h], falling.
 #[derive(Clone, Debug)]
 pub struct FanCurve {
@@ -326,11 +533,25 @@ fn h_rad(eps: f64, t: f64, ta: f64) -> f64 {
 pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Result<()> {
     let st = &model.analysis;
     let energy = st.kind == AnalysisType::ConjugateHeatTransfer;
-    let lvel = match st.turbulence.as_str() {
-        "laminar" => false,
-        "lvel" => true,
-        t => bail!("turbulence must be laminar or lvel, not '{t}'"),
+    let (lvel, sst_on) = match st.turbulence.as_str() {
+        "laminar" => (false, false),
+        "lvel" => (true, false),
+        "sst" => (false, true),
+        t => bail!("turbulence must be laminar, lvel or sst, not '{t}'"),
     };
+    if sst_on && st.cfd_scheme == "projection" {
+        bail!("k-ω SST runs with the SIMPLE scheme: set cfd_scheme to auto or simple");
+    }
+    let turbulent = lvel || sst_on;
+    let transient = st.flow_time == "transient";
+    let nsteps = st.time_steps.max(1);
+    let dt = if transient { st.end_time / nsteps as f64 } else { f64::INFINITY };
+    if transient && !(st.end_time > 0.0) {
+        bail!("transient CFD needs an end time > 0 s");
+    }
+    if transient && st.cfd_scheme == "projection" {
+        bail!("transient CFD uses implicit SIMPLE time stepping: set cfd_scheme to auto or simple");
+    }
     let h = mesh.h * 1e-3;
     let [nx, ny, nz] = mesh.dims;
     let ncell = nx * ny * nz;
@@ -573,7 +794,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         let c = mesh.elem_cell[e];
         [(c[0] as f64 + 0.5) * h, (c[1] as f64 + 0.5) * h, (c[2] as f64 + 0.5) * h]
     };
-    let wall_dist: Vec<f64> = if lvel {
+    let wall_dist: Vec<f64> = if turbulent {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
         let mut best = vec![f64::INFINITY; nf];
@@ -773,6 +994,8 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         }
     };
     let mut temp = vec![t_ref; ne];
+    // transient state: previous-step cell / face velocities and temperatures
+    let mut t_old = temp.clone();
     // CSR pattern for the energy matrix (all cells)
     let (eptr, ecol) = {
         let mut eptr = vec![0usize];
@@ -797,11 +1020,74 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     // conductivity of a cell (fluid: + turbulent part)
     let k_of = |e: usize, nu_eff: &[f64]| -> [f64; 3] {
         let i = fidx[e];
-        if i != usize::MAX { [fluid_k + if lvel { rcp * (nu_eff[i] - nu).max(0.0) / PR_T } else { 0.0 }; 3] } else { elem_k[e] }
+        if i != usize::MAX { [fluid_k + if turbulent { rcp * (nu_eff[i] - nu).max(0.0) / PR_T } else { 0.0 }; 3] } else { elem_k[e] }
     };
 
     // ---------------------------------------------------------------- iteration state
     let mut uf = vec![[0.0f64; 6]; nf];
+    let mut u_old = vec![[0.0f64; 3]; nf];
+    let mut u_old2 = vec![[0.0f64; 3]; nf];
+    let mut uf_n = vec![[0.0f64; 6]; nf];
+    let mut uf_n2 = vec![[0.0f64; 6]; nf];
+    let (mut step, mut inner) = (0usize, 0usize);
+    let (mut tavg_uc, mut tavg_p, mut tavg_t, mut tavg_n) = (vec![[0.0f64; 3]; nf], vec![0.0f64; nf], vec![0.0f64; ne], 0usize);
+    let mut force_hist: Vec<(f64, [f64; 3])> = Vec::new();
+    let frame_stride = (nsteps / 50).max(1);
+    let mut inner_total = 0usize;
+    // net force on the solid parts [N]: pressure + wall shear
+    let solid_force = |p: &[f64], uc: &[[f64; 3]], nu_wall: &[f64]| -> [f64; 3] {
+        let mut force = [0.0f64; 3];
+        for i in 0..nf {
+            for d in 0..6 {
+                if !matches!(nb[i][d], Bc::Wall | Bc::Moving(_)) {
+                    continue;
+                }
+                if neighbour(fluid_elems[i], d).is_none() {
+                    continue; // enclosure wall, not a part
+                }
+                let ax = d / 2;
+                let sgn = if d % 2 == 1 { 1.0 } else { -1.0 };
+                force[ax] += p[i] * h * h * sgn;
+                for comp in 0..3 {
+                    if comp != ax {
+                        force[comp] += rho * nu_wall[i] * h * h * uc[i][comp] / (h / 2.0);
+                    }
+                }
+            }
+        }
+        force
+    };
+    // fluid-cell values averaged to the mesh nodes
+    let fluid_nodes = |vals: &dyn Fn(usize) -> f64| -> Vec<f64> {
+        let nn = mesh.nodes.len();
+        let (mut acc, mut cnt) = (vec![0.0; nn], vec![0u32; nn]);
+        for (i, &e) in fluid_elems.iter().enumerate() {
+            let v = vals(i);
+            for &n in &mesh.elems[e] {
+                acc[n as usize] += v;
+                cnt[n as usize] += 1;
+            }
+        }
+        acc.iter().zip(&cnt).map(|(a, &c)| if c > 0 { a / c as f64 } else { 0.0 }).collect()
+    };
+    // cell temperatures to nodes (solid cells win at interfaces)
+    let temp_nodes = |temp: &[f64]| -> Vec<f64> {
+        let nn = mesh.nodes.len();
+        let (mut ts, mut cs, mut tf, mut cf) = (vec![0.0; nn], vec![0u32; nn], vec![0.0; nn], vec![0u32; nn]);
+        for (e, en) in mesh.elems.iter().enumerate() {
+            for &n in en {
+                let n = n as usize;
+                if fidx[e] == usize::MAX {
+                    ts[n] += temp[e];
+                    cs[n] += 1;
+                } else {
+                    tf[n] += temp[e];
+                    cf[n] += 1;
+                }
+            }
+        }
+        (0..nn).map(|n| if cs[n] > 0 { ts[n] / cs[n] as f64 } else if cf[n] > 0 { tf[n] / cf[n] as f64 } else { t_ref }).collect()
+    };
     let mut uc = vec![[0.0f64; 3]; nf];
     let mut p = vec![0.0f64; nf];
     let mut ustar = vec![[0.0f64; 3]; nf];
@@ -851,9 +1137,29 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     };
 
     // energy assembly + solve with the current face velocities
-    let solve_energy = |uf: &[[f64; 6]], nu_eff: &[f64], nu_wall: &[f64], temp: &mut Vec<f64>, reduce: Option<f64>| -> Result<usize> {
+    // heat capacity per cell divided by the time step [W/K] (transient energy)
+    let cap_dt: Vec<f64> = if transient {
+        (0..ne)
+            .map(|e| {
+                let rc = if fidx[e] != usize::MAX { rcp } else {
+                    let m = &mesh.materials[mesh.elem_mat[e] as usize];
+                    m.density * m.specific_heat
+                };
+                rc * h * h * h / dt
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let solve_energy = |uf: &[[f64; 6]], nu_eff: &[f64], nu_wall: &[f64], temp: &mut Vec<f64>, reduce: Option<f64>, t_old: Option<&[f64]>| -> Result<usize> {
         let mut val = vec![0.0f64; ecol.len()];
         let mut b = vec![0.0f64; ne];
+        if let Some(to) = t_old {
+            for e in 0..ne {
+                val[eptr[e] + ecol[eptr[e]..eptr[e + 1]].binary_search(&(e as u32)).unwrap()] += cap_dt[e];
+                b[e] += cap_dt[e] * to[e];
+            }
+        }
         let kc: Vec<[f64; 3]> = (0..ne).map(|e| k_of(e, nu_eff)).collect();
         let kw: Vec<[f64; 3]> = (0..ne).map(|e| k_of(e, nu_wall)).collect();
         for e in 0..ne {
@@ -956,12 +1262,29 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     let mut simple_iters = 0usize;
     let mut mom_total = 0usize;
     let mut fallback_note: Option<String> = None;
+    // k-ω SST: inlet turbulence 1 % intensity, length scale 7 % of the middle domain extent (a
+    // quasi-2D slab one cell thick must not set the eddy size)
+    let mut turb_total = 0usize;
+    let mut sst: Option<Sst> = sst_on.then(|| {
+        let k_in = (1.5 * (0.01 * uref).powi(2)).max(1e-10);
+        let mut ext = [nx, ny, nz];
+        ext.sort_unstable();
+        let l = 0.07 * ext[1] as f64 * h;
+        let w_in = k_in.sqrt() / (SST_BSTAR.powf(0.25) * l.max(1e-6));
+        Sst { k: vec![k_in; nf], w: vec![w_in; nf], k_old: vec![k_in; nf], w_old: vec![w_in; nf], k_in, w_in }
+    });
+    if let Some(s0) = &sst {
+        for v in nu_eff.iter_mut() {
+            *v = nu + (s0.k_in / s0.w_in).min(1e3 * nu);
+        }
+    }
     if scheme != "projection" {
         // classic SIMPLE relaxation (Patankar): robust for cavities, buoyancy and LVEL alike
         let (alpha, alpha_p) = (0.7f64, 0.3f64);
         let af = h * h;
         let vol = h * h * h;
-        let budget = if scheme == "simple" || has_fans { max_it } else { max_it.min(2500) };
+        let inner_max = st.inner_iterations.clamp(3, 500);
+        let budget = if transient { nsteps * inner_max + 10 } else if scheme == "simple" || has_fans { max_it } else { max_it.min(2500) };
         let mut stalled = false;
         let dpos: Vec<usize> = (0..nf).map(|i| ptr[i] + adj[ptr[i]..ptr[i + 1]].binary_search(&(i as u32)).unwrap()).collect();
         let npos: Vec<[usize; 6]> = (0..nf)
@@ -1030,6 +1353,8 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         let mut last_pcg = 0usize;
         for it in 1..=budget {
             simple_iters = it;
+            inner += 1;
+            inner_total += 1;
             let umax = uc.par_iter().map(|u| u[0].abs().max(u[1].abs()).max(u[2].abs())).reduce(|| 0.0, f64::max);
             let uscale = umax.max(uref).max(1e-9);
             if lvel {
@@ -1039,8 +1364,12 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                     *w = nu * lvel_law(sp * 0.5 * h / nu).1;
                 });
             }
+            if let Some(st_) = sst.as_mut()
+                && it > 1 {
+                    turb_total += sst_update(st_, &nb, &uc, &uf, &wall_dist, nu, h, transient.then_some(dt), &ptr, &adj, &mut nu_eff, &mut nu_wall)?;
+                }
             if buoyant {
-                bicg_total += solve_energy(&uf, &nu_eff, &nu_wall, &mut temp, Some(0.1))?;
+                bicg_total += solve_energy(&uf, &nu_eff, &nu_wall, &mut temp, Some(0.1), transient.then_some(&t_old[..]))?;
                 let tr = temp.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - temp.iter().cloned().fold(f64::INFINITY, f64::min);
                 t_change_s = temp.iter().zip(&last_energy_t).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) / tr.max(1e-6);
                 last_energy_t.clone_from(&temp);
@@ -1058,9 +1387,31 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                     match nb[i][d] {
                         Bc::Fluid(j) => {
                             let dd = 0.5 * (nu_eff[i] + nu_eff[j]) * af / h;
-                            let anb = (-f).max(dd - f / 2.0).max(0.0);
+                            // |Pe| ≤ 2: central (hybrid); above: upwind convection *with* the physical
+                            // diffusion (Patankar's hybrid would drop it), corrected below to a
+                            // bounded second-order face value
+                            let anb = if f.abs() > 2.0 * dd { (-f).max(0.0) + dd } else { (-f).max(dd - f / 2.0).max(0.0) };
                             val[dpos[i]] += anb + f;
                             val[npos[i][d]] -= anb;
+                            // deferred correction: van Leer-limited linear upwind
+                            if f.abs() > 2.0 * dd {
+                                let (up, dn, dir) = if f > 0.0 { (i, j, d ^ 1) } else { (j, i, d) };
+                                let uu = match nb[up][dir] {
+                                    Bc::Fluid(k) => Some(k),
+                                    _ => None,
+                                };
+                                if let Some(uu) = uu {
+                                    for comp in 0..3 {
+                                        let (pu, pd, puu) = (uc[up][comp], uc[dn][comp], uc[uu][comp]);
+                                        let den = pd - pu;
+                                        if den.abs() > 1e-30 {
+                                            let r = (pu - puu) / den;
+                                            let psi = (r + r.abs()) / (1.0 + r.abs());
+                                            src[i][comp] -= f * 0.5 * psi * den;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Bc::Wall | Bc::Moving(_) => {
                             let c = nu_wall[i] * af / (h / 2.0);
@@ -1109,6 +1460,19 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                         }
                     }
                 }
+                if transient {
+                    // BDF2 (first step: implicit Euler): (3u − 4uⁿ + uⁿ⁻¹) / 2Δt
+                    let tc = vol / dt;
+                    for comp in 0..3 {
+                        if step >= 1 {
+                            extra[i][comp] += 1.5 * tc;
+                            src[i][comp] += tc * (2.0 * u_old[i][comp] - 0.5 * u_old2[i][comp]);
+                        } else {
+                            extra[i][comp] += tc;
+                            src[i][comp] += tc * u_old[i][comp];
+                        }
+                    }
+                }
                 for comp in 0..3 {
                     src[i][comp] -= vol / rho * gp[i][comp];
                     if buoyant {
@@ -1149,6 +1513,18 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                             let gb = 0.5 * (gp[i][ax] + gp[j][ax]);
                             let gf = if up { (p[j] - p[i]) / h } else { (p[i] - p[j]) / h };
                             ufi[d] = ub - db * (gf - gb) + (1.0 - alpha) * (uf_old[i][d] - 0.5 * (uc[i][ax] + uc[j][ax]));
+                            if transient {
+                                // time-step-consistent Rhie–Chow (same time scheme as momentum):
+                                // (V/Δt)/a_P · [(2u_fⁿ − ½u_fⁿ⁻¹) − (2ūⁿ − ½ūⁿ⁻¹)] for BDF2, (u_fⁿ − ūⁿ) for the first step
+                                let ub_n = 0.5 * (u_old[i][ax] + u_old[j][ax]);
+                                let corr = if step >= 1 {
+                                    let ub_n2 = 0.5 * (u_old2[i][ax] + u_old2[j][ax]);
+                                    (2.0 * uf_n[i][d] - 0.5 * uf_n2[i][d]) - (2.0 * ub_n - 0.5 * ub_n2)
+                                } else {
+                                    uf_n[i][d] - ub_n
+                                };
+                                ufi[d] += db * rho / dt * corr;
+                            }
                         }
                         Bc::Outlet(po) => {
                             let po = pb_face(po, i, d, &uf_old);
@@ -1237,7 +1613,9 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             if profile && it % 50 == 0 {
                 eprintln!("[simple] it {it}: du {du:.2e}, mass {mres:.2e}, dT {t_change_s:.1e}, {:.1} ms/it ({:.1} ms pressure)", 1e3 * t_loop.elapsed().as_secs_f64() / it as f64, 1e3 * t_pressure / it as f64);
             }
-            if it % 10 == 0 {
+            if transient {
+                prog.check()?;
+            } else if it % 10 == 0 {
                 let conv = (-(du.max(1e-12)).log10()).clamp(0.0, 6.0) / 6.0;
                 prog.report((0.97 * conv).max(0.97 * it as f64 / budget as f64).min(0.97), &format!("SIMPLE iteration {it}, change {du:.2e}, continuity {mres:.2e}"))?;
             } else {
@@ -1247,7 +1625,9 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                 stalled = true;
                 break;
             }
-            if du < 1e-5 && mres < 1e-4 && it > 10 && (!buoyant || t_change_s < 1e-6) {
+            let steady_conv = !transient && du < 1e-5 && mres < 1e-4 && it > 10 && (!buoyant || t_change_s < 1e-6);
+            let step_end = transient && ((du < 1e-5 && mres < 1e-4 && inner >= 3) || inner >= inner_max);
+            if steady_conv || step_end {
                 // fans: the flow is converged for the current fan state — check the operating point
                 // and take a secant step on g = fan curve − system (an outer iteration)
                 let mut settled = true;
@@ -1280,11 +1660,11 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                         }
                     }
                 }
-                if settled {
+                if steady_conv && settled {
                     simple_ok = true;
                     break;
                 }
-                outer_steps += 1;
+                outer_steps += usize::from(!settled);
                 for (k, f) in inlet_fans.iter().enumerate() {
                     let v = fan_x[k] / (f.1.len() as f64 * h * h);
                     for &(i, d) in &fan_cells[k] {
@@ -1292,20 +1672,65 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                     }
                 }
                 best = (f64::INFINITY, it);
+                if step_end {
+                    // ---- end of a time step
+                    if energy && !buoyant {
+                        bicg_total += solve_energy(&uf, &nu_eff, &nu_wall, &mut temp, None, Some(&t_old))?;
+                    }
+                    step += 1;
+                    let time = step as f64 * dt;
+                    force_hist.push((time, solid_force(&p, &uc, &nu_wall)));
+                    if time >= st.average_from * st.end_time - 0.5 * dt {
+                        for i in 0..nf {
+                            for q in 0..3 {
+                                tavg_uc[i][q] += uc[i][q];
+                            }
+                            tavg_p[i] += p[i];
+                        }
+                        for (a, t) in tavg_t.iter_mut().zip(&temp) {
+                            *a += t;
+                        }
+                        tavg_n += 1;
+                    }
+                    if step % frame_stride == 0 || step == nsteps {
+                        let mut fields = std::collections::BTreeMap::new();
+                        fields.insert(Field::Velocity, fluid_nodes(&|i| (uc[i][0].powi(2) + uc[i][1].powi(2) + uc[i][2].powi(2)).sqrt()));
+                        fields.insert(Field::VelocityX, fluid_nodes(&|i| uc[i][0]));
+                        fields.insert(Field::VelocityY, fluid_nodes(&|i| uc[i][1]));
+                        fields.insert(Field::VelocityZ, fluid_nodes(&|i| uc[i][2]));
+                        fields.insert(Field::FluidPressure, fluid_nodes(&|i| p[i]));
+                        res.frames.push(TimeFrame { time, disp: None, temp: energy.then(|| temp_nodes(&temp)), fields });
+                    }
+                    prog.report(0.02 + 0.95 * step as f64 / nsteps as f64, &format!("time step {step}/{nsteps} (t = {time:.4} s), {inner} iterations"))?;
+                    if let Some(s0) = sst.as_mut() {
+                        s0.k_old.clone_from(&s0.k);
+                        s0.w_old.clone_from(&s0.w);
+                    }
+                    u_old2.clone_from(&u_old);
+                    u_old.clone_from(&uc);
+                    uf_n2.clone_from(&uf_n);
+                    uf_n.clone_from(&uf);
+                    t_old.clone_from(&temp);
+                    inner = 0;
+                    if step >= nsteps {
+                        simple_ok = true;
+                        break;
+                    }
+                }
             }
             let worst = du.max(mres * 0.1);
             if worst < 0.5 * best.0 {
                 best = (worst, it);
             }
             // stalled (oscillating, unsteady flow): hand over to the projection method
-            if scheme != "simple" && !has_fans && it > best.1 + 400 {
+            if scheme != "simple" && !has_fans && !transient && !sst_on && it > best.1 + 400 {
                 stalled = true;
                 break;
             }
         }
         if !simple_ok {
             let why = if du.is_finite() { format!("it did not settle (change {du:.1e}, continuity {mres:.1e} after {simple_iters} iterations)") } else { "it diverged".to_string() };
-            if scheme == "simple" || has_fans || !stalled {
+            if scheme == "simple" || has_fans || transient || sst_on || !stalled {
                 if !du.is_finite() {
                     bail!("CFD (SIMPLE) diverged; try the projection scheme, a coarser mesh or a lower inlet velocity");
                 }
@@ -1344,7 +1769,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         // two-way coupling only with buoyancy; forced convection solves energy once at the end
         if buoyant && (iters % energy_every == 1 || iters == 1) {
             let tb = std::time::Instant::now();
-            let its = solve_energy(&uf, &nu_eff, &nu_wall, &mut temp, None)?;
+            let its = solve_energy(&uf, &nu_eff, &nu_wall, &mut temp, None, None)?;
             bicg_total += its;
             if std::env::var_os("SIMCRAFT_PROFILE").is_some() {
                 eprintln!("[cht] it {iters}: energy {its} BiCGSTAB its, {:.3} s", tb.elapsed().as_secs_f64());
@@ -1538,13 +1963,13 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         ));
         res.note = "time-averaged unsteady flow".into();
     }
-    if energy {
-        bicg_total += solve_energy(&uf, &nu_eff, &nu_wall, &mut temp, None)?;
+    if energy && !transient {
+        bicg_total += solve_energy(&uf, &nu_eff, &nu_wall, &mut temp, None, None)?;
         // radiation is non-linear in T: re-linearise until the temperatures settle
         if tbc.values().any(|b| matches!(b, Tbc::Rad(..))) {
             for _ in 0..60 {
                 let old = temp.clone();
-                bicg_total += solve_energy(&uf, &nu_eff, &nu_wall, &mut temp, None)?;
+                bicg_total += solve_energy(&uf, &nu_eff, &nu_wall, &mut temp, None, None)?;
                 if temp.iter().zip(&old).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) < 1e-4 {
                     break;
                 }
@@ -1559,7 +1984,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     res.info.solver = format!(
         "{} ({}{}), {}{}",
         if simple_ok { format!("SIMPLE, {mom_total} momentum BiCGSTAB iterations") } else { "projection method".into() },
-        if lvel { "LVEL turbulence" } else { "laminar" },
+        if lvel { "LVEL turbulence".to_string() } else if sst_on { format!("k-ω SST, {turb_total} turbulence BiCGSTAB iterations") } else { "laminar".to_string() },
         if buoyant { ", buoyancy" } else { "" },
         match (&psolver, &mg) {
             _ if simple_ok => format!("{cg_total} pressure-correction PCG iterations"),
@@ -1570,6 +1995,54 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         },
         if energy { format!(", energy BiCGSTAB {bicg_total} iterations") } else { String::new() }
     );
+
+    // ---------------------------------------------------------------- transient results
+    if transient {
+        if tavg_n > 0 {
+            let k = 1.0 / tavg_n as f64;
+            res.extra.insert(Field::VelocityMean, fluid_nodes(&|i| (tavg_uc[i][0].powi(2) + tavg_uc[i][1].powi(2) + tavg_uc[i][2].powi(2)).sqrt() * k));
+            res.extra.insert(Field::FluidPressureMean, fluid_nodes(&|i| tavg_p[i] * k));
+            if energy {
+                let ta: Vec<f64> = tavg_t.iter().map(|v| v * k).collect();
+                res.extra.insert(Field::TemperatureMean, temp_nodes(&ta));
+            }
+        }
+        let from = st.average_from * st.end_time;
+        let win: Vec<&(f64, [f64; 3])> = force_hist.iter().filter(|(t, _)| *t >= from - 0.5 * dt).collect();
+        if !win.is_empty() {
+            let n = win.len() as f64;
+            let mean = [0, 1, 2].map(|c| win.iter().map(|w| w.1[c]).sum::<f64>() / n);
+            let sd = [0, 1, 2].map(|c| (win.iter().map(|w| (w.1[c] - mean[c]).powi(2)).sum::<f64>() / n).sqrt());
+            for (c, ax) in ["X", "Y", "Z"].iter().enumerate() {
+                res.quantity(&format!("Mean force on solids {ax} (time-averaged)"), mean[c], "N");
+                res.quantity(&format!("Force fluctuation on solids {ax} (rms)"), sd[c], "N");
+            }
+            // shedding frequency: zero crossings of the most oscillating force component
+            let c = (0..3).max_by(|&a, &b| sd[a].total_cmp(&sd[b])).unwrap();
+            if sd[c] > 1e-6 * mean.iter().map(|v| v.abs()).fold(sd[c], f64::max) && win.len() > 8 {
+                let mut cross = Vec::new();
+                for w in win.windows(2) {
+                    let (a, b) = (w[0].1[c] - mean[c], w[1].1[c] - mean[c]);
+                    if a < 0.0 && b >= 0.0 {
+                        cross.push(w[0].0 + (w[1].0 - w[0].0) * (-a) / (b - a));
+                    }
+                }
+                if cross.len() >= 3 {
+                    let f = (cross.len() - 1) as f64 / (cross[cross.len() - 1] - cross[0]);
+                    res.quantity(&format!("Shedding frequency (force {})", ["X", "Y", "Z"][c]), f, "Hz");
+                }
+            }
+        }
+        res.history = force_hist.iter().map(|(t, f)| (*t, f[0])).collect();
+        res.history_label = "force on solids X [N]".into();
+        res.history_x = "time [s]".into();
+        res.series.push(("force on solids Y [N]".into(), force_hist.iter().map(|(t, f)| (*t, f[1])).collect(), true));
+        res.series.push(("force on solids Z [N]".into(), force_hist.iter().map(|(t, f)| (*t, f[2])).collect(), true));
+        res.quantity("Time steps", step as f64, "");
+        res.quantity("Time step", dt, "s");
+        res.quantity("SIMPLE iterations per time step (mean)", inner_total as f64 / step.max(1) as f64, "");
+        res.note = format!("transient flow over {} s: the time slider shows instantaneous fields; time-averaged fields from t = {:.4} s", float(st.end_time), from);
+    }
 
     // ---------------------------------------------------------------- forces and flows
     let mut force = [0.0f64; 3];
@@ -1778,11 +2251,11 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             }
         }
         res.temp = Some((0..nn).map(|n| if cs[n] > 0 { ts[n] / cs[n] as f64 } else if cf[n] > 0 { tf[n] / cf[n] as f64 } else { t_ref }).collect());
-        if lvel {
+        if turbulent {
             let ratio = nu_eff.iter().cloned().fold(0.0, f64::max) / nu;
             res.quantity("Peak turbulent viscosity ratio ν_eff/ν", ratio, "");
         }
-    } else if lvel {
+    } else if turbulent {
         res.quantity("Peak turbulent viscosity ratio ν_eff/ν", nu_eff.iter().cloned().fold(0.0, f64::max) / nu, "");
     }
 

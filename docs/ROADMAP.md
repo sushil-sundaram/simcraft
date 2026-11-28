@@ -50,7 +50,7 @@ Sizes: **S** ≈ one session, **M** ≈ 2–3, **L** ≈ 4–6, **XL** > 6.
 | P2.7 | Fans, grilles / porous media, compact package models, PCB Joule heat | M | Icepak parity for boards and enclosures | done |
 | P2.6 | Broadband FDTD: lumped ports, S-parameters, emissions spectrum, ground plane | M–L | completes the EMC story started in Tier 3 | done |
 | P2.7 | Fans, grilles / porous media, compact package models, PCB Joule heat | M | Icepak parity for boards and enclosures | planned |
-| P2.8 | Transient CFD + k-ω SST turbulence | L | unsteady flows, better separated-flow accuracy | planned |
+| P2.8 | Transient CFD + k-ω SST turbulence | L | unsteady flows, better separated-flow accuracy | done |
 | P2.9 | Large deformation + hyperelastic materials | L | seals, snap fits, rubber | planned |
 | P2.10 | Eddy currents and induction heating | L | needs edge elements | planned |
 | P2.11 | Shell elements for sheet bodies | L | depends on P2.3 (STEP sheet bodies) | planned |
@@ -222,6 +222,15 @@ Trilinear hex-mesh point locator and straight-line path sampling (`Mesh::locate_
 - **Validate**: cylinder at Re 100 (Strouhal 0.164, Cd 1.33); backward-facing step reattachment
   length (Driver & Seegmiller); turbulent channel friction closer to Dean than LVEL; heat-up of a
   block in a duct vs a lumped model.
+- **Done**: implicit transient SIMPLE (BDF2, BDF2-consistent Rhie–Chow, inner iterations per step)
+  with instantaneous frames (velocity, pressure, temperature), time-averaged fields, force history
+  and shedding frequency; transient CHT (ρcV/Δt in every cell); k-ω SST (Menter 2003) with wall
+  functions (Spalding shear, blended wall ω, wall-function production); bounded second-order
+  momentum advection (van Leer deferred correction on upwind + full diffusion — the hybrid scheme's
+  dropped diffusion had made the wake too lively). Validated: cylinder St 0.163 / Cd 1.54 at D/h 10 and
+  St 0.167 / Cd 1.34 at D/h 20 (reference 0.164 / 1.33); BFS x_r/H 5.36 at H/h 20 (−14 %, 4.62 at 10: needs fine shear layers);
+  channel friction SST −10 % vs LVEL +14 %; block heat-up within 0.7 % of the lumped model
+  (`tests/transient_cfd.rs`, bench `cylinder_re100`, `bfs_driver`, `dean_channel_sst`, `block_heat_up`).
 
 ### P2.9 Large deformation + hyperelasticity (L)
 

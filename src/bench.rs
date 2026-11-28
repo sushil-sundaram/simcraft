@@ -1038,6 +1038,128 @@ END-ISO-10303-21;
         }),
     });
     v.push(Case {
+        id: "dean_channel_sst",
+        group: "Fluids",
+        title: "Turbulent plane channel, Re 20 000 (k-ω SST): developed pressure gradient (P2.8)",
+        source: "Dean (1978): Cf = 0.073 Re⁻¹ᐟ⁴",
+        sizes: vec![1.0],
+        size_unit: "mm",
+        quick: false,
+        metrics: vec![{
+            let (ub, d2) = (15.0, 0.02);
+            let cf = 0.073 * (ub * d2 / NU_AIR).powf(-0.25);
+            m("dean_sst.dpdx", "dp/dx", cf * 0.5 * 1.204 * ub * ub / (d2 / 2.0), "Pa/m", 0.12)
+        }],
+        run: Box::new(|hh| {
+            let c = new_core();
+            let r = script(&c, &[
+                ("add_enclosure", json!({"min": [0, 0, 0], "size": [1000, hh, 20]})),
+                ("set_analysis", json!({"type": "fluid", "turbulence": "sst", "cfd_scheme": "simple", "max_iterations": 20000})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("add_inlet", json!({"faces": ["Enclosure.xmin"], "velocity": 15.0})),
+                ("add_outlet", json!({"faces": ["Enclosure.xmax"], "pressure": 0})),
+                ("add_symmetry", json!({"faces": ["Enclosure.ymin", "Enclosure.ymax"]})),
+                ("solve", json!({})),
+            ])?;
+            let dpdx = (probe(&c, [600.0, hh / 2.0, 10.0], "fluid_pressure")? - probe(&c, [900.0, hh / 2.0, 10.0], "fluid_pressure")?) / 0.3;
+            out(vec![dpdx], &r)
+        }),
+    });
+    v.push(Case {
+        id: "bfs_driver",
+        group: "Fluids",
+        title: "Backward-facing step, Re_H 37 500 (k-ω SST): reattachment length (P2.8)",
+        source: "Driver & Seegmiller (1985): x_r/H = 6.26 (quasi-2D, expansion 9/8, 20 cells per step height)",
+        sizes: vec![0.5],
+        size_unit: "mm",
+        quick: false,
+        metrics: vec![m("bfs.xr", "x_r / H", 6.26, "", 0.15)],
+        run: Box::new(|hh| {
+            let u = 37_500.0 * NU_AIR / 0.010;
+            let c = new_core();
+            let r = script(&c, &[
+                ("add_box", json!({"name": "Step", "min": [0, 0, 0], "size": [100, hh, 10], "material": "Aluminum 6061-T6"})),
+                ("add_enclosure", json!({"min": [0, 0, 0], "size": [400, hh, 90], "material": "Air"})),
+                ("set_analysis", json!({"type": "fluid", "turbulence": "sst", "cfd_scheme": "simple", "max_iterations": 20000})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("add_inlet", json!({"faces": ["Enclosure.xmin"], "velocity": u})),
+                ("add_outlet", json!({"faces": ["Enclosure.xmax"], "pressure": 0})),
+                ("add_symmetry", json!({"faces": ["Enclosure.ymin", "Enclosure.ymax"]})),
+                ("solve", json!({})),
+            ])?;
+            let (mut prev, mut xr, mut x) = (f64::NAN, f64::NAN, 100.0 + 0.5 * hh);
+            while x < 399.0 {
+                let v = probe(&c, [x, 0.5 * hh, 0.5 * hh], "velocity_x")?;
+                if prev < 0.0 && v >= 0.0 {
+                    xr = x - 100.0 - hh * v / (v - prev);
+                    break;
+                }
+                prev = v;
+                x += hh;
+            }
+            out(vec![xr / 10.0], &r)
+        }),
+    });
+    v.push(Case {
+        id: "cylinder_re100",
+        group: "Fluids",
+        title: "Circular cylinder at Re 100, transient: vortex-shedding Strouhal number (P2.8)",
+        source: "Williamson (1996): St = 0.164 at Re 100 (quasi-2D, 5 % blockage, voxel cylinder D/h = 10)",
+        sizes: vec![1.0],
+        size_unit: "mm",
+        quick: false,
+        metrics: vec![m("cyl.st", "Strouhal number", 0.164, "", 0.05)],
+        run: Box::new(|hh| {
+            let (d, u) = (0.010f64, 0.150f64);
+            let c = new_core();
+            let r = script(&c, &[
+                ("add_cylinder", json!({"name": "Cyl", "base": [40, 100.0 + 0.4 * hh, 0], "axis": "z", "radius": 5, "height": hh})),
+                ("add_enclosure", json!({"min": [0, 0, 0], "size": [160, 200, hh], "material": "Air"})),
+                ("set_analysis", json!({"type": "fluid", "flow_time": "transient", "end_time": 8.0, "time_steps": 400, "inner_iterations": 20, "average_from": 0.5})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("add_symmetry", json!({"faces": ["Enclosure.ymin", "Enclosure.ymax", "Enclosure.zmin", "Enclosure.zmax"]})),
+                ("add_inlet", json!({"faces": ["Enclosure.xmin"], "velocity": u})),
+                ("add_outlet", json!({"faces": ["Enclosure.xmax"], "pressure": 0})),
+                ("solve", json!({})),
+            ])?;
+            out(vec![qty(&r, "Shedding frequency")? * d / u], &r)
+        }),
+    });
+    {
+        // lumped model of the block heat-up: ΔT(τ) / ΔT_ss = 1 − 1/e
+        v.push(Case {
+            id: "block_heat_up",
+            group: "Fluids",
+            title: "Block heating up in a duct (transient CHT): temperature rise after one time constant (P2.8)",
+            source: "lumped capacitance: ΔT(τ)/ΔT_ss = 1 − e⁻¹, τ = m c ΔT_ss / P (ΔT_ss from the steady solution)",
+            sizes: vec![2.5],
+            size_unit: "mm",
+            quick: true,
+            metrics: vec![m("heatup.ratio", "ΔT(τ) / ΔT_ss", 1.0 - (-1f64).exp(), "", 0.03)],
+            run: Box::new(|hh| {
+                let c = new_core();
+                let base: Vec<(&str, Value)> = vec![
+                    ("add_box", json!({"name": "Block", "min": [30, 5, 5], "size": [10, 10, 10], "material": "Aluminum 6061-T6"})),
+                    ("add_enclosure", json!({"min": [0, 0, 0], "size": [100, 20, 20], "material": "Air"})),
+                    ("set_analysis", json!({"type": "conjugate_heat_transfer", "reference_temperature": 20})),
+                    ("set_mesh", json!({"element_size_mm": hh})),
+                    ("add_inlet", json!({"faces": ["Enclosure.xmin"], "velocity": 1.0, "temperature": 20})),
+                    ("add_outlet", json!({"faces": ["Enclosure.xmax"], "pressure": 0})),
+                    ("add_heat_generation", json!({"body": "Block", "power": 1.0})),
+                    ("solve", json!({})),
+                ];
+                let ss = script(&c, &base)?;
+                let dtss = qty(&ss, "Mean temperature of Block")? - 20.0;
+                let tau = 2700.0 * 1e-6 * 896.0 * dtss;
+                let r = script(&c, &[
+                    ("set_analysis", json!({"type": "conjugate_heat_transfer", "flow_time": "transient", "end_time": tau, "time_steps": 40, "reference_temperature": 20})),
+                    ("solve", json!({})),
+                ])?;
+                out(vec![(qty(&r, "Mean temperature of Block")? - 20.0) / dtss], &r)
+            }),
+        });
+    }
+    v.push(Case {
         id: "cht_balance",
         group: "Fluids",
         title: "Heated block in a duct (CHT): heat carried away by the air",

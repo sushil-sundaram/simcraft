@@ -326,7 +326,7 @@ impl SimApp {
                         if matches!(kind, AnalysisType::Fluid | AnalysisType::ConjugateHeatTransfer) {
                             ui.horizontal(|ui| {
                                 ui.label("Turbulence");
-                                for (t, l, tip) in [("laminar", "Laminar", "Low speeds, small gaps (Re below ~2000)"), ("lvel", "LVEL", "Algebraic turbulence model for electronics enclosures, fans and ducts")] {
+                                for (t, l, tip) in [("laminar", "Laminar", "Low speeds, small gaps (Re below ~2000)"), ("lvel", "LVEL", "Algebraic turbulence model for electronics enclosures, fans and ducts"), ("sst", "k-ω SST", "Two-equation model with wall functions: separated flows, wakes, external aerodynamics")] {
                                     if ui.selectable_label(st.turbulence == t, l).on_hover_text(tip).clicked() && st.turbulence != t {
                                         self.run("set_analysis", json!({"turbulence": t}));
                                     }
@@ -347,6 +347,20 @@ impl SimApp {
                                 }
                             });
                             num(ui, "Max iterations", st.max_iterations as f64, "max_iterations", 50.0, "", &mut changes);
+                            ui.horizontal(|ui| {
+                                ui.label("Time");
+                                for (t, l, tip) in [("steady", "Steady", "Converge to a steady flow"), ("transient", "Transient", "Implicit time stepping: instantaneous frames, time-averaged fields, force history, shedding frequency")] {
+                                    if ui.selectable_label(st.flow_time == t, l).on_hover_text(tip).clicked() && st.flow_time != t {
+                                        self.run("set_analysis", json!({"flow_time": t}));
+                                    }
+                                }
+                            });
+                            if st.flow_time == "transient" {
+                                num(ui, "End time", st.end_time, "end_time", st.end_time * 0.02, " s", &mut changes);
+                                num(ui, "Time steps", st.time_steps as f64, "time_steps", 1.0, "", &mut changes);
+                                num(ui, "Iterations / step", st.inner_iterations as f64, "inner_iterations", 1.0, "", &mut changes);
+                                num(ui, "Average from", st.average_from, "average_from", 0.01, " × end", &mut changes);
+                            }
                         }
                         if kind == AnalysisType::LinearBuckling {
                             num(ui, "Buckling modes", st.modes as f64, "modes", 1.0, "", &mut changes);
