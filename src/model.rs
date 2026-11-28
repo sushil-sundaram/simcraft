@@ -202,6 +202,9 @@ fn mw_freq() -> f64 {
 fn pec() -> String {
     "pec".into()
 }
+fn zmin() -> String {
+    "zmin".into()
+}
 fn max_periods() -> usize {
     400
 }
@@ -407,6 +410,49 @@ pub enum Load {
         #[serde(default = "te10")]
         profile: String,
     },
+    /// Porous body in a flow (filter, foam, simplified heat-sink fin bank): its cells become fluid
+    /// with a Darcy–Forchheimer momentum loss −(μ/K + ½ρC₂|u|)·u. `permeability_m2` K (None = no
+    /// viscous term), `inertial_coeff` C₂ [1/m].
+    PorousMedium {
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permeability_m2: Option<f64>,
+        #[serde(default)]
+        inertial_coeff: f64,
+    },
+    /// Perforated plate / grille: a thin body whose cells pass the flow with a pressure loss
+    /// Δp = ζ·½ρu² (u = approach velocity), ζ from the open-area ratio `open_area` (0..1, Idelchik).
+    Grille {
+        body: String,
+        open_area: f64,
+    },
+    /// Fan with a curve `curve` = [[flow m³/h, static pressure Pa], …] (falling). On enclosure
+    /// `faces` it blows air in (an inlet whose flow follows the curve against the pressure inside);
+    /// as a thin `body` inside the fluid it adds the curve's pressure rise across itself along
+    /// `direction` (default: +normal of the body's thinnest axis). Reports the operating point.
+    Fan {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        faces: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        curve: Vec<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<V3>,
+        /// Inflow temperature [°C] for a fan on enclosure faces (default: reference temperature).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temperature: Option<f64>,
+    },
+    /// Two-resistor compact model (JEDEC JESD15-3) of an electronic package `body`: `power` [W]
+    /// dissipated at a junction connected to the top face through θJC and to the board-side face
+    /// (`board_side`, default zmin) through θJB [K/W]; no conduction through the package body.
+    CompactPackage {
+        body: String,
+        power: f64,
+        theta_jc: f64,
+        theta_jb: f64,
+        #[serde(default = "zmin")]
+        board_side: String,
+    },
     /// Bolt pretension across an interior cut plane of `body`. Specify either `force_n` [N]
     /// (Step 1 target preload, then locked for Step 2) or `adjustment_mm` [mm] (shortening Δ).
     BoltPretension {
@@ -499,6 +545,10 @@ impl Load {
             Load::Port { .. } => "RF Port",
             Load::MovingWall { .. } => "Moving Wall",
             Load::BoltPretension { .. } => "Bolt Pretension",
+            Load::PorousMedium { .. } => "Porous Medium",
+            Load::Grille { .. } => "Grille",
+            Load::Fan { .. } => "Fan",
+            Load::CompactPackage { .. } => "Compact Package (2R)",
             Load::Spring { .. } => "Elastic Spring",
             Load::RemoteForce { .. } => "Remote Force",
             Load::RemoteDisplacement { .. } => "Remote Displacement",
@@ -526,13 +576,20 @@ impl Load {
             | Load::Spring { faces, .. }
             | Load::RemoteForce { faces, .. }
             | Load::RemoteDisplacement { faces, .. }
-            | Load::PointMass { faces, .. } => faces,
+            | Load::PointMass { faces, .. }
+            | Load::Fan { faces, .. } => faces,
             _ => &[],
         }
     }
     pub fn body(&self) -> Option<&str> {
         match self {
-            Load::Coil { body, .. } | Load::Magnet { body, .. } | Load::BoltPretension { body, .. } => Some(body),
+            Load::Coil { body, .. }
+            | Load::Magnet { body, .. }
+            | Load::BoltPretension { body, .. }
+            | Load::PorousMedium { body, .. }
+            | Load::Grille { body, .. }
+            | Load::CompactPackage { body, .. } => Some(body),
+            Load::Fan { body: Some(b), .. } => Some(b),
             Load::HeatGeneration { body: Some(b), .. } => Some(b),
             _ => None,
         }
@@ -564,8 +621,12 @@ impl Load {
                 | Load::RemoteDisplacement { .. }
         )
     }
+    /// Flow boundary conditions and flow components (fans, grilles, porous media).
+    pub fn is_flow_part(&self) -> bool {
+        matches!(self, Load::Inlet { .. } | Load::Outlet { .. } | Load::Symmetry { .. } | Load::MovingWall { .. } | Load::PorousMedium { .. } | Load::Grille { .. } | Load::Fan { .. })
+    }
     pub fn is_thermal(&self) -> bool {
-        matches!(self, Load::Temperature { .. } | Load::HeatFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatGeneration { .. })
+        matches!(self, Load::Temperature { .. } | Load::HeatFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatGeneration { .. } | Load::CompactPackage { .. })
     }
     /// Whether this load takes part in the given analysis.
     pub fn applies_to(&self, kind: AnalysisType) -> bool {
@@ -584,8 +645,8 @@ impl Load {
             Magnetostatic => matches!(self, Load::Coil { .. } | Load::Magnet { .. }),
             FullWaveEm => matches!(self, Load::Port { .. }),
             MicrowaveHeating => matches!(self, Load::Port { .. }) || self.is_thermal(),
-            Fluid => matches!(self, Load::Inlet { .. } | Load::Outlet { .. } | Load::Symmetry { .. } | Load::MovingWall { .. }),
-            ConjugateHeatTransfer => matches!(self, Load::Inlet { .. } | Load::Outlet { .. } | Load::Symmetry { .. } | Load::MovingWall { .. } | Load::Gravity { .. }) || self.is_thermal(),
+            Fluid => self.is_flow_part(),
+            ConjugateHeatTransfer => self.is_flow_part() || matches!(self, Load::Gravity { .. }) || self.is_thermal(),
         }
     }
     pub fn summary(&self) -> String {
@@ -621,6 +682,18 @@ impl Load {
             },
             Load::MovingWall { faces, velocity: v } => format!("({}, {}, {}) m/s on {}", v[0], v[1], v[2], f(faces)),
             Load::Outlet { faces, pressure } => format!("{pressure} Pa on {}", f(faces)),
+            Load::PorousMedium { body, permeability_m2, inertial_coeff } => match permeability_m2 {
+                Some(k) => format!("K = {k:e} m², C₂ = {inertial_coeff} 1/m in {body}"),
+                None => format!("C₂ = {inertial_coeff} 1/m in {body}"),
+            },
+            Load::Grille { body, open_area } => format!("{:.0} % open area, {body}", open_area * 100.0),
+            Load::Fan { faces, body, curve, .. } => {
+                let free = curve.iter().map(|p| p[0]).fold(0.0, f64::max);
+                let shut = curve.iter().map(|p| p[1]).fold(0.0, f64::max);
+                let at = body.clone().unwrap_or_else(|| f(faces));
+                format!("{free} m³/h free / {shut} Pa shut-off, {at}")
+            }
+            Load::CompactPackage { body, power, theta_jc, theta_jb, board_side } => format!("{power} W in {body}, θJC {theta_jc} K/W, θJB {theta_jb} K/W (board side {board_side})"),
             Load::Port { faces, power, polarization, profile } => format!("{power} W, E along {:?} ({profile}) on {}", polarization, f(faces)),
             Load::BoltPretension { body, force_n, adjustment_mm, axis, .. } => {
                 let ax = axis.map(|a| format!(" ({a:?})")).unwrap_or_default();

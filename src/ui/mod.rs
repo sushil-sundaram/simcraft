@@ -76,6 +76,10 @@ pub(super) enum LoadKind {
     RemoteForce,
     RemoteDisplacement,
     PointMass,
+    Porous,
+    Grille,
+    Fan,
+    Package,
 }
 
 impl LoadKind {
@@ -93,9 +97,9 @@ impl LoadKind {
         LoadKind::RemoteDisplacement,
         LoadKind::PointMass,
     ];
-    pub(super) const THERMAL: [LoadKind; 5] = [LoadKind::Temperature, LoadKind::HeatFlux, LoadKind::Convection, LoadKind::Radiation, LoadKind::HeatGen];
+    pub(super) const THERMAL: [LoadKind; 6] = [LoadKind::Temperature, LoadKind::HeatFlux, LoadKind::Convection, LoadKind::Radiation, LoadKind::HeatGen, LoadKind::Package];
     pub(super) const ELECTRO: [LoadKind; 5] = [LoadKind::Voltage, LoadKind::Current, LoadKind::Coil, LoadKind::Magnet, LoadKind::Port];
-    pub(super) const FLUID: [LoadKind; 5] = [LoadKind::Inlet, LoadKind::Outlet, LoadKind::Symmetry, LoadKind::MovingWall, LoadKind::Gravity];
+    pub(super) const FLUID: [LoadKind; 8] = [LoadKind::Inlet, LoadKind::Outlet, LoadKind::Fan, LoadKind::Grille, LoadKind::Porous, LoadKind::Symmetry, LoadKind::MovingWall, LoadKind::Gravity];
 
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -124,6 +128,10 @@ impl LoadKind {
             LoadKind::RemoteForce => "Remote Force",
             LoadKind::RemoteDisplacement => "Remote Disp.",
             LoadKind::PointMass => "Point Mass",
+            LoadKind::Porous => "Porous",
+            LoadKind::Grille => "Grille",
+            LoadKind::Fan => "Fan",
+            LoadKind::Package => "Package 2R",
         }
     }
     pub(super) fn title(self) -> &'static str {
@@ -156,6 +164,10 @@ impl LoadKind {
             LoadKind::RemoteForce => "↗",
             LoadKind::RemoteDisplacement => "🎯",
             LoadKind::PointMass => "⚖",
+            LoadKind::Porous => "▒",
+            LoadKind::Grille => "▦",
+            LoadKind::Fan => "✇",
+            LoadKind::Package => "▣",
         }
     }
     pub(super) fn sample(self) -> Load {
@@ -186,6 +198,10 @@ impl LoadKind {
             LoadKind::RemoteForce => Load::RemoteForce { faces: f, point: [0.0; 3], force: [0.0; 3], moment: [0.0; 3] },
             LoadKind::RemoteDisplacement => Load::RemoteDisplacement { faces: f, point: [0.0; 3], x: None, y: None, z: None, rx: None, ry: None, rz: None, rigid: false },
             LoadKind::PointMass => Load::PointMass { faces: f, mass_kg: 1.0, point: None },
+            LoadKind::Porous => Load::PorousMedium { body: String::new(), permeability_m2: None, inertial_coeff: 100.0 },
+            LoadKind::Grille => Load::Grille { body: String::new(), open_area: 0.5 },
+            LoadKind::Fan => Load::Fan { faces: f, body: None, curve: vec![[0.0, 50.0], [60.0, 0.0]], direction: None, temperature: None },
+            LoadKind::Package => Load::CompactPackage { body: String::new(), power: 1.0, theta_jc: 10.0, theta_jb: 20.0, board_side: "zmin".into() },
         }
     }
     pub(super) fn color(self) -> Color32 {
@@ -197,10 +213,10 @@ impl LoadKind {
         Color32::from_rgb(c[0], c[1], c[2])
     }
     pub(super) fn needs_faces(self) -> bool {
-        !matches!(self, LoadKind::Gravity | LoadKind::HeatGen | LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension)
+        !matches!(self, LoadKind::Gravity | LoadKind::HeatGen | LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension | LoadKind::Porous | LoadKind::Grille | LoadKind::Package)
     }
     pub(super) fn needs_body(self) -> bool {
-        matches!(self, LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension)
+        matches!(self, LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension | LoadKind::Porous | LoadKind::Grille | LoadKind::Package)
     }
     pub(super) fn applies(self, kind: AnalysisType) -> bool {
         self.sample().applies_to(kind)
@@ -284,6 +300,14 @@ pub(super) struct Forms {
     pub spring_pre: f64,
     pub spring_to: String,
     pub remote_pt: [f64; 3],
+    pub porous_k: f64,
+    pub porous_c2: f64,
+    pub grille_open: f64,
+    pub fan_curve: String,
+    pub pkg_power: f64,
+    pub pkg_jc: f64,
+    pub pkg_jb: f64,
+    pub pkg_side: String,
     pub remote_moment: [f64; 3],
     pub remote_rot: [(bool, f64); 3],
     pub remote_rigid: bool,
@@ -353,6 +377,14 @@ impl Default for Forms {
             spring_pre: 0.0,
             spring_to: String::new(),
             remote_pt: [0.0; 3],
+            porous_k: 0.0,
+            porous_c2: 100.0,
+            grille_open: 0.5,
+            fan_curve: "0:50, 30:35, 60:0".into(),
+            pkg_power: 1.0,
+            pkg_jc: 10.0,
+            pkg_jb: 20.0,
+            pkg_side: "zmin".into(),
             remote_moment: [0.0; 3],
             remote_rot: [(false, 0.0); 3],
             remote_rigid: false,
