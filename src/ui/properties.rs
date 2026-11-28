@@ -167,6 +167,13 @@ fn load_to_draft(id: u32, load: &Load) -> LoadDraft {
             f.pkg_side = board_side.clone();
             LoadKind::Package
         }
+        Load::PcbJouleHeat { body: b, from, to, current, .. } => {
+            body = b.clone();
+            f.pcb_from = from.clone();
+            f.pcb_to = to.clone();
+            f.pcb_amps = *current;
+            LoadKind::PcbJoule
+        }
     };
     faces.shrink_to_fit();
     LoadDraft { id, kind, f, faces, body }
@@ -245,6 +252,7 @@ fn load_from_draft(k: LoadKind, f: &Forms, faces: Vec<String>, body: &str, is_ch
         LoadKind::Porous => Load::PorousMedium { body: body.to_string(), permeability_m2: (f.porous_k > 0.0).then_some(f.porous_k), inertial_coeff: f.porous_c2 },
         LoadKind::Grille => Load::Grille { body: body.to_string(), open_area: f.grille_open },
         LoadKind::Fan => Load::Fan { faces, body: (!body.is_empty()).then(|| body.to_string()), curve: parse_curve(&f.fan_curve), direction: None, temperature: None },
+        LoadKind::PcbJoule => Load::PcbJouleHeat { body: body.to_string(), from: f.pcb_from.clone(), to: f.pcb_to.clone(), current: f.pcb_amps, net: None },
         LoadKind::Package => Load::CompactPackage { body: body.to_string(), power: f.pkg_power, theta_jc: f.pkg_jc, theta_jb: f.pkg_jb, board_side: f.pkg_side.clone() },
     }
 }
@@ -348,6 +356,7 @@ fn load_tool_args(k: LoadKind, f: &Forms, sel: &[String], body: &str, is_cht: bo
             }
             ("add_fan", a)
         }
+        LoadKind::PcbJoule => ("add_pcb_copper_loss", json!({"body": body, "from": f.pcb_from, "to": f.pcb_to, "current": f.pcb_amps})),
         LoadKind::Package => ("add_compact_package", json!({"body": body, "power": f.pkg_power, "theta_jc": f.pkg_jc, "theta_jb": f.pkg_jb, "board_side": f.pkg_side})),
     }
 }
@@ -540,6 +549,20 @@ fn load_definition_ui(ui: &mut egui::Ui, p: &super::theme::Pal, units: UnitSyste
             ui.label(RichText::new("Fan curve: flow m³/h : static pressure Pa, comma separated").small().color(p.weak));
             ui.add(egui::TextEdit::singleline(&mut f.fan_curve).desired_width(f32::INFINITY));
             ui.label(RichText::new("Select enclosure faces for an intake fan, or set a thin body for a fan inside the box.").small().color(p.weak));
+        }
+        LoadKind::PcbJoule => {
+            egui::Grid::new(format!("{id_salt}-pcbj")).num_columns(2).show(ui, |ui| {
+                ui.label("From pad");
+                ui.add(egui::TextEdit::singleline(&mut f.pcb_from).hint_text("U1.3").desired_width(120.0));
+                ui.end_row();
+                ui.label("To pad");
+                ui.add(egui::TextEdit::singleline(&mut f.pcb_to).hint_text("J1.1").desired_width(120.0));
+                ui.end_row();
+                ui.label("Current");
+                ui.add(egui::DragValue::new(&mut f.pcb_amps).speed(0.05).range(1e-6..=1000.0).suffix(" A"));
+                ui.end_row();
+            });
+            ui.label(RichText::new("The net's DC copper loss (pcb_dc) becomes a heat source in the board.").small().color(p.weak));
         }
         LoadKind::Package => {
             egui::Grid::new(format!("{id_salt}-pkg")).num_columns(2).show(ui, |ui| {

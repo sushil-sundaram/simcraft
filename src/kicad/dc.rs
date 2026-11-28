@@ -65,6 +65,21 @@ pub fn dc_drop(path: &str, net: Option<&str>, from: &str, to: &str, current: f64
 }
 
 pub fn dc_drop_text(text: &str, path: &str, net: Option<&str>, from: &str, to: &str, current: f64, temperature_c: f64) -> Result<Value> {
+    dc_drop_heat(text, path, net, from, to, current, temperature_c, None)
+}
+
+/// Joule heat of one net's DC current as point sources: (board x, y, z [mm], watts) per copper
+/// pixel — x, y in the board frame (as `import_kicad` places it), z = the layer height above the
+/// board's bottom face. Also returns the `pcb_dc` summary.
+pub fn joule_heat(path: &str, net: Option<&str>, from: &str, to: &str, current: f64, temperature_c: f64) -> Result<(Vec<([f64; 3], f64)>, Value)> {
+    let text = std::fs::read_to_string(path).map_err(|e| anyhow!("reading {path}: {e}"))?;
+    let mut heat = Vec::new();
+    let v = dc_drop_heat(&text, path, net, from, to, current, temperature_c, Some(&mut heat))?;
+    Ok((heat, v))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dc_drop_heat(text: &str, path: &str, net: Option<&str>, from: &str, to: &str, current: f64, temperature_c: f64, heat: Option<&mut Vec<([f64; 3], f64)>>) -> Result<Value> {
     if !current.is_finite() || !(current > 0.0) || !temperature_c.is_finite() {
         bail!("current must be finite and > 0 A, and temperature must be finite");
     }
@@ -449,6 +464,32 @@ pub fn dc_drop_text(text: &str, path: &str, net: Option<&str>, from: &str, to: &
         let k = kvec(l, i, j);
         (k[0] * k[0] + k[1] * k[1]).sqrt()
     };
+    if let Some(out) = heat {
+        // power per pixel: |K|² / G□ (sheet current over sheet conductance) × pixel area
+        let nlay = nl.max(2) - 1;
+        for l in 0..nl {
+            let z = board.thickness * (1.0 - l as f64 / nlay as f64);
+            for j in 0..ny {
+                for i in 0..nx {
+                    let k = i + j * nx;
+                    let a = id[l * np + k];
+                    if a == u32::MAX || !seen[a as usize] {
+                        continue;
+                    }
+                    let g = gsheet[l] * cov(l, k);
+                    if g <= 0.0 {
+                        continue;
+                    }
+                    let kv = kvec(l, i, j);
+                    let w = (kv[0] * kv[0] + kv[1] * kv[1]) / g * (res * 1e-3).powi(2);
+                    if w > 0.0 {
+                        let b = to_board([x0 + (i as f64 + 0.5) * res, y0 + (j as f64 + 0.5) * res]);
+                        out.push(([b[0], b[1], z], w));
+                    }
+                }
+            }
+        }
+    }
     let mut jmax = (0.0f64, 0usize, [0.0; 2]);
     for l in 0..nl {
         for j in 0..ny {

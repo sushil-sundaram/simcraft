@@ -256,12 +256,13 @@ pub(super) fn draw_load_glyphs(
                     draw_arrow_3d(cam, rect, painter, c, e, 30.0, false, col, Some("E"));
                 }
             }
-            Load::PorousMedium { body, .. } | Load::Grille { body, .. } | Load::CompactPackage { body, .. } => {
+            Load::PorousMedium { body, .. } | Load::Grille { body, .. } | Load::CompactPackage { body, .. } | Load::PcbJouleHeat { body, .. } => {
                 let (c, _) = body_center_and_radius(model, mesh, Some(body));
                 let sp = world_to_screen(cam, rect, c);
                 let tag = match &item.load {
                     Load::Grille { .. } => "Grille",
                     Load::CompactPackage { .. } => "Tj",
+                    Load::PcbJouleHeat { .. } => "I²R",
                     _ => "Porous",
                 };
                 painter.circle_stroke(sp, 7.0, Stroke::new(2.0, col));

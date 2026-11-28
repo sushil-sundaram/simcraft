@@ -213,6 +213,7 @@ pub fn load_color(l: &Load) -> [u8; 3] {
         Load::Grille { .. } => [110, 120, 200],
         Load::Fan { .. } => [70, 160, 240],
         Load::CompactPackage { .. } => [230, 90, 130],
+        Load::PcbJouleHeat { .. } => [240, 120, 100],
         Load::Spring { .. } => [90, 170, 230],
         Load::RemoteForce { .. } => [220, 75, 110],
         Load::RemoteDisplacement { .. } => [125, 85, 225],

@@ -453,6 +453,17 @@ pub enum Load {
         #[serde(default = "zmin")]
         board_side: String,
     },
+    /// Copper (Joule) loss of a DC current in one net of an imported KiCad board `body`, from pad
+    /// `from` to pad `to` (REFERENCE.PAD) carrying `current` [A], as a heat source in the board's
+    /// copper (the `pcb_dc` solution mapped onto the mesh).
+    PcbJouleHeat {
+        body: String,
+        from: String,
+        to: String,
+        current: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        net: Option<String>,
+    },
     /// Bolt pretension across an interior cut plane of `body`. Specify either `force_n` [N]
     /// (Step 1 target preload, then locked for Step 2) or `adjustment_mm` [mm] (shortening Δ).
     BoltPretension {
@@ -549,6 +560,7 @@ impl Load {
             Load::Grille { .. } => "Grille",
             Load::Fan { .. } => "Fan",
             Load::CompactPackage { .. } => "Compact Package (2R)",
+            Load::PcbJouleHeat { .. } => "PCB Copper Loss",
             Load::Spring { .. } => "Elastic Spring",
             Load::RemoteForce { .. } => "Remote Force",
             Load::RemoteDisplacement { .. } => "Remote Displacement",
@@ -588,7 +600,8 @@ impl Load {
             | Load::BoltPretension { body, .. }
             | Load::PorousMedium { body, .. }
             | Load::Grille { body, .. }
-            | Load::CompactPackage { body, .. } => Some(body),
+            | Load::CompactPackage { body, .. }
+            | Load::PcbJouleHeat { body, .. } => Some(body),
             Load::Fan { body: Some(b), .. } => Some(b),
             Load::HeatGeneration { body: Some(b), .. } => Some(b),
             _ => None,
@@ -626,7 +639,7 @@ impl Load {
         matches!(self, Load::Inlet { .. } | Load::Outlet { .. } | Load::Symmetry { .. } | Load::MovingWall { .. } | Load::PorousMedium { .. } | Load::Grille { .. } | Load::Fan { .. })
     }
     pub fn is_thermal(&self) -> bool {
-        matches!(self, Load::Temperature { .. } | Load::HeatFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatGeneration { .. } | Load::CompactPackage { .. })
+        matches!(self, Load::Temperature { .. } | Load::HeatFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatGeneration { .. } | Load::CompactPackage { .. } | Load::PcbJouleHeat { .. })
     }
     /// Whether this load takes part in the given analysis.
     pub fn applies_to(&self, kind: AnalysisType) -> bool {
@@ -693,6 +706,7 @@ impl Load {
                 let at = body.clone().unwrap_or_else(|| f(faces));
                 format!("{free} m³/h free / {shut} Pa shut-off, {at}")
             }
+            Load::PcbJouleHeat { body, from, to, current, .. } => format!("{current} A from {from} to {to} in {body}"),
             Load::CompactPackage { body, power, theta_jc, theta_jb, board_side } => format!("{power} W in {body}, θJC {theta_jc} K/W, θJB {theta_jb} K/W (board side {board_side})"),
             Load::Port { faces, power, polarization, profile } => format!("{power} W, E along {:?} ({profile}) on {}", polarization, f(faces)),
             Load::BoltPretension { body, force_n, adjustment_mm, axis, .. } => {

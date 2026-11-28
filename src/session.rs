@@ -696,7 +696,7 @@ fn tool_may_mutate(tool: &str) -> bool {
             | "add_inlet" | "add_moving_wall" | "add_port" | "add_outlet"
             | "add_contact" | "remove_contact" | "clear_contacts"
             | "add_bolt_pretension" | "add_spring" | "add_remote_force"
-            | "add_remote_displacement" | "add_point_mass" | "add_porous_medium" | "add_grille" | "add_fan" | "add_compact_package"
+            | "add_remote_displacement" | "add_point_mass" | "add_porous_medium" | "add_grille" | "add_fan" | "add_compact_package" | "add_pcb_copper_loss"
     )
 }
 
@@ -1260,6 +1260,20 @@ impl Core {
                     _ => None,
                 };
                 Ok(load_out(s.add_load(Load::Fan { faces, body, curve, direction, temperature: opt_num(a, "temperature") })?))
+            }
+            "add_pcb_copper_loss" => {
+                let body = opt_str(a, "body").ok_or_else(|| anyhow!("missing 'body' (the imported KiCad board)"))?.to_string();
+                let b = s.model.bodies.iter().find(|b| b.name.eq_ignore_ascii_case(&body)).ok_or_else(|| anyhow!("no body named '{body}'"))?;
+                if !matches!(b.shape, Shape::Pcb { .. }) {
+                    bail!("'{body}' is not an imported KiCad board (import_kicad)");
+                }
+                let from = opt_str(a, "from").ok_or_else(|| anyhow!("missing 'from' (pad REFERENCE.PAD, e.g. U1.3)"))?.to_string();
+                let to = opt_str(a, "to").ok_or_else(|| anyhow!("missing 'to' (pad REFERENCE.PAD)"))?.to_string();
+                let current = num(a, "current")?;
+                if !(current > 0.0 && current.is_finite()) {
+                    bail!("current must be > 0 A");
+                }
+                Ok(load_out(s.add_load(Load::PcbJouleHeat { body, from, to, current, net: opt_str(a, "net").map(String::from) })?))
             }
             "add_compact_package" => {
                 let body = opt_str(a, "body").ok_or_else(|| anyhow!("missing 'body' (the package)"))?.to_string();
@@ -2697,6 +2711,7 @@ pub fn tool_defs() -> Vec<Value> {
         t("add_fan", "Fan for fluid / conjugate_heat_transfer with a fan curve [[flow m³/h, static pressure Pa], …] (falling, from the datasheet). On enclosure 'faces' it is an intake fan blowing air in; with 'body' (a thin box inside the fluid, e.g. 2–3 cells thick) it pushes the flow through itself along 'direction' (default: the body's thinnest axis, +). The flow settles where the fan curve meets the system resistance; results report the operating flow and pressure rise. Needs a pressure outlet somewhere (vent).", json!({"faces": faces, "body": {"type": "string"}, "curve": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}}, "direction": v3s("flow direction for a body fan (optional)"), "temperature": {"type": "number", "description": "intake air °C (faces fan; default reference temperature)"}}), &["curve"]),
         t("add_grille", "Perforated plate / vent grille in a flow: a thin body across the flow whose cells pass air with Δp = ζ·½ρu², ζ from the open-area ratio (Idelchik thin perforated plate). Results report the flow through it and its pressure drop.", json!({"body": {"type": "string"}, "open_area": {"type": "number", "description": "open fraction 0..1 (e.g. 0.5)"}}), &["body", "open_area"]),
         t("add_porous_medium", "Porous body in a flow (filter, foam, fin bank as a lumped resistance): Darcy–Forchheimer loss Δp/L = μu/K + ½ρC₂u². Give permeability_m2 (K) and/or inertial_coeff (C₂, 1/m). Heat generation in the body still applies.", json!({"body": {"type": "string"}, "permeability_m2": {"type": "number"}, "inertial_coeff": {"type": "number"}}), &["body"]),
+        t("add_pcb_copper_loss", "Copper (I²R) loss of a DC current in one net of an imported KiCad board as a heat source for steady/transient thermal and conjugate heat transfer: the pcb_dc solution from pad 'from' to pad 'to' (REFERENCE.PAD) at 'current' A is mapped onto the board's copper. Reports the loss and the net resistance.", json!({"body": {"type": "string", "description": "the board body (default name Board)"}, "from": {"type": "string"}, "to": {"type": "string"}, "current": {"type": "number"}, "net": {"type": "string"}}), &["body", "from", "to", "current"]),
         t("add_compact_package", "Two-resistor (JEDEC JESD15-3) compact thermal model of an electronic package body for steady/transient thermal and conjugate heat transfer: 'power' W at a junction connected through theta_jc (K/W) to the top face and theta_jb (K/W) to the board-side face ('board_side', default zmin); the package body itself does not conduct. Reports the junction temperature.", json!({"body": {"type": "string"}, "power": {"type": "number"}, "theta_jc": {"type": "number"}, "theta_jb": {"type": "number"}, "board_side": {"type": "string", "enum": ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"]}}), &["body", "power", "theta_jc", "theta_jb"]),
         t("add_port", "RF / microwave feed for full_wave_em and microwave_heating: a current sheet on the faces (e.g. a waveguide opening on the cavity wall, usually an Enclosure face) delivering 'power' watts with the electric field along 'polarization'. profile te10 (default) = half-sine across the face like a rectangular waveguide's TE10 mode; uniform = constant.", json!({"faces": faces, "power": {"type": "number", "description": "delivered power [W], e.g. 800 for a domestic oven"}, "polarization": {"type": "string", "enum": ["x", "y", "z"], "description": "E-field direction; must lie in the face (for a WR-340 feed: along the short side)"}, "profile": {"type": "string", "enum": ["te10", "uniform"]}}), &["faces", "power", "polarization"]),
         t("add_outlet", "Fluid pressure outlet [Pa] (usually Enclosure.xmax, 0 Pa).", json!({"faces": faces, "pressure": {"type": "number"}}), &["faces"]),

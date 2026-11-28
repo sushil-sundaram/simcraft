@@ -730,6 +730,48 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             tbc.retain(|(e, d), _| neighbour(*e as usize, *d as usize).is_none());
         }
     }
+    // compact packages: the body's cells are the (isothermal) junction carrying the power; each
+    // top / board face connects to the outside through its area share of θJC / θJB, sides adiabatic
+    let mut pkg_of = vec![usize::MAX; ne];
+    let mut pkgs: Vec<(u32, String, usize, usize, f64, f64)> = Vec::new(); // id, body, top dir, board dir, G top / face, G board / face
+    if energy {
+        for it in &model.loads {
+            let Load::CompactPackage { body, power, theta_jc, theta_jb, board_side } = &it.load else { continue };
+            if !(*theta_jc > 0.0 && *theta_jb > 0.0) {
+                bail!("compact package #{}: θJC and θJB must be > 0 K/W", it.id);
+            }
+            let bd = ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"].iter().position(|x| *x == board_side.as_str()).unwrap_or(4);
+            let els = mesh.body_elems(body)?;
+            let k = pkgs.len();
+            for &e in &els {
+                pkg_of[e] = k;
+                q_elem[e] += power / (els.len() as f64 * h * h * h);
+            }
+            let count = |d: usize| els.iter().filter(|&&e| neighbour(e, d).is_none_or(|n2| pkg_of[n2] != k)).count().max(1) as f64;
+            let (nt, nbd) = (count(bd ^ 1), count(bd));
+            pkgs.push((it.id, body.clone(), bd ^ 1, bd, 1.0 / theta_jc / nt, 1.0 / theta_jb / nbd));
+        }
+    }
+    if energy {
+        let (heat, info) = crate::fem::pcb_joule(model, mesh)?;
+        for (e, w) in heat {
+            q_elem[e] += w / (h * h * h);
+        }
+        for (id, w, r) in info {
+            res.quantity(&format!("Copper loss #{id}"), w, "W");
+            res.quantity(&format!("Net resistance #{id}"), r, "mΩ");
+        }
+    }
+    let pkg_share = |k: usize, d: usize| -> f64 {
+        let p = &pkgs[k];
+        if d == p.2 {
+            p.4
+        } else if d == p.3 {
+            p.5
+        } else {
+            0.0
+        }
+    };
     let mut temp = vec![t_ref; ne];
     // CSR pattern for the energy matrix (all cells)
     let (eptr, ecol) = {
@@ -826,7 +868,18 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                         // fluid–solid faces use the wall-function conductivity on the fluid side
                         let (k1, k2) = if (fi != usize::MAX) != (fidx[n2] != usize::MAX) { (kw[e][d / 2], kw[n2][d / 2]) } else { (kc[e][d / 2], kc[n2][d / 2]) };
                         let kh = 2.0 * k1 * k2 / (k1 + k2).max(1e-300);
-                        let dcond = kh * h;
+                        let mut dcond = kh * h;
+                        let (pe, pn) = (pkg_of[e], pkg_of[n2]);
+                        if pe != usize::MAX || pn != usize::MAX {
+                            dcond = if pe == pn {
+                                1e3 * (pkgs[pe].4 + pkgs[pe].5) * ne as f64 // junction: isothermal
+                            } else {
+                                let (pk, dd, other) = if pe != usize::MAX { (pe, d, n2) } else { (pn, d ^ 1, e) };
+                                let g = pkg_share(pk, dd);
+                                let ko = if fidx[other] != usize::MAX { kw[other][d / 2] } else { kc[other][d / 2] };
+                                if g > 0.0 { 1.0 / (1.0 / g + 1.0 / (2.0 * ko * h).max(1e-300)) } else { 0.0 }
+                            };
+                        }
                         let f = if fi != usize::MAX && fidx[n2] != usize::MAX { rcp * uf[fi][d] * out * a2 } else { 0.0 };
                         let anb = (-f).max(dcond - f / 2.0).max(0.0);
                         let dj = eptr[e] + row.binary_search(&(n2 as u32)).unwrap();
@@ -854,19 +907,21 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                                 _ => {}
                             }
                         }
+                        // a package face on the domain boundary: its θ share replaces the half cell
+                        let half = |e: usize, d: usize| if pkg_of[e] != usize::MAX { pkg_share(pkg_of[e], d) } else { 2.0 * kw[e][d / 2] * h };
                         match tbc.get(&key) {
                             Some(Tbc::Fixed(tw, _)) => {
-                                let c = 2.0 * kw[e][d / 2] * h;
+                                let c = half(e, d);
                                 val[di] += c;
                                 b[e] += c * tw;
                             }
                             Some(Tbc::Conv(hc, tamb, _)) => {
-                                let c = 1.0 / (1.0 / (2.0 * kw[e][d / 2] * h) + 1.0 / (hc * a2));
+                                let c = 1.0 / (1.0 / half(e, d).max(1e-300) + 1.0 / (hc * a2));
                                 val[di] += c;
                                 b[e] += c * tamb;
                             }
                             Some(Tbc::Rad(eps, ta, _)) => {
-                                let c = 1.0 / (1.0 / (2.0 * kw[e][d / 2] * h) + 1.0 / (h_rad(*eps, temp[e], *ta) * a2));
+                                let c = 1.0 / (1.0 / half(e, d).max(1e-300) + 1.0 / (h_rad(*eps, temp[e], *ta) * a2));
                                 val[di] += c;
                                 b[e] += c * ta;
                             }
@@ -1689,6 +1744,21 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         for (b, (mx, s, n)) in per {
             res.quantity(&format!("Max temperature of {b}"), mx, "°C");
             res.quantity(&format!("Mean temperature of {b}"), s / n, "°C");
+        }
+        for (k, pk) in pkgs.iter().enumerate() {
+            let cells: Vec<usize> = (0..ne).filter(|&e| pkg_of[e] == k).collect();
+            let tj = cells.iter().map(|&e| temp[e]).sum::<f64>() / cells.len().max(1) as f64;
+            res.quantity(&format!("Junction temperature of {}", pk.1), tj, "°C");
+            // heat leaving through the board side (θJB path)
+            let mut qb = 0.0;
+            for &e in &cells {
+                if let Some(n2) = neighbour(e, pk.3)
+                    && pkg_of[n2] != k {
+                        let ko = kc[n2][pk.3 / 2]; // wall-function conductivity on the fluid side (as assembled)
+                        qb += (temp[e] - temp[n2]) / (1.0 / pk.5 + 1.0 / (2.0 * ko * h));
+                    }
+            }
+            res.quantity(&format!("Heat to the board from {}", pk.1), qb, "W");
         }
         let tfl = fluid_elems.iter().map(|&e| temp[e]).fold(f64::NEG_INFINITY, f64::max);
         res.quantity("Max fluid temperature", tfl, "°C");

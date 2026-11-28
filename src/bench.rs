@@ -1063,6 +1063,102 @@ END-ISO-10303-21;
         }),
     });
 
+    // ---------------------------------------------------------------- electronics-cooling components (P2.7)
+    let duct = |part_thick: f64| -> Vec<(&'static str, Value)> {
+        vec![
+            ("add_box", json!({"name": "Part", "min": [96, 0, 0], "size": [part_thick, 40, 40], "material": "Aluminum 6061-T6"})),
+            ("add_enclosure", json!({"min": [0, 0, 0], "size": [200, 40, 40], "material": "Air"})),
+            ("set_analysis", json!({"type": "fluid", "cfd_scheme": "simple", "max_iterations": 3000})),
+            ("add_symmetry", json!({"faces": ["Enclosure.ymin", "Enclosure.ymax", "Enclosure.zmin", "Enclosure.zmax"]})),
+        ]
+    };
+    let zeta50 = crate::cfd::grille_zeta(0.5);
+    v.push(Case {
+        id: "grille_idelchik",
+        group: "Fluids",
+        title: "Perforated plate (50 % open) across a duct: pressure drop",
+        source: "Idelchik thin perforated plate: Δp = ζ·½ρu², ζ = (0.707(1−f)^0.375 + 1 − f)²/f²",
+        sizes: vec![4.0],
+        size_unit: "mm",
+        quick: true,
+        metrics: vec![m("grille.dp", "pressure drop at 2 m/s", zeta50 * 0.5 * 1.204 * 4.0, "Pa", 0.04)],
+        run: Box::new(move |hh| {
+            let c = new_core();
+            let mut steps = duct(8.0);
+            steps.extend([
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("add_grille", json!({"body": "Part", "open_area": 0.5})),
+                ("add_inlet", json!({"faces": ["Enclosure.xmin"], "velocity": 2.0})),
+                ("add_outlet", json!({"faces": ["Enclosure.xmax"], "pressure": 0})),
+                ("solve", json!({})),
+            ]);
+            let r = script(&c, &steps)?;
+            out(vec![qty(&r, "Grille #2 (Part): pressure drop")?], &r)
+        }),
+    });
+    // fan curve 30 Pa shut-off, 18 Pa at 50 m³/h, free delivery 100 m³/h against that grille
+    let fan_pt = {
+        let fan = |q: f64| if q <= 50.0 { 30.0 - 12.0 * q / 50.0 } else { 18.0 - 18.0 * (q - 50.0) / 50.0 };
+        let sys = |q: f64| zeta50 * 0.5 * 1.204 * (q / 3600.0 / 0.0016f64).powi(2);
+        let (mut lo, mut hi) = (0.0, 100.0);
+        for _ in 0..60 {
+            let m = 0.5 * (lo + hi);
+            if fan(m) > sys(m) { lo = m } else { hi = m }
+        }
+        lo
+    };
+    v.push(Case {
+        id: "fan_operating_point",
+        group: "Fluids",
+        title: "Intake fan blowing through a grille: operating point",
+        source: "fan curve ∩ system curve (Δp = ζ·½ρ(Q/A)²)",
+        sizes: vec![4.0],
+        size_unit: "mm",
+        quick: true,
+        metrics: vec![m("fan.q", "operating flow", fan_pt, "m³/h", 0.03)],
+        run: Box::new(move |hh| {
+            let c = new_core();
+            let mut steps = duct(8.0);
+            steps.extend([
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("add_grille", json!({"body": "Part", "open_area": 0.5})),
+                ("add_fan", json!({"faces": ["Enclosure.xmin"], "curve": [[0, 30], [50, 18], [100, 0]]})),
+                ("add_outlet", json!({"faces": ["Enclosure.xmax"], "pressure": 0})),
+                ("solve", json!({})),
+            ]);
+            let r = script(&c, &steps)?;
+            out(vec![qty(&r, "Fan #3: operating flow")?], &r)
+        }),
+    });
+    {
+        let (p, jc, jb, ha, ta, tb) = (2.0f64, 5.0f64, 10.0f64, 50.0 * 0.0004, 25.0f64, 40.0f64);
+        let a = 1.0 / jc - (1.0 / jc) * (1.0 / jc) / (1.0 / jc + ha);
+        let tj = (p + (1.0 / jc) * ha * ta / (1.0 / jc + ha) + tb / jb) / (a + 1.0 / jb);
+        v.push(Case {
+            id: "package_2r",
+            group: "Thermal",
+            title: "Two-resistor package (θJC 5, θJB 10 K/W, 2 W): junction temperature",
+            source: "JEDEC 2R network: board side 40 °C, h = 50 W/m²K to 25 °C on the 20 × 20 mm top",
+            sizes: vec![1.0],
+            size_unit: "mm",
+            quick: true,
+            metrics: vec![m("package.tj", "junction temperature", tj, "°C", 0.002)],
+            run: Box::new(|hh| {
+                let c = new_core();
+                let r = script(&c, &[
+                    ("add_box", json!({"name": "U1", "min": [0, 0, 0], "size": [20, 20, 2], "material": "Structural Steel"})),
+                    ("set_analysis", json!({"type": "steady_thermal"})),
+                    ("set_mesh", json!({"element_size_mm": hh})),
+                    ("add_temperature", json!({"faces": ["U1.zmin"], "value": 40})),
+                    ("add_convection", json!({"faces": ["U1.zmax"], "coefficient": 50, "ambient": 25})),
+                    ("add_compact_package", json!({"body": "U1", "power": 2, "theta_jc": 5, "theta_jb": 10})),
+                    ("solve", json!({})),
+                ])?;
+                out(vec![qty(&r, "Junction temperature of U1")?], &r)
+            }),
+        });
+    }
+
     // ---------------------------------------------------------------- electromagnetics
     {
         let want = EPS0 * ptfe.relative_permittivity * 0.04 * 0.04 / 0.002;

@@ -2232,6 +2232,123 @@ pub fn heat_source(model: &Model, mesh: &Mesh, load: &Load) -> Result<(Vec<usize
     Ok((els, q))
 }
 
+/// A two-resistor compact package on the mesh: its top-face and board-face nodes (each tied
+/// isothermal, the first node of each being the representative), conductances 1/θJC, 1/θJB and
+/// power; every other node of the body is listed in `inner`.
+pub struct Package {
+    pub id: u32,
+    pub body: String,
+    pub top: Vec<u32>,
+    pub board: Vec<u32>,
+    pub inner: Vec<u32>,
+    pub gc: f64,
+    pub gb: f64,
+    pub power: f64,
+    pub elems: Vec<usize>,
+}
+
+impl Package {
+    /// Junction temperature from the two face temperatures (the eliminated star node).
+    pub fn junction(&self, t: &[f64]) -> f64 {
+        (self.power + self.gc * t[self.top[0] as usize] + self.gb * t[self.board[0] as usize]) / (self.gc + self.gb)
+    }
+}
+
+/// Compact packages of the model on this mesh.
+pub fn packages(model: &Model, mesh: &Mesh) -> Result<Vec<Package>> {
+    let mut out = Vec::new();
+    for it in &model.loads {
+        let Load::CompactPackage { body, power, theta_jc, theta_jb, board_side } = &it.load else { continue };
+        if !(*theta_jc > 0.0 && *theta_jb > 0.0) || !power.is_finite() {
+            bail!("compact package #{}: θJC and θJB must be > 0 K/W", it.id);
+        }
+        let bd = ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"].iter().position(|s| *s == board_side.as_str()).ok_or_else(|| anyhow::anyhow!("compact package #{}: board_side must be xmin … zmax", it.id))?;
+        let top_d = bd ^ 1;
+        let elems = mesh.body_elems(body)?;
+        let cells: std::collections::HashSet<[u32; 3]> = elems.iter().map(|&e| mesh.elem_cell[e]).collect();
+        let (mut top, mut board) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        for &e in &elems {
+            let c = mesh.elem_cell[e];
+            for (d, set) in [(top_d, &mut top), (bd, &mut board)] {
+                let a = d / 2;
+                let mut q = [c[0] as i64, c[1] as i64, c[2] as i64];
+                q[a] += if d % 2 == 1 { 1 } else { -1 };
+                let outside = q[a] < 0 || !cells.contains(&[q[0] as u32, q[1] as u32, q[2] as u32]);
+                if outside {
+                    for (k, off) in crate::mesh::CORNER.iter().enumerate() {
+                        if off[a] == d % 2 {
+                            set.insert(mesh.elems[e][k]);
+                        }
+                    }
+                }
+            }
+        }
+        let top: Vec<u32> = top.into_iter().collect();
+        let board: Vec<u32> = board.into_iter().filter(|n| !top.contains(n)).collect();
+        if top.is_empty() || board.is_empty() {
+            bail!("compact package #{} ({body}): could not find its top and board faces on the mesh — use a smaller element size", it.id);
+        }
+        let mut inner: Vec<u32> = elems.iter().flat_map(|&e| mesh.elems[e]).filter(|n| !top.contains(n) && !board.contains(n)).collect();
+        inner.sort_unstable();
+        inner.dedup();
+        out.push(Package { id: it.id, body: body.clone(), top, board, inner, gc: 1.0 / theta_jc, gb: 1.0 / theta_jb, power: *power, elems });
+    }
+    Ok(out)
+}
+
+/// Joule heat of `Load::PcbJouleHeat` loads per mesh element [W], with (load id, total W, resistance mΩ).
+#[allow(clippy::type_complexity)]
+pub fn pcb_joule(model: &Model, mesh: &Mesh) -> Result<(Vec<(usize, f64)>, Vec<(u32, f64, f64)>)> {
+    let mut per: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+    let mut info = Vec::new();
+    for it in &model.loads {
+        let Load::PcbJouleHeat { body, from, to, current, net } = &it.load else { continue };
+        let b = model.bodies.iter().find(|b| b.name.eq_ignore_ascii_case(body)).ok_or_else(|| anyhow::anyhow!("PCB copper loss #{}: no body '{body}'", it.id))?;
+        let crate::geometry::Shape::Pcb { path, offset, data } = &b.shape else {
+            bail!("PCB copper loss #{}: '{body}' is not an imported KiCad board", it.id);
+        };
+        let thick = data.as_ref().map(|d| d.thickness).unwrap_or(1.6);
+        let (pts, summary) = crate::kicad::dc::joule_heat(path, net.as_deref(), from, to, *current, 20.0)?;
+        let total: f64 = pts.iter().map(|p| p.1).sum();
+        // copper layers sit on the board faces: sample just inside the board
+        let inset = (0.25 * mesh.h).min(0.25 * thick);
+        let xyz: Vec<V3> = pts.iter().map(|(p, _)| [offset[0] + p[0], offset[1] + p[1], offset[2] + p[2].clamp(inset, thick - inset)]).collect();
+        let loc = mesh.locate_points(&xyz);
+        let placed: f64 = pts.iter().zip(&loc).filter(|(_, l)| l.is_some()).map(|(p, _)| p.1).sum();
+        if placed <= 0.0 {
+            bail!("PCB copper loss #{}: the net's copper does not lie inside the meshed board", it.id);
+        }
+        // copper that misses an element (board edge pixels) is spread over the rest: total kept
+        let k = total / placed;
+        for ((_, w), l) in pts.iter().zip(&loc) {
+            if let Some((e, _)) = l {
+                *per.entry(*e).or_insert(0.0) += w * k;
+            }
+        }
+        info.push((it.id, total, summary["resistance_mohm"].as_f64().unwrap_or(f64::NAN)));
+    }
+    Ok((per.into_iter().collect(), info))
+}
+
+/// Junction temperatures (and the heat through each path) of the compact packages.
+pub fn package_report(model: &Model, mesh: &Mesh, t: &[f64], res: &mut Results) {
+    if let Ok((_, info)) = pcb_joule(model, mesh) {
+        for (id, w, r) in info {
+            res.quantity(&format!("Copper loss #{id}"), w, "W");
+            res.quantity(&format!("Net resistance #{id}"), r, "mΩ");
+        }
+    }
+    let Ok(pk) = packages(model, mesh) else { return };
+    for p in &pk {
+        let tj = p.junction(t);
+        let (tc, tb) = (t[p.top[0] as usize], t[p.board[0] as usize]);
+        res.quantity(&format!("Junction temperature of {}", p.body), tj, "°C");
+        res.quantity(&format!("Case (top) temperature of {}", p.body), tc, "°C");
+        res.quantity(&format!("Board-side temperature of {}", p.body), tb, "°C");
+        res.quantity(&format!("Heat to the board from {}", p.body), p.gb * (tj - tb), "W");
+    }
+}
+
 /// Conduction system with convection folded into K and loads in f (before Dirichlet).
 #[derive(Clone)]
 pub struct ThermalSystem {
@@ -2283,7 +2400,26 @@ pub fn assemble_thermal_k(model: &Model, mesh: &Mesh, elem_q: Option<&[f64]>, se
         None => mesh.elems.clone(),
     };
     let ties = mesh.interface_ties();
-    let mut k = NodeSparse::new_with_edges(nn, &elems, &ties, 1);
+    // compact packages: no conduction through the body; faces tied isothermal; junction star
+    let pkgs = packages(model, mesh)?;
+    let mut pkg_elem = vec![false; mesh.elems.len()];
+    let mut edges = ties.clone();
+    for p in &pkgs {
+        for &e in &p.elems {
+            pkg_elem[e] = true;
+        }
+        for set in [&p.top, &p.board] {
+            for &n in &set[1..] {
+                edges.push((set[0], n));
+            }
+        }
+        for &n in &p.inner {
+            edges.push((p.top[0], n));
+        }
+        edges.push((p.top[0], p.board[0]));
+    }
+    let on = |e: usize| on(e) && !pkg_elem[e];
+    let mut k = NodeSparse::new_with_edges(nn, &elems, &edges, 1);
     k.hang = mesh.hang_ctx();
     let kax = hex_conduction_unit_axes();
     let general: Vec<Option<[Vec<f64>; 4]>> = (0..mesh.elems.len()).into_par_iter().map(|e| (on(e) && mesh.is_fitted(e)).then(|| hex_conduction_general(&elem_xyz_m(mesh, e)))).collect();
@@ -2368,6 +2504,13 @@ pub fn assemble_thermal_k(model: &Model, mesh: &Mesh, elem_q: Option<&[f64]>, se
             _ => {}
         }
     }
+    for (e, w) in pcb_joule(model, mesh)?.0 {
+        let nv = node_volumes(mesh, e);
+        let vt: f64 = nv.iter().sum();
+        for (a, &n) in mesh.elems[e].iter().enumerate() {
+            f[n as usize] += w * nv[a] / vt.max(1e-300);
+        }
+    }
     if let Some(q) = elem_q {
         for (e, en) in mesh.elems.iter().enumerate().filter(|(e, _)| on(*e)) {
             let nv = node_volumes(mesh, e);
@@ -2380,6 +2523,27 @@ pub fn assemble_thermal_k(model: &Model, mesh: &Mesh, elem_q: Option<&[f64]>, se
         if *c != 0.0 {
             k.add_diag(n, *c);
         }
+    }
+    for p in &pkgs {
+        // isothermal faces (strong ties), floating body nodes follow the top face (weak ties)
+        let tie = 1e4 * (p.gc + p.gb);
+        for set in [&p.top, &p.board] {
+            for &n in &set[1..] {
+                k.add_symmetric_pair(set[0] as usize, n as usize, &[tie]);
+            }
+        }
+        for &n in &p.inner {
+            k.add_symmetric_pair(p.top[0] as usize, n as usize, &[1e-6 * (p.gc + p.gb)]);
+        }
+        // junction star eliminated: P at J, J–top 1/θJC, J–board 1/θJB
+        let (gc, gb, sg) = (p.gc, p.gb, p.gc + p.gb);
+        let (t0, b0) = (p.top[0] as usize, p.board[0] as usize);
+        k.add_block(t0, t0, &[gc - gc * gc / sg]);
+        k.add_block(b0, b0, &[gb - gb * gb / sg]);
+        k.add_block(t0, b0, &[-gc * gb / sg]);
+        k.add_block(b0, t0, &[-gc * gb / sg]);
+        f[t0] += p.power * gc / sg;
+        f[b0] += p.power * gb / sg;
     }
     if !ties.is_empty() {
         let avg_k = mesh.materials.iter().map(|m| m.thermal_conductivity).sum::<f64>() / mesh.materials.len().max(1) as f64;
@@ -2475,6 +2639,7 @@ pub fn thermal(model: &Model, mesh: &Mesh, elem_q: Option<&[f64]>, prog: Prog, r
     }
     res.info.dofs += nn;
     thermal_post(mesh, &t, Some(&used), res);
+    package_report(model, mesh, &t, res);
     if let Some(r) = &rad {
         radiation_quantities(r, &t, res);
     }

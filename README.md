@@ -85,6 +85,7 @@ density, permanent magnet, velocity inlet, pressure outlet.
   buoyancy, conjugate heat transfer.
 - **Mesher**: voxel hex mesh of a CSG model (add/subtract boxes, cylinders, spheres, closed STL files).
 - **Local refinement (P2.5)**: 2:1-balanced octree meshes refined per face / body, automatically at small features, or adaptively from a Zienkiewicz–Zhu error estimate; hanging nodes are condensed inside the linear solver so every FE analysis supports them (plate with a hole: same Kt with 7× fewer elements).
+- **Electronics-cooling components (P2.7)**: fans with datasheet curves (intake or internal, operating point solved), vent grilles from open area, porous filters (Darcy–Forchheimer), JEDEC two-resistor package models with junction temperature, and a KiCad net's copper loss as a heat source.
 
 ### Validation (`cargo test --release`)
 | Case | SimCraft | Theory |
