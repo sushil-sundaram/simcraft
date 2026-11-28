@@ -135,6 +135,7 @@ pub fn transient_thermal_sel(model: &Model, mesh: &crate::mesh::Mesh, elem_q: Op
         eprintln!("[thermal] stepped {:.2} s", tprof.elapsed().as_secs_f64());
     }
     thermal_post(mesh, &t, None, res);
+    crate::fem::package_report(model, mesh, &t, res);
     if profile {
         eprintln!("[thermal] post {:.2} s", tprof.elapsed().as_secs_f64());
     }
@@ -231,6 +232,7 @@ fn transient_thermal_nl(model: &Model, mesh: &crate::mesh::Mesh, elem_q: Option<
     }
     res.history_label = "max temperature [°C]".into();
     thermal_post(mesh, &t, None, res);
+    crate::fem::package_report(model, mesh, &t, res);
     if let Some(r) = &rad {
         crate::fem::radiation_quantities(r, &t, res);
     }

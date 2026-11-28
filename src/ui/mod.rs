@@ -76,6 +76,11 @@ pub(super) enum LoadKind {
     RemoteForce,
     RemoteDisplacement,
     PointMass,
+    Porous,
+    Grille,
+    Fan,
+    Package,
+    PcbJoule,
     LumpedPort,
 }
 
@@ -94,9 +99,9 @@ impl LoadKind {
         LoadKind::RemoteDisplacement,
         LoadKind::PointMass,
     ];
-    pub(super) const THERMAL: [LoadKind; 5] = [LoadKind::Temperature, LoadKind::HeatFlux, LoadKind::Convection, LoadKind::Radiation, LoadKind::HeatGen];
+    pub(super) const THERMAL: [LoadKind; 7] = [LoadKind::Temperature, LoadKind::HeatFlux, LoadKind::Convection, LoadKind::Radiation, LoadKind::HeatGen, LoadKind::Package, LoadKind::PcbJoule];
+    pub(super) const FLUID: [LoadKind; 8] = [LoadKind::Inlet, LoadKind::Outlet, LoadKind::Fan, LoadKind::Grille, LoadKind::Porous, LoadKind::Symmetry, LoadKind::MovingWall, LoadKind::Gravity];
     pub(super) const ELECTRO: [LoadKind; 6] = [LoadKind::Voltage, LoadKind::Current, LoadKind::Coil, LoadKind::Magnet, LoadKind::Port, LoadKind::LumpedPort];
-    pub(super) const FLUID: [LoadKind; 5] = [LoadKind::Inlet, LoadKind::Outlet, LoadKind::Symmetry, LoadKind::MovingWall, LoadKind::Gravity];
 
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -125,6 +130,11 @@ impl LoadKind {
             LoadKind::RemoteForce => "Remote Force",
             LoadKind::RemoteDisplacement => "Remote Disp.",
             LoadKind::PointMass => "Point Mass",
+            LoadKind::Porous => "Porous",
+            LoadKind::Grille => "Grille",
+            LoadKind::Fan => "Fan",
+            LoadKind::Package => "Package 2R",
+            LoadKind::PcbJoule => "Copper Loss",
             LoadKind::LumpedPort => "Lumped Port",
         }
     }
@@ -158,6 +168,11 @@ impl LoadKind {
             LoadKind::RemoteForce => "↗",
             LoadKind::RemoteDisplacement => "🎯",
             LoadKind::PointMass => "⚖",
+            LoadKind::Porous => "▒",
+            LoadKind::Grille => "▦",
+            LoadKind::Fan => "✇",
+            LoadKind::Package => "▣",
+            LoadKind::PcbJoule => "♨",
             LoadKind::LumpedPort => "⏚",
         }
     }
@@ -189,6 +204,11 @@ impl LoadKind {
             LoadKind::RemoteForce => Load::RemoteForce { faces: f, point: [0.0; 3], force: [0.0; 3], moment: [0.0; 3] },
             LoadKind::RemoteDisplacement => Load::RemoteDisplacement { faces: f, point: [0.0; 3], x: None, y: None, z: None, rx: None, ry: None, rz: None, rigid: false },
             LoadKind::PointMass => Load::PointMass { faces: f, mass_kg: 1.0, point: None },
+            LoadKind::Porous => Load::PorousMedium { body: String::new(), permeability_m2: None, inertial_coeff: 100.0 },
+            LoadKind::Grille => Load::Grille { body: String::new(), open_area: 0.5 },
+            LoadKind::Fan => Load::Fan { faces: f, body: None, curve: vec![[0.0, 50.0], [60.0, 0.0]], direction: None, temperature: None },
+            LoadKind::PcbJoule => Load::PcbJouleHeat { body: String::new(), from: String::new(), to: String::new(), current: 1.0, net: None },
+            LoadKind::Package => Load::CompactPackage { body: String::new(), power: 1.0, theta_jc: 10.0, theta_jb: 20.0, board_side: "zmin".into() },
             LoadKind::LumpedPort => Load::LumpedPort { from: [0.0; 3], to: [0.0; 3], impedance: 50.0, voltage: 1.0 },
         }
     }
@@ -201,10 +221,10 @@ impl LoadKind {
         Color32::from_rgb(c[0], c[1], c[2])
     }
     pub(super) fn needs_faces(self) -> bool {
-        !matches!(self, LoadKind::Gravity | LoadKind::HeatGen | LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension | LoadKind::LumpedPort)
+        !matches!(self, LoadKind::Gravity | LoadKind::HeatGen | LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension | LoadKind::Porous | LoadKind::Grille | LoadKind::Package | LoadKind::PcbJoule | LoadKind::LumpedPort)
     }
     pub(super) fn needs_body(self) -> bool {
-        matches!(self, LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension)
+        matches!(self, LoadKind::Coil | LoadKind::Magnet | LoadKind::BoltPretension | LoadKind::Porous | LoadKind::Grille | LoadKind::Package | LoadKind::PcbJoule)
     }
     pub(super) fn applies(self, kind: AnalysisType) -> bool {
         self.sample().applies_to(kind)
@@ -288,6 +308,17 @@ pub(super) struct Forms {
     pub spring_pre: f64,
     pub spring_to: String,
     pub remote_pt: [f64; 3],
+    pub porous_k: f64,
+    pub porous_c2: f64,
+    pub grille_open: f64,
+    pub fan_curve: String,
+    pub pkg_power: f64,
+    pub pkg_jc: f64,
+    pub pkg_jb: f64,
+    pub pkg_side: String,
+    pub pcb_from: String,
+    pub pcb_to: String,
+    pub pcb_amps: f64,
     pub lp_from: [f64; 3],
     pub lp_to: [f64; 3],
     pub lp_z: f64,
@@ -361,6 +392,17 @@ impl Default for Forms {
             spring_pre: 0.0,
             spring_to: String::new(),
             remote_pt: [0.0; 3],
+            porous_k: 0.0,
+            porous_c2: 100.0,
+            grille_open: 0.5,
+            fan_curve: "0:50, 30:35, 60:0".into(),
+            pkg_power: 1.0,
+            pkg_jc: 10.0,
+            pkg_jb: 20.0,
+            pkg_side: "zmin".into(),
+            pcb_from: String::new(),
+            pcb_to: String::new(),
+            pcb_amps: 1.0,
             lp_from: [0.0; 3],
             lp_to: [0.0, 0.0, 1.0],
             lp_z: 50.0,

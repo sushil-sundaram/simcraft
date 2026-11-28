@@ -174,6 +174,14 @@ impl Session {
     pub fn mesh_valid(&self) -> bool {
         self.mesh.as_ref().is_some_and(|m| m.elems.len() <= mesh::max_cells_for(&self.model)) && self.mesh_rev == self.geom_rev && self.mesh_mode == (self.model.mesh_with_enclosure(), self.model.mesh_fitted())
     }
+    /// Error unless a body of that name (case-insensitive) exists.
+    pub fn find_body(&self, name: &str) -> Result<()> {
+        if self.model.bodies.iter().any(|b| b.name.eq_ignore_ascii_case(name.trim())) {
+            Ok(())
+        } else {
+            bail!("no body named '{name}' (bodies: {})", self.model.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", "))
+        }
+    }
     pub fn ensure_mesh(&mut self) -> Result<Arc<Mesh>> {
         if self.mesh_valid() {
             return Ok(self.mesh.clone().unwrap());
@@ -688,7 +696,8 @@ fn tool_may_mutate(tool: &str) -> bool {
             | "add_inlet" | "add_moving_wall" | "add_port" | "add_outlet"
             | "add_contact" | "remove_contact" | "clear_contacts"
             | "add_bolt_pretension" | "add_spring" | "add_remote_force"
-            | "add_remote_displacement" | "add_point_mass" | "add_lumped_port"
+            | "add_remote_displacement" | "add_point_mass" | "add_porous_medium" | "add_grille" | "add_fan" | "add_compact_package" | "add_pcb_copper_loss"
+            | "add_lumped_port"
     )
 }
 
@@ -1234,6 +1243,68 @@ impl Core {
                     bail!("profile must be te10 or uniform");
                 }
                 Ok(load_out(s.add_load(Load::Port { faces: faces(a)?, power, polarization, profile })?))
+            }
+            "add_porous_medium" => {
+                let body = opt_str(a, "body").ok_or_else(|| anyhow!("missing 'body'"))?.to_string();
+                s.find_body(&body)?;
+                let k = opt_num(a, "permeability_m2");
+                let c2 = opt_num(a, "inertial_coeff").unwrap_or(0.0);
+                if k.is_some_and(|k| !(k > 0.0)) || !(c2 >= 0.0) || (k.is_none() && c2 == 0.0) {
+                    bail!("give permeability_m2 > 0 (Darcy) and/or inertial_coeff > 0 (Forchheimer, 1/m)");
+                }
+                Ok(load_out(s.add_load(Load::PorousMedium { body, permeability_m2: k, inertial_coeff: c2 })?))
+            }
+            "add_grille" => {
+                let body = opt_str(a, "body").ok_or_else(|| anyhow!("missing 'body' (a thin plate body across the flow)"))?.to_string();
+                s.find_body(&body)?;
+                let f = num(a, "open_area")?;
+                if !(f > 0.0 && f < 1.0) {
+                    bail!("open_area must be between 0 and 1 (fraction of the plate that is open)");
+                }
+                Ok(load_out(s.add_load(Load::Grille { body, open_area: f })?))
+            }
+            "add_fan" => {
+                let curve: Vec<[f64; 2]> = serde_json::from_value(a.get("curve").cloned().unwrap_or(Value::Null)).map_err(|_| anyhow!("curve must be [[flow m³/h, pressure Pa], …]"))?;
+                crate::cfd::FanCurve::new(&curve)?;
+                let body = opt_str(a, "body").map(String::from);
+                if let Some(b) = &body {
+                    s.find_body(b)?;
+                }
+                let faces = if body.is_none() { faces(a)? } else { Vec::new() };
+                let direction = match a.get("direction") {
+                    Some(v) if !v.is_null() => Some(v3(a, "direction")?),
+                    _ => None,
+                };
+                Ok(load_out(s.add_load(Load::Fan { faces, body, curve, direction, temperature: opt_num(a, "temperature") })?))
+            }
+            "add_pcb_copper_loss" => {
+                let body = opt_str(a, "body").ok_or_else(|| anyhow!("missing 'body' (the imported KiCad board)"))?.to_string();
+                let b = s.model.bodies.iter().find(|b| b.name.eq_ignore_ascii_case(&body)).ok_or_else(|| anyhow!("no body named '{body}'"))?;
+                if !matches!(b.shape, Shape::Pcb { .. }) {
+                    bail!("'{body}' is not an imported KiCad board (import_kicad)");
+                }
+                let from = opt_str(a, "from").ok_or_else(|| anyhow!("missing 'from' (pad REFERENCE.PAD, e.g. U1.3)"))?.to_string();
+                let to = opt_str(a, "to").ok_or_else(|| anyhow!("missing 'to' (pad REFERENCE.PAD)"))?.to_string();
+                let current = num(a, "current")?;
+                if !(current > 0.0 && current.is_finite()) {
+                    bail!("current must be > 0 A");
+                }
+                Ok(load_out(s.add_load(Load::PcbJouleHeat { body, from, to, current, net: opt_str(a, "net").map(String::from) })?))
+            }
+            "add_compact_package" => {
+                let body = opt_str(a, "body").ok_or_else(|| anyhow!("missing 'body' (the package)"))?.to_string();
+                s.find_body(&body)?;
+                let power = num(a, "power")?;
+                let jc = num(a, "theta_jc")?;
+                let jb = num(a, "theta_jb")?;
+                if !(power >= 0.0) || !(jc > 0.0) || !(jb > 0.0) {
+                    bail!("power must be ≥ 0 W and theta_jc, theta_jb > 0 K/W");
+                }
+                let side = opt_str(a, "board_side").unwrap_or("zmin").to_lowercase();
+                if !["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"].contains(&side.as_str()) {
+                    bail!("board_side must be xmin, xmax, ymin, ymax, zmin or zmax");
+                }
+                Ok(load_out(s.add_load(Load::CompactPackage { body, power, theta_jc: jc, theta_jb: jb, board_side: side })?))
             }
             "add_lumped_port" => {
                 let from = v3(a, "from")?;
@@ -2669,6 +2740,11 @@ pub fn tool_defs() -> Vec<Value> {
         t("add_magnet", "Permanent magnet: remanent flux density vector [T] in a body (e.g. [0,0,1.3] for N42 magnetised along +Z). Use material 'NdFeB Magnet (N42)'.", json!({"body": {"type": "string"}, "remanence": v3s("[Brx, Bry, Brz] T")}), &["body", "remanence"]),
         t("add_inlet", "Fluid velocity inlet [m/s] flowing into the domain through faces (usually Enclosure.xmin). For conjugate heat transfer, 'temperature' is the inflow temperature (default: reference temperature, 22 °C).", json!({"faces": faces, "velocity": {"type": "number"}, "temperature": {"type": "number", "description": "°C"}}), &["faces", "velocity"]),
         t("add_moving_wall", "No-slip wall sliding tangentially with the given velocity [m/s] (lid-driven cavity, conveyor belt). Fluid and conjugate heat transfer analyses.", json!({"faces": faces, "velocity": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "m/s"}}), &["faces", "velocity"]),
+        t("add_fan", "Fan for fluid / conjugate_heat_transfer with a fan curve [[flow m³/h, static pressure Pa], …] (falling, from the datasheet). On enclosure 'faces' it is an intake fan blowing air in; with 'body' (a thin box inside the fluid, e.g. 2–3 cells thick) it pushes the flow through itself along 'direction' (default: the body's thinnest axis, +). The flow settles where the fan curve meets the system resistance; results report the operating flow and pressure rise. Needs a pressure outlet somewhere (vent).", json!({"faces": faces, "body": {"type": "string"}, "curve": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}}, "direction": v3s("flow direction for a body fan (optional)"), "temperature": {"type": "number", "description": "intake air °C (faces fan; default reference temperature)"}}), &["curve"]),
+        t("add_grille", "Perforated plate / vent grille in a flow: a thin body across the flow whose cells pass air with Δp = ζ·½ρu², ζ from the open-area ratio (Idelchik thin perforated plate). Results report the flow through it and its pressure drop.", json!({"body": {"type": "string"}, "open_area": {"type": "number", "description": "open fraction 0..1 (e.g. 0.5)"}}), &["body", "open_area"]),
+        t("add_porous_medium", "Porous body in a flow (filter, foam, fin bank as a lumped resistance): Darcy–Forchheimer loss Δp/L = μu/K + ½ρC₂u². Give permeability_m2 (K) and/or inertial_coeff (C₂, 1/m). Heat generation in the body still applies.", json!({"body": {"type": "string"}, "permeability_m2": {"type": "number"}, "inertial_coeff": {"type": "number"}}), &["body"]),
+        t("add_pcb_copper_loss", "Copper (I²R) loss of a DC current in one net of an imported KiCad board as a heat source for steady/transient thermal and conjugate heat transfer: the pcb_dc solution from pad 'from' to pad 'to' (REFERENCE.PAD) at 'current' A is mapped onto the board's copper. Reports the loss and the net resistance.", json!({"body": {"type": "string", "description": "the board body (default name Board)"}, "from": {"type": "string"}, "to": {"type": "string"}, "current": {"type": "number"}, "net": {"type": "string"}}), &["body", "from", "to", "current"]),
+        t("add_compact_package", "Two-resistor (JEDEC JESD15-3) compact thermal model of an electronic package body for steady/transient thermal and conjugate heat transfer: 'power' W at a junction connected through theta_jc (K/W) to the top face and theta_jb (K/W) to the board-side face ('board_side', default zmin); the package body itself does not conduct. Reports the junction temperature.", json!({"body": {"type": "string"}, "power": {"type": "number"}, "theta_jc": {"type": "number"}, "theta_jb": {"type": "number"}, "board_side": {"type": "string", "enum": ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"]}}), &["body", "power", "theta_jc", "theta_jb"]),
         t("add_lumped_port", "Lumped port for broadband_em: a resistive source across the gap between two conductors (antenna feed, trace end, connector). 'from' and 'to' (mm) lie on the two conductors on a line parallel to x, y or z; the line must cross at least one cell of air or dielectric. 'impedance' (default 50 Ω) is the source / termination resistance and the S-parameter reference; 'voltage' (default 1 V peak) drives it, 0 = passive matched termination. Results: S11 (and S21 … to other ports), Zin, VSWR, resonance, bandwidth.", json!({"from": v3s("Point on the first conductor [x,y,z] mm"), "to": v3s("Point on the second conductor [x,y,z] mm (differs from 'from' along one axis)"), "impedance": {"type": "number", "description": "Ω (default 50)"}, "voltage": {"type": "number", "description": "source amplitude V (default 1; 0 = passive termination)"}}), &["from", "to"]),
         t("add_port", "RF / microwave feed for full_wave_em and microwave_heating: a current sheet on the faces (e.g. a waveguide opening on the cavity wall, usually an Enclosure face) delivering 'power' watts with the electric field along 'polarization'. profile te10 (default) = half-sine across the face like a rectangular waveguide's TE10 mode; uniform = constant.", json!({"faces": faces, "power": {"type": "number", "description": "delivered power [W], e.g. 800 for a domestic oven"}, "polarization": {"type": "string", "enum": ["x", "y", "z"], "description": "E-field direction; must lie in the face (for a WR-340 feed: along the short side)"}, "profile": {"type": "string", "enum": ["te10", "uniform"]}}), &["faces", "power", "polarization"]),
         t("add_outlet", "Fluid pressure outlet [Pa] (usually Enclosure.xmax, 0 Pa).", json!({"faces": faces, "pressure": {"type": "number"}}), &["faces"]),

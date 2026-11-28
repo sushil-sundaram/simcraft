@@ -143,6 +143,37 @@ fn load_to_draft(id: u32, load: &Load) -> LoadDraft {
             }
             LoadKind::PointMass
         }
+        Load::PorousMedium { body: b, permeability_m2, inertial_coeff } => {
+            body = b.clone();
+            f.porous_k = permeability_m2.unwrap_or(0.0);
+            f.porous_c2 = *inertial_coeff;
+            LoadKind::Porous
+        }
+        Load::Grille { body: b, open_area } => {
+            body = b.clone();
+            f.grille_open = *open_area;
+            LoadKind::Grille
+        }
+        Load::Fan { body: b, curve, .. } => {
+            body = b.clone().unwrap_or_default();
+            f.fan_curve = curve.iter().map(|p| format!("{}:{}", p[0], p[1])).collect::<Vec<_>>().join(", ");
+            LoadKind::Fan
+        }
+        Load::CompactPackage { body: b, power, theta_jc, theta_jb, board_side } => {
+            body = b.clone();
+            f.pkg_power = *power;
+            f.pkg_jc = *theta_jc;
+            f.pkg_jb = *theta_jb;
+            f.pkg_side = board_side.clone();
+            LoadKind::Package
+        }
+        Load::PcbJouleHeat { body: b, from, to, current, .. } => {
+            body = b.clone();
+            f.pcb_from = from.clone();
+            f.pcb_to = to.clone();
+            f.pcb_amps = *current;
+            LoadKind::PcbJoule
+        }
         Load::LumpedPort { from, to, impedance, voltage } => {
             f.lp_from = *from;
             f.lp_to = *to;
@@ -225,6 +256,11 @@ fn load_from_draft(k: LoadKind, f: &Forms, faces: Vec<String>, body: &str, is_ch
             rigid: f.remote_rigid,
         },
         LoadKind::PointMass => Load::PointMass { faces, mass_kg: f.value.max(1e-9), point: f.mass_offset.then_some(f.remote_pt) },
+        LoadKind::Porous => Load::PorousMedium { body: body.to_string(), permeability_m2: (f.porous_k > 0.0).then_some(f.porous_k), inertial_coeff: f.porous_c2 },
+        LoadKind::Grille => Load::Grille { body: body.to_string(), open_area: f.grille_open },
+        LoadKind::Fan => Load::Fan { faces, body: (!body.is_empty()).then(|| body.to_string()), curve: parse_curve(&f.fan_curve), direction: None, temperature: None },
+        LoadKind::PcbJoule => Load::PcbJouleHeat { body: body.to_string(), from: f.pcb_from.clone(), to: f.pcb_to.clone(), current: f.pcb_amps, net: None },
+        LoadKind::Package => Load::CompactPackage { body: body.to_string(), power: f.pkg_power, theta_jc: f.pkg_jc, theta_jb: f.pkg_jb, board_side: f.pkg_side.clone() },
         LoadKind::LumpedPort => Load::LumpedPort { from: f.lp_from, to: f.lp_to, impedance: f.lp_z, voltage: f.lp_v },
     }
 }
@@ -311,8 +347,37 @@ fn load_tool_args(k: LoadKind, f: &Forms, sel: &[String], body: &str, is_cht: bo
             }
             ("add_point_mass", a)
         }
+        LoadKind::Porous => {
+            let mut a = json!({"body": body, "inertial_coeff": f.porous_c2});
+            if f.porous_k > 0.0 {
+                a["permeability_m2"] = json!(f.porous_k);
+            }
+            ("add_porous_medium", a)
+        }
+        LoadKind::Grille => ("add_grille", json!({"body": body, "open_area": f.grille_open})),
+        LoadKind::Fan => {
+            let mut a = json!({"curve": parse_curve(&f.fan_curve)});
+            if body.is_empty() {
+                a["faces"] = json!(fa);
+            } else {
+                a["body"] = json!(body);
+            }
+            ("add_fan", a)
+        }
+        LoadKind::PcbJoule => ("add_pcb_copper_loss", json!({"body": body, "from": f.pcb_from, "to": f.pcb_to, "current": f.pcb_amps})),
+        LoadKind::Package => ("add_compact_package", json!({"body": body, "power": f.pkg_power, "theta_jc": f.pkg_jc, "theta_jb": f.pkg_jb, "board_side": f.pkg_side})),
         LoadKind::LumpedPort => ("add_lumped_port", json!({"from": f.lp_from, "to": f.lp_to, "impedance": f.lp_z, "voltage": f.lp_v})),
     }
+}
+
+/// "flow:pressure, …" (m³/h : Pa) → curve points.
+fn parse_curve(text: &str) -> Vec<[f64; 2]> {
+    text.split(',')
+        .filter_map(|p| {
+            let (a, b) = p.split_once(':')?;
+            Some([a.trim().parse().ok()?, b.trim().parse().ok()?])
+        })
+        .collect()
 }
 
 fn load_definition_ui(ui: &mut egui::Ui, p: &super::theme::Pal, units: UnitSystem, core: &Shared, k: LoadKind, f: &mut Forms, id_salt: &str) {
@@ -468,6 +533,66 @@ fn load_definition_ui(ui: &mut egui::Ui, p: &super::theme::Pal, units: UnitSyste
             });
             ui.checkbox(&mut f.port_te10, "Waveguide (TE10) profile");
             ui.label(RichText::new("Pick an air/dielectric opening; E-field axis must lie in the face.").small().color(p.weak));
+        }
+        LoadKind::Porous => {
+            egui::Grid::new(format!("{id_salt}-por")).num_columns(2).show(ui, |ui| {
+                ui.label("Permeability K");
+                ui.add(egui::DragValue::new(&mut f.porous_k).speed(1e-10).range(0.0..=1.0).suffix(" m²")).on_hover_text("Darcy term μ/K (0 = none)");
+                ui.end_row();
+                ui.label("Inertial C₂");
+                ui.add(egui::DragValue::new(&mut f.porous_c2).speed(1.0).range(0.0..=1e9).suffix(" 1/m")).on_hover_text("Forchheimer term ½ρC₂|u|");
+                ui.end_row();
+            });
+            ui.label(RichText::new("The body's cells pass the flow with Δp/L = μu/K + ½ρC₂u².").small().color(p.weak));
+        }
+        LoadKind::Grille => {
+            ui.horizontal(|ui| {
+                ui.label("Open area");
+                ui.add(egui::Slider::new(&mut f.grille_open, 0.02..=0.98).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+            });
+            let fo = f.grille_open;
+            let zeta = (0.707 * (1.0 - fo).powf(0.375) + 1.0 - fo).powi(2) / (fo * fo);
+            ui.label(RichText::new(format!("Loss coefficient ζ = {zeta:.1} (Idelchik, thin perforated plate): Δp = ζ·½ρu²")).small().color(p.weak));
+        }
+        LoadKind::Fan => {
+            ui.label(RichText::new("Fan curve: flow m³/h : static pressure Pa, comma separated").small().color(p.weak));
+            ui.add(egui::TextEdit::singleline(&mut f.fan_curve).desired_width(f32::INFINITY));
+            ui.label(RichText::new("Select enclosure faces for an intake fan, or set a thin body for a fan inside the box.").small().color(p.weak));
+        }
+        LoadKind::PcbJoule => {
+            egui::Grid::new(format!("{id_salt}-pcbj")).num_columns(2).show(ui, |ui| {
+                ui.label("From pad");
+                ui.add(egui::TextEdit::singleline(&mut f.pcb_from).hint_text("U1.3").desired_width(120.0));
+                ui.end_row();
+                ui.label("To pad");
+                ui.add(egui::TextEdit::singleline(&mut f.pcb_to).hint_text("J1.1").desired_width(120.0));
+                ui.end_row();
+                ui.label("Current");
+                ui.add(egui::DragValue::new(&mut f.pcb_amps).speed(0.05).range(1e-6..=1000.0).suffix(" A"));
+                ui.end_row();
+            });
+            ui.label(RichText::new("The net's DC copper loss (pcb_dc) becomes a heat source in the board.").small().color(p.weak));
+        }
+        LoadKind::Package => {
+            egui::Grid::new(format!("{id_salt}-pkg")).num_columns(2).show(ui, |ui| {
+                ui.label("Power");
+                ui.add(egui::DragValue::new(&mut f.pkg_power).speed(0.05).range(0.0..=1e5).suffix(" W"));
+                ui.end_row();
+                ui.label("θJC");
+                ui.add(egui::DragValue::new(&mut f.pkg_jc).speed(0.1).range(1e-4..=1e4).suffix(" K/W"));
+                ui.end_row();
+                ui.label("θJB");
+                ui.add(egui::DragValue::new(&mut f.pkg_jb).speed(0.1).range(1e-4..=1e4).suffix(" K/W"));
+                ui.end_row();
+                ui.label("Board side");
+                egui::ComboBox::from_id_salt(format!("{id_salt}-pkgside")).selected_text(f.pkg_side.clone()).show_ui(ui, |ui| {
+                    for sd in ["zmin", "zmax", "xmin", "xmax", "ymin", "ymax"] {
+                        ui.selectable_value(&mut f.pkg_side, sd.to_string(), sd);
+                    }
+                });
+                ui.end_row();
+            });
+            ui.label(RichText::new("JEDEC two-resistor model: junction → top face (θJC) and → board face (θJB).").small().color(p.weak));
         }
         LoadKind::BoltPretension => {
             ui.horizontal(|ui| {

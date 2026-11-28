@@ -46,6 +46,8 @@ Sizes: **S** ≈ one session, **M** ≈ 2–3, **L** ≈ 4–6, **XL** > 6.
 | P2.3 | STEP import (spike first) | M–L | unlocks real CAD parts and assemblies | done |
 | P2.4 | Contact, bolt pretension, springs, remote points | L | assemblies; best after P2.3 | done |
 | P2.5 | Local mesh refinement (octree) + adaptive error control | XL | real parts with small features; touches every FE solver | done |
+| P2.6 | Broadband FDTD: lumped ports, S-parameters, emissions spectrum, ground plane | M–L | completes the EMC story started in Tier 3 | planned |
+| P2.7 | Fans, grilles / porous media, compact package models, PCB Joule heat | M | Icepak parity for boards and enclosures | done |
 | P2.6 | Broadband FDTD: lumped ports, S-parameters, emissions spectrum, ground plane | M–L | completes the EMC story started in Tier 3 | done |
 | P2.7 | Fans, grilles / porous media, compact package models, PCB Joule heat | M | Icepak parity for boards and enclosures | planned |
 | P2.8 | Transient CFD + k-ω SST turbulence | L | unsteady flows, better separated-flow accuracy | planned |
@@ -204,6 +206,14 @@ Trilinear hex-mesh point locator and straight-line path sampling (`Mesh::locate_
 - **PCB Joule heat**: `pcb_dc` copper loss mapped onto the board as a heat source in thermal / CHT.
 - **Validate**: operating point = fan curve ∩ system curve; perforated-plate Δp vs Idelchik; 2R model
   junction temperature vs the hand calculation.
+- **Done**: intake fans (velocity inlet whose flow is set by an outer secant iteration on fan curve −
+  system pressure) and internal fans (thin body with a pressure-rise body force, same iteration);
+  grilles (ζ from open area, Idelchik) and porous bodies (Darcy–Forchheimer, implicit sink with a
+  deferred correction to the face velocity); opening backflow at pressure outlets (½ρu² entry
+  loss); JEDEC 2R packages in the FE thermal (isothermal faces, junction eliminated exactly) and CHT
+  (junction cells, θ shares per face) solvers; PCB copper loss from `pcb_dc` mapped onto the board.
+  Validated: fan points within 0.1 %, grille Δp 3 %, Darcy Δp 0.7 %, 2R Tj exact, copper loss =
+  I²R with full energy balance (`tests/cooling.rs`).
 
 ### P2.8 Transient CFD + k-ω SST (L)
 

@@ -44,6 +44,77 @@ enum Bc {
     Outlet(f64),
 }
 
+/// Fan curve: static pressure [Pa] against flow [m³/h], falling.
+#[derive(Clone, Debug)]
+pub struct FanCurve {
+    pts: Vec<[f64; 2]>,
+}
+
+impl FanCurve {
+    pub fn new(curve: &[[f64; 2]]) -> Result<FanCurve> {
+        let mut pts: Vec<[f64; 2]> = curve.to_vec();
+        if pts.len() < 2 || pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite() || p[0] < 0.0) {
+            bail!("a fan curve needs at least two points [flow m³/h, pressure Pa] with flow ≥ 0");
+        }
+        pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        if pts.windows(2).any(|w| w[1][1] > w[0][1] + 1e-9 || w[1][0] <= w[0][0]) {
+            bail!("the fan curve must fall: pressure decreasing as the flow rises");
+        }
+        Ok(FanCurve { pts })
+    }
+    /// Pressure rise [Pa] at `q` [m³/h] (linear, extrapolated past free delivery).
+    pub fn pressure(&self, q: f64) -> f64 {
+        let p = &self.pts;
+        let seg = p.windows(2).find(|w| q <= w[1][0]).unwrap_or(&p[p.len() - 2..]);
+        let (a, b) = (seg[0], seg[1]);
+        if q <= p[0][0] {
+            return p[0][1];
+        }
+        a[1] + (b[1] - a[1]) * (q - a[0]) / (b[0] - a[0])
+    }
+    /// Flow [m³/h] the fan delivers against `dp` [Pa] (0 above shut-off).
+    pub fn flow(&self, dp: f64) -> f64 {
+        let p = &self.pts;
+        if dp >= p[0][1] {
+            return p[0][0];
+        }
+        let seg = p.windows(2).find(|w| dp >= w[1][1]).unwrap_or(&p[p.len() - 2..]);
+        let (a, b) = (seg[0], seg[1]);
+        if (a[1] - b[1]).abs() < 1e-12 {
+            return b[0];
+        }
+        (a[0] + (b[0] - a[0]) * (a[1] - dp) / (a[1] - b[1])).max(0.0)
+    }
+    pub fn free_delivery(&self) -> f64 {
+        self.flow(0.0)
+    }
+    pub fn points(&self) -> &[[f64; 2]] {
+        &self.pts
+    }
+}
+
+/// Loss coefficient ζ of a thin perforated plate with open-area ratio `f` (Idelchik, diagram 8-1:
+/// ζ = (0.707 (1 − f)^0.375 + 1 − f)² / f², referred to the approach velocity).
+pub fn grille_zeta(f: f64) -> f64 {
+    (0.707 * (1.0 - f).powf(0.375) + 1.0 - f).powi(2) / (f * f)
+}
+
+/// A flow component made of cells: porous medium, grille or internal fan.
+struct FlowPart {
+    id: u32,
+    label: String,
+    name: String,
+    elems: Vec<usize>,
+    /// Darcy ν/K [1/s] and Forchheimer C₂ [1/m].
+    nuk: f64,
+    c2: f64,
+    /// Main axis (thinnest dimension for grilles and fans) and the thickness along it [m].
+    axis: usize,
+    thick: f64,
+    fan: Option<(FanCurve, [f64; 3])>,
+    zeta: Option<f64>,
+}
+
 /// LVEL: effective-to-molecular viscosity ratio from Spalding's law, given Re_L = |u| L / ν.
 pub fn lvel_ratio(re_l: f64) -> f64 {
     lvel_law(re_l).0
@@ -280,16 +351,75 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         let ne = elem_of[cid([q[0] as u32, q[1] as u32, q[2] as u32])];
         (ne != u32::MAX).then_some(ne as usize)
     };
-    let fluid_elems: Vec<usize> = (0..mesh.elems.len()).filter(|&e| mesh.elem_region[e] == REGION_ENCLOSURE).collect();
+    // flow components: their (solid-body) cells carry the flow
+    let mut parts: Vec<FlowPart> = Vec::new();
+    for it in &model.loads {
+        let (name, nuk_k, c2, zeta, fan) = match &it.load {
+            Load::PorousMedium { body, permeability_m2, inertial_coeff } => {
+                if permeability_m2.is_some_and(|k| !(k > 0.0)) || !(*inertial_coeff >= 0.0) {
+                    bail!("porous medium #{}: permeability must be > 0 and the inertial coefficient ≥ 0", it.id);
+                }
+                (body.clone(), *permeability_m2, *inertial_coeff, None, None)
+            }
+            Load::Grille { body, open_area } => {
+                if !(*open_area > 0.0 && *open_area < 1.0) {
+                    bail!("grille #{}: open area must be between 0 and 1 (e.g. 0.5 for 50 %)", it.id);
+                }
+                (body.clone(), None, 0.0, Some(grille_zeta(*open_area)), None)
+            }
+            Load::Fan { body: Some(body), curve, direction, .. } => (body.clone(), None, 0.0, None, Some((FanCurve::new(curve)?, direction.unwrap_or([0.0; 3])))),
+            _ => continue,
+        };
+        let elems = mesh.body_elems(&name)?;
+        let (mut lo, mut hi) = ([usize::MAX; 3], [0usize; 3]);
+        for &e in &elems {
+            let c = mesh.elem_cell[e];
+            for a in 0..3 {
+                lo[a] = lo[a].min(c[a] as usize);
+                hi[a] = hi[a].max(c[a] as usize + 1);
+            }
+        }
+        let ext = [0, 1, 2].map(|a| (hi[a] - lo[a]) as f64 * h);
+        let thin = (0..3).min_by(|&a, &b| ext[a].total_cmp(&ext[b])).unwrap();
+        let (mut axis, mut fan) = (thin, fan);
+        if let Some((_, d)) = &mut fan {
+            let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if n > 1e-12 {
+                *d = d.map(|v| v / n);
+                axis = (0..3).max_by(|&a, &b| d[a].abs().total_cmp(&d[b].abs())).unwrap();
+            } else {
+                d[thin] = 1.0;
+            }
+        }
+        let thick = ext[axis];
+        let c2 = match zeta {
+            Some(z) => z / thick, // ζ·½ρu² over the plate thickness
+            None => c2,
+        };
+        parts.push(FlowPart { id: it.id, label: it.load.label().to_string(), name, elems, nuk: nuk_k.map(|k| 1.0 / k).unwrap_or(0.0), c2, axis, thick, fan, zeta });
+    }
+    let mut in_part = vec![usize::MAX; mesh.elems.len()];
+    for (k, pt) in parts.iter().enumerate() {
+        for &e in &pt.elems {
+            in_part[e] = k;
+        }
+    }
+    let fluid_elems: Vec<usize> = (0..mesh.elems.len()).filter(|&e| mesh.elem_region[e] == REGION_ENCLOSURE || in_part[e] != usize::MAX).collect();
     if fluid_elems.is_empty() {
         bail!("no fluid region: add an enclosure (GEOMETRY ▸ Enclosure) filled with Air or Water");
     }
-    let fmat = mesh.materials[mesh.elem_mat[fluid_elems[0]] as usize].clone();
+    let Some(&e_fluid) = fluid_elems.iter().find(|&&e| mesh.elem_region[e] == REGION_ENCLOSURE) else {
+        bail!("no fluid region: add an enclosure (GEOMETRY ▸ Enclosure) filled with Air or Water");
+    };
+    let fmat = mesh.materials[mesh.elem_mat[e_fluid] as usize].clone();
     if !fmat.is_fluid || fmat.dynamic_viscosity <= 0.0 {
         bail!("the enclosure material '{}' is not a fluid: use Air, Water or Engine Oil", fmat.name);
     }
     let (rho, mu) = (fmat.density, fmat.dynamic_viscosity);
     let nu = mu / rho;
+    for pt in &mut parts {
+        pt.nuk *= nu; // ν/K
+    }
     let cp = fmat.specific_heat;
     let t_ref = st.reference_temperature;
     let nf = fluid_elems.len();
@@ -304,8 +434,23 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     let mut uref: f64 = 0.0;
     let mut has_inlet = false;
     let mut has_outlet = false;
+    // fans on enclosure faces: (load id, faces, curve); their flow lives in `fan_x`
+    let mut inlet_fans: Vec<(u32, Vec<(u32, u8)>, FanCurve)> = Vec::new();
     for it in &model.loads {
         let bc = match &it.load {
+            Load::Fan { faces, body: None, curve, temperature, .. } => {
+                if faces.is_empty() {
+                    bail!("fan #{}: give the enclosure faces it blows through, or a thin body inside the fluid", it.id);
+                }
+                let fc = FanCurve::new(curve)?;
+                let fs = mesh.resolve_faces(faces)?;
+                let area = fs.len() as f64 * h * h;
+                let v0 = 0.5 * fc.free_delivery() / 3600.0 / area.max(1e-30);
+                uref = uref.max(2.0 * v0);
+                inlet_fans.push((it.id, fs.iter().map(|&f| (mesh.faces[f as usize].elem, mesh.faces[f as usize].dir)).collect(), fc));
+                has_inlet = true;
+                Bc::Inlet(v0, temperature.unwrap_or(t_ref))
+            }
             Load::Inlet { velocity, temperature, .. } => {
                 uref = uref.max(velocity.abs());
                 has_inlet = true;
@@ -331,6 +476,13 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             load_faces.push((it.id, it.load.label().to_string(), keys));
         }
     }
+    // internal fans drive the flow too
+    for pt in &parts {
+        if let Some((c, _)) = &pt.fan {
+            let area = pt.elems.len() as f64 * h * h * h / pt.thick;
+            uref = uref.max(c.free_delivery() / 3600.0 / area.max(1e-30));
+        }
+    }
     // gravity / buoyancy
     let gravity = model.loads.iter().find_map(|l| match &l.load {
         Load::Gravity { acceleration } => Some(*acceleration),
@@ -338,6 +490,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     });
     let beta = fmat.thermal_expansion;
     let buoyant = energy && gravity.is_some();
+    let has_pbc = has_outlet;
     if !has_inlet && uref == 0.0 && !buoyant {
         bail!("fluid analysis needs something to drive the flow: a Velocity Inlet (+ Pressure Outlet), a Moving Wall, or — in conjugate heat transfer — gravity for natural convection");
     }
@@ -356,6 +509,64 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             };
         }
     }
+
+    // per fluid cell: flow part index (porous / grille / fan) or MAX
+    let part_of: Vec<usize> = fluid_elems.iter().map(|&e| in_part[e]).collect();
+    let has_fans = !inlet_fans.is_empty() || parts.iter().any(|p| p.fan.is_some());
+    // volume flow [m³/s] through a part along its axis (fan: along its direction), from the
+    // conservative face fluxes on its upstream boundary
+    let part_flow = |k: usize, uf: &[[f64; 6]]| -> f64 {
+        let a = parts[k].axis;
+        let sgn = parts[k].fan.as_ref().map(|(_, d)| d[a].signum()).unwrap_or(1.0);
+        let mut q = 0.0;
+        for i in 0..nf {
+            if part_of[i] != k {
+                continue;
+            }
+            let outside = match nb[i][2 * a] {
+                Bc::Fluid(j) => part_of[j] != k,
+                _ => true,
+            };
+            if outside {
+                q += uf[i][2 * a] * h * h;
+            }
+        }
+        q * sgn
+    };
+    // speed of a cell from its face velocities (exact mass flux, unlike the cell-centred value)
+    let face_speed = |i: usize, uf: &[[f64; 6]]| -> f64 { (0..3).map(|a| (0.5 * (uf[i][2 * a] + uf[i][2 * a + 1])).powi(2)).sum::<f64>().sqrt() };
+    if has_fans && st.cfd_scheme == "projection" {
+        bail!("fans need the SIMPLE scheme: set cfd_scheme to auto or simple");
+    }
+    // fan state: pressure rise [Pa] of internal fans, flow [m³/s] of inlet fans
+    let mut fan_dp: Vec<f64> = parts.iter().map(|p| p.fan.as_ref().map(|(c, _)| 0.5 * c.pressure(0.0)).unwrap_or(0.0)).collect();
+    // fluid-side (cell, face) of each intake fan's faces
+    let mut fan_cells: Vec<Vec<(usize, usize)>> = vec![Vec::new(); inlet_fans.len()];
+    for (k, f) in inlet_fans.iter().enumerate() {
+        for &(e, d) in &f.1 {
+            let e = e as usize;
+            if fidx[e] != usize::MAX && matches!(nb[fidx[e]][d as usize], Bc::Inlet(..)) {
+                fan_cells[k].push((fidx[e], d as usize));
+            } else if let Some(n2) = neighbour(e, d as usize)
+                && fidx[n2] != usize::MAX
+                && matches!(nb[fidx[n2]][(d ^ 1) as usize], Bc::Inlet(..))
+            {
+                fan_cells[k].push((fidx[n2], (d ^ 1) as usize));
+            }
+        }
+    }
+    for (k, f) in inlet_fans.iter().enumerate() {
+        if fan_cells[k].is_empty() {
+            bail!("fan #{}: its faces do not border the fluid", f.0);
+        }
+    }
+    // inward volume flow [m³/s] through intake fan k
+    let fan_flow = |k: usize, uf: &[[f64; 6]]| -> f64 { fan_cells[k].iter().map(|&(i, d)| uf[i][d] * if d % 2 == 1 { -1.0 } else { 1.0 } * h * h).sum() };
+    // outer secant iteration state: intake-fan flow [m³/s] and internal-fan pressure rise [Pa]
+    let mut fan_x: Vec<f64> = inlet_fans.iter().map(|f| 0.5 * f.2.free_delivery() / 3600.0).collect();
+    let mut fan_prev: Vec<Option<(f64, f64)>> = vec![None; inlet_fans.len()];
+    let mut fan_prevp: Vec<Option<(f64, f64)>> = vec![None; parts.len()];
+    let mut outer_steps = 0usize;
 
     // ---------------------------------------------------------------- wall distance (LVEL)
     let centre = |e: usize| {
@@ -441,7 +652,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             }
         }
     }
-    if !has_outlet {
+    if !has_pbc {
         // closed domain: pressure is defined up to a constant — pin one cell
         let di = adj[ptr[0]..ptr[1]].binary_search(&0).unwrap();
         a.vals[ptr[0] + di] += 1.0;
@@ -519,6 +730,48 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             tbc.retain(|(e, d), _| neighbour(*e as usize, *d as usize).is_none());
         }
     }
+    // compact packages: the body's cells are the (isothermal) junction carrying the power; each
+    // top / board face connects to the outside through its area share of θJC / θJB, sides adiabatic
+    let mut pkg_of = vec![usize::MAX; ne];
+    let mut pkgs: Vec<(u32, String, usize, usize, f64, f64)> = Vec::new(); // id, body, top dir, board dir, G top / face, G board / face
+    if energy {
+        for it in &model.loads {
+            let Load::CompactPackage { body, power, theta_jc, theta_jb, board_side } = &it.load else { continue };
+            if !(*theta_jc > 0.0 && *theta_jb > 0.0) {
+                bail!("compact package #{}: θJC and θJB must be > 0 K/W", it.id);
+            }
+            let bd = ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"].iter().position(|x| *x == board_side.as_str()).unwrap_or(4);
+            let els = mesh.body_elems(body)?;
+            let k = pkgs.len();
+            for &e in &els {
+                pkg_of[e] = k;
+                q_elem[e] += power / (els.len() as f64 * h * h * h);
+            }
+            let count = |d: usize| els.iter().filter(|&&e| neighbour(e, d).is_none_or(|n2| pkg_of[n2] != k)).count().max(1) as f64;
+            let (nt, nbd) = (count(bd ^ 1), count(bd));
+            pkgs.push((it.id, body.clone(), bd ^ 1, bd, 1.0 / theta_jc / nt, 1.0 / theta_jb / nbd));
+        }
+    }
+    if energy {
+        let (heat, info) = crate::fem::pcb_joule(model, mesh)?;
+        for (e, w) in heat {
+            q_elem[e] += w / (h * h * h);
+        }
+        for (id, w, r) in info {
+            res.quantity(&format!("Copper loss #{id}"), w, "W");
+            res.quantity(&format!("Net resistance #{id}"), r, "mΩ");
+        }
+    }
+    let pkg_share = |k: usize, d: usize| -> f64 {
+        let p = &pkgs[k];
+        if d == p.2 {
+            p.4
+        } else if d == p.3 {
+            p.5
+        } else {
+            0.0
+        }
+    };
     let mut temp = vec![t_ref; ne];
     // CSR pattern for the energy matrix (all cells)
     let (eptr, ecol) = {
@@ -615,7 +868,18 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                         // fluid–solid faces use the wall-function conductivity on the fluid side
                         let (k1, k2) = if (fi != usize::MAX) != (fidx[n2] != usize::MAX) { (kw[e][d / 2], kw[n2][d / 2]) } else { (kc[e][d / 2], kc[n2][d / 2]) };
                         let kh = 2.0 * k1 * k2 / (k1 + k2).max(1e-300);
-                        let dcond = kh * h;
+                        let mut dcond = kh * h;
+                        let (pe, pn) = (pkg_of[e], pkg_of[n2]);
+                        if pe != usize::MAX || pn != usize::MAX {
+                            dcond = if pe == pn {
+                                1e3 * (pkgs[pe].4 + pkgs[pe].5) * ne as f64 // junction: isothermal
+                            } else {
+                                let (pk, dd, other) = if pe != usize::MAX { (pe, d, n2) } else { (pn, d ^ 1, e) };
+                                let g = pkg_share(pk, dd);
+                                let ko = if fidx[other] != usize::MAX { kw[other][d / 2] } else { kc[other][d / 2] };
+                                if g > 0.0 { 1.0 / (1.0 / g + 1.0 / (2.0 * ko * h).max(1e-300)) } else { 0.0 }
+                            };
+                        }
                         let f = if fi != usize::MAX && fidx[n2] != usize::MAX { rcp * uf[fi][d] * out * a2 } else { 0.0 };
                         let anb = (-f).max(dcond - f / 2.0).max(0.0);
                         let dj = eptr[e] + row.binary_search(&(n2 as u32)).unwrap();
@@ -643,19 +907,21 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                                 _ => {}
                             }
                         }
+                        // a package face on the domain boundary: its θ share replaces the half cell
+                        let half = |e: usize, d: usize| if pkg_of[e] != usize::MAX { pkg_share(pkg_of[e], d) } else { 2.0 * kw[e][d / 2] * h };
                         match tbc.get(&key) {
                             Some(Tbc::Fixed(tw, _)) => {
-                                let c = 2.0 * kw[e][d / 2] * h;
+                                let c = half(e, d);
                                 val[di] += c;
                                 b[e] += c * tw;
                             }
                             Some(Tbc::Conv(hc, tamb, _)) => {
-                                let c = 1.0 / (1.0 / (2.0 * kw[e][d / 2] * h) + 1.0 / (hc * a2));
+                                let c = 1.0 / (1.0 / half(e, d).max(1e-300) + 1.0 / (hc * a2));
                                 val[di] += c;
                                 b[e] += c * tamb;
                             }
                             Some(Tbc::Rad(eps, ta, _)) => {
-                                let c = 1.0 / (1.0 / (2.0 * kw[e][d / 2] * h) + 1.0 / (h_rad(*eps, temp[e], *ta) * a2));
+                                let c = 1.0 / (1.0 / half(e, d).max(1e-300) + 1.0 / (h_rad(*eps, temp[e], *ta) * a2));
                                 val[di] += c;
                                 b[e] += c * ta;
                             }
@@ -695,7 +961,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         let (alpha, alpha_p) = (0.7f64, 0.3f64);
         let af = h * h;
         let vol = h * h * h;
-        let budget = if scheme == "simple" { max_it } else { max_it.min(2500) };
+        let budget = if scheme == "simple" || has_fans { max_it } else { max_it.min(2500) };
         let mut stalled = false;
         let dpos: Vec<usize> = (0..nf).map(|i| ptr[i] + adj[ptr[i]..ptr[i + 1]].binary_search(&(i as u32)).unwrap()).collect();
         let npos: Vec<[usize; 6]> = (0..nf)
@@ -710,7 +976,13 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             })
             .collect();
         // cell pressure gradient; boundary faces: outlet value (or 0 for corrections), else p_i
-        let cell_grad = |p: &[f64], correction: bool| -> Vec<[f64; 3]> {
+        // static pressure on a pressure-boundary face: flow leaving sees p_b; flow entering comes
+        // from the surroundings at rest ("opening"), so its static pressure is p_b − ½ρu_n²
+        let pb_face = |po: f64, i: usize, d: usize, uf: &[[f64; 6]]| -> f64 {
+            let un_in = -(uf[i][d] * if d % 2 == 1 { 1.0 } else { -1.0 });
+            if un_in > 0.0 { po - 0.5 * rho * un_in * un_in } else { po }
+        };
+        let cell_grad = |p: &[f64], correction: bool, uf: &[[f64; 6]]| -> Vec<[f64; 3]> {
             (0..nf)
                 .into_par_iter()
                 .map(|i| {
@@ -720,7 +992,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                             if correction {
                                 0.0
                             } else {
-                                po
+                                pb_face(po, i, d, uf)
                             }
                         }
                         _ => p[i],
@@ -774,7 +1046,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                 last_energy_t.clone_from(&temp);
             }
             // ---- momentum coefficients (same off-diagonals for all three components)
-            let gp = cell_grad(&p, false);
+            let gp = cell_grad(&p, false, &uf);
             val.iter_mut().for_each(|v| *v = 0.0);
             let mut extra = vec![[0.0f64; 3]; nf];
             let mut src = vec![[0.0f64; 3]; nf];
@@ -808,10 +1080,32 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                             src[i][ax] += anb * uf[i][d];
                         }
                         Bc::Outlet(_) => {
+                            // inflow enters normal to the opening (no tangential momentum)
                             val[dpos[i]] += f.max(0.0);
-                            for comp in 0..3 {
-                                src[i][comp] += (-f).max(0.0) * uc[i][comp];
+                            src[i][ax] += (-f).max(0.0) * uc[i][ax];
+                            if f < 0.0 {
+                                for comp in 0..3 {
+                                    if comp != ax {
+                                        extra[i][comp] += -f;
+                                    }
+                                }
                             }
+                        }
+                    }
+                }
+                if part_of[i] != usize::MAX {
+                    let pt = &parts[part_of[i]];
+                    let c = vol * (pt.nuk + 0.5 * pt.c2 * face_speed(i, &uf));
+                    // implicit on the cell velocity, deferred correction to the (mass-conserving)
+                    // face velocity: at convergence the loss is exactly c·u_face
+                    for comp in 0..3 {
+                        extra[i][comp] += c;
+                        src[i][comp] += c * (uc[i][comp] - 0.5 * (uf[i][2 * comp] + uf[i][2 * comp + 1]));
+                    }
+                    if let Some((_, dir)) = &pt.fan {
+                        let f = vol / rho * fan_dp[part_of[i]] / pt.thick;
+                        for comp in 0..3 {
+                            src[i][comp] += f * dir[comp];
                         }
                     }
                 }
@@ -857,6 +1151,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                             ufi[d] = ub - db * (gf - gb) + (1.0 - alpha) * (uf_old[i][d] - 0.5 * (uc[i][ax] + uc[j][ax]));
                         }
                         Bc::Outlet(po) => {
+                            let po = pb_face(po, i, d, &uf_old);
                             let gf = if up { (po - p[i]) / (h / 2.0) } else { (p[i] - po) / (h / 2.0) };
                             ufi[d] = ustar[i][ax] - dcoef[i] * (gf - gp[i][ax]) + (1.0 - alpha) * (uf_old[i][d] - uc[i][ax]);
                         }
@@ -880,7 +1175,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                     }
                 }
             }
-            if !has_outlet {
+            if !has_pbc {
                 mval[dpos[0]] += mval[dpos[0]].max(1e-300);
             }
             let mm = NodeSparse { bs: 1, ptr: ptr.clone(), adj: adj.clone(), vals: mval.clone(), hang: None, condensed: false };
@@ -907,7 +1202,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             for i in 0..nf {
                 p[i] += alpha_p * pc[i];
             }
-            let gpc = cell_grad(&pc, true);
+            let gpc = cell_grad(&pc, true, &uf);
             uf.par_iter_mut().enumerate().for_each(|(i, ufi)| {
                 for d in 0..6 {
                     let up = d % 2 == 1;
@@ -953,22 +1248,64 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                 break;
             }
             if du < 1e-5 && mres < 1e-4 && it > 10 && (!buoyant || t_change_s < 1e-6) {
-                simple_ok = true;
-                break;
+                // fans: the flow is converged for the current fan state — check the operating point
+                // and take a secant step on g = fan curve − system (an outer iteration)
+                let mut settled = true;
+                for (k, f) in inlet_fans.iter().enumerate() {
+                    let pin = fan_cells[k].iter().map(|&(i, _)| p[i]).sum::<f64>() / fan_cells[k].len() as f64;
+                    let x = fan_x[k];
+                    let g = f.2.pressure(x * 3600.0) - pin;
+                    if g.abs() > 1e-3 * f.2.pressure(0.0).abs().max(1e-9) {
+                        settled = false;
+                        let next = match fan_prev[k] {
+                            Some((xp, gp)) if (g - gp).abs() > 1e-12 => x - g * (x - xp) / (g - gp),
+                            _ => 0.5 * (x + f.2.flow(pin) / 3600.0),
+                        };
+                        fan_prev[k] = Some((x, g));
+                        fan_x[k] = next.clamp(0.02 * x.max(1e-12), (1.5 * f.2.free_delivery() / 3600.0).max(2.0 * x));
+                    }
+                }
+                for (k, pt) in parts.iter().enumerate() {
+                    if let Some((curve, _)) = &pt.fan {
+                        let x = fan_dp[k];
+                        let g = curve.pressure(part_flow(k, &uf) * 3600.0) - x;
+                        if g.abs() > 1e-3 * curve.pressure(0.0).abs().max(1e-9) {
+                            settled = false;
+                            let next = match fan_prevp[k] {
+                                Some((xp, gp)) if (g - gp).abs() > 1e-12 => x - g * (x - xp) / (g - gp),
+                                _ => x + g,
+                            };
+                            fan_prevp[k] = Some((x, g));
+                            fan_dp[k] = next;
+                        }
+                    }
+                }
+                if settled {
+                    simple_ok = true;
+                    break;
+                }
+                outer_steps += 1;
+                for (k, f) in inlet_fans.iter().enumerate() {
+                    let v = fan_x[k] / (f.1.len() as f64 * h * h);
+                    for &(i, d) in &fan_cells[k] {
+                        uf[i][d] = if d % 2 == 1 { -v } else { v };
+                    }
+                }
+                best = (f64::INFINITY, it);
             }
             let worst = du.max(mres * 0.1);
             if worst < 0.5 * best.0 {
                 best = (worst, it);
             }
             // stalled (oscillating, unsteady flow): hand over to the projection method
-            if scheme != "simple" && it > best.1 + 400 {
+            if scheme != "simple" && !has_fans && it > best.1 + 400 {
                 stalled = true;
                 break;
             }
         }
         if !simple_ok {
             let why = if du.is_finite() { format!("it did not settle (change {du:.1e}, continuity {mres:.1e} after {simple_iters} iterations)") } else { "it diverged".to_string() };
-            if scheme == "simple" || !stalled {
+            if scheme == "simple" || has_fans || !stalled {
                 if !du.is_finite() {
                     bail!("CFD (SIMPLE) diverged; try the projection scheme, a coarser mesh or a lower inlet velocity");
                 }
@@ -1050,7 +1387,13 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
                     dif += nuf * (gv - phi) / (h * h);
                 }
                 let body = if buoyant { -beta * (temp_ref[fluid_elems[i]] - t_ref) * g[comp] } else { 0.0 };
-                us[comp] = phi + dt * (-adv + dif + body);
+                let sink = if part_of[i] != usize::MAX {
+                    let pt = &parts[part_of[i]];
+                    pt.nuk + 0.5 * pt.c2 * (uc[i][0].powi(2) + uc[i][1].powi(2) + uc[i][2].powi(2)).sqrt()
+                } else {
+                    0.0
+                };
+                us[comp] = (phi + dt * (-adv + dif + body)) / (1.0 + dt * sink);
             }
         });
         // 2. provisional face velocities
@@ -1288,6 +1631,71 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         }
     }
 
+    // ---------------------------------------------------------------- flow components
+    for (k, pt) in parts.iter().enumerate() {
+        let a = pt.axis;
+        let in_body = |i: usize| part_of[i] == k;
+        let q = part_flow(k, &uf); // m³/s along +axis (fans: along their direction)
+        // static pressure 2–4 cells up- and downstream, over the part's cross-section (the
+        // pressure jump is spread over a cell or two either side by the discretisation)
+        let walk = |mut i: usize, d: usize, n: usize| -> Option<usize> {
+            for _ in 0..n {
+                match nb[i][d] {
+                    Bc::Fluid(j) => i = j,
+                    _ => return None,
+                }
+            }
+            Some(i)
+        };
+        let (mut plo, mut nlo, mut phi, mut nhi) = (0.0, 0.0, 0.0, 0.0);
+        for i in 0..nf {
+            if !in_body(i) {
+                continue;
+            }
+            if matches!(nb[i][2 * a], Bc::Fluid(j) if !in_body(j)) {
+                for n in 2..=4 {
+                    if let Some(j) = walk(i, 2 * a, n) {
+                        plo += p[j];
+                        nlo += 1.0;
+                    }
+                }
+            }
+            if matches!(nb[i][2 * a + 1], Bc::Fluid(j) if !in_body(j)) {
+                for n in 2..=4 {
+                    if let Some(j) = walk(i, 2 * a + 1, n) {
+                        phi += p[j];
+                        nhi += 1.0;
+                    }
+                }
+            }
+        }
+        let dp = if nlo > 0.0 && nhi > 0.0 { (plo / nlo - phi / nhi) * q.signum() } else { f64::NAN };
+        let tag = format!("{} #{} ({})", pt.label, pt.id, pt.name);
+        res.quantity(&format!("{tag}: flow"), q.abs() * 3600.0, "m³/h");
+        if let Some((_, _)) = &pt.fan {
+            res.quantity(&format!("{tag}: operating pressure rise"), fan_dp[k], "Pa");
+        } else if dp.is_finite() {
+            res.quantity(&format!("{tag}: pressure drop"), dp, "Pa");
+        }
+        if let Some(z) = pt.zeta {
+            res.quantity(&format!("{tag}: loss coefficient ζ"), z, "");
+        }
+    }
+    for (k, f) in inlet_fans.iter().enumerate() {
+        let pin = fan_cells[k].iter().map(|&(i, _)| p[i]).sum::<f64>() / fan_cells[k].len() as f64;
+        res.quantity(&format!("Fan #{}: operating flow", f.0), fan_flow(k, &uf) * 3600.0, "m³/h");
+        res.quantity(&format!("Fan #{}: operating pressure rise", f.0), pin, "Pa");
+    }
+    if outer_steps > 0 {
+        res.quantity("Fan operating-point iterations", outer_steps as f64, "");
+    }
+    if let Some((c, idx)) = inlet_fans.first().map(|f| (&f.2, 0usize)).or_else(|| parts.iter().find_map(|p| p.fan.as_ref().map(|(c, _)| (c, 1usize)))) {
+        let _ = idx;
+        res.history = c.points().iter().map(|p| (p[0], p[1])).collect();
+        res.history_label = "fan curve: static pressure [Pa] vs flow [m³/h]".into();
+        res.history_x = "flow [m³/h]".into();
+    }
+
     // ---------------------------------------------------------------- energy results
     if energy {
         let generated: f64 = q_elem.iter().sum::<f64>() * h * h * h;
@@ -1336,6 +1744,21 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         for (b, (mx, s, n)) in per {
             res.quantity(&format!("Max temperature of {b}"), mx, "°C");
             res.quantity(&format!("Mean temperature of {b}"), s / n, "°C");
+        }
+        for (k, pk) in pkgs.iter().enumerate() {
+            let cells: Vec<usize> = (0..ne).filter(|&e| pkg_of[e] == k).collect();
+            let tj = cells.iter().map(|&e| temp[e]).sum::<f64>() / cells.len().max(1) as f64;
+            res.quantity(&format!("Junction temperature of {}", pk.1), tj, "°C");
+            // heat leaving through the board side (θJB path)
+            let mut qb = 0.0;
+            for &e in &cells {
+                if let Some(n2) = neighbour(e, pk.3)
+                    && pkg_of[n2] != k {
+                        let ko = kc[n2][pk.3 / 2]; // wall-function conductivity on the fluid side (as assembled)
+                        qb += (temp[e] - temp[n2]) / (1.0 / pk.5 + 1.0 / (2.0 * ko * h));
+                    }
+            }
+            res.quantity(&format!("Heat to the board from {}", pk.1), qb, "W");
         }
         let tfl = fluid_elems.iter().map(|&e| temp[e]).fold(f64::NEG_INFINITY, f64::max);
         res.quantity("Max fluid temperature", tfl, "°C");

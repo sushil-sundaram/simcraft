@@ -628,6 +628,33 @@ are ignored — that exchange is computed; use them on the enclosure's outer fac
 
 ---
 
+**Electronics-cooling components** (fluid and conjugate heat transfer; SETUP ▸ FLUID / THERMAL):
+- **Fan** (`add_fan`): give the fan curve from the datasheet as flow : static pressure points
+  (m³/h : Pa, falling). On enclosure faces it is an **intake fan**; as a thin body inside the box
+  (2–3 cells thick) it is an **internal fan** pushing air through itself along its thinnest axis (or
+  `direction`). SimCraft solves the flow at a trial fan state, then moves it to the **operating
+  point** where the fan curve meets the system resistance (a few outer steps); results report the
+  operating flow and pressure rise, and the chart shows the fan curve. Fans use the SIMPLE scheme.
+- **Grille / perforated plate** (`add_grille`): a thin body across the flow with its open-area
+  ratio; the air passes with Δp = ζ·½ρu², ζ from Idelchik's thin-plate formula (ζ ≈ 4.4 at 50 %
+  open). Results: flow through it, pressure drop, ζ.
+- **Porous medium** (`add_porous_medium`): filters, foams, or a fin bank as a lumped resistance —
+  Darcy–Forchheimer Δp/L = μu/K + ½ρC₂u² with permeability K and inertial coefficient C₂. Heat
+  generation in the body still applies.
+- **Opening backflow**: where air flows *in* through a pressure outlet (a vent drawn by an internal
+  fan) it enters from the surroundings at rest, so it loses ½ρu² of static pressure on the way in.
+- **Compact package (2R)** (`add_compact_package`, also steady and transient thermal): the JEDEC
+  two-resistor model of a chip — power at a junction connected through θJC to the package top and
+  θJB to its board side (`board_side`, default zmin); the package body itself does not conduct.
+  Results: **junction temperature**, case and board-side temperatures, heat into the board.
+- **PCB copper loss** (`add_pcb_copper_loss`, also steady and transient thermal): the DC current of
+  one net of an imported KiCad board, from pad to pad, solved as in `pcb_dc`; its I²R loss is put
+  into the board's copper where it occurs. Results: copper loss and net resistance.
+- Validation (`tests/cooling.rs`, bench `grille_idelchik`, `fan_operating_point`, `package_2r`):
+  grille Δp within 3 % of Idelchik, Darcy Δp within 1 %, intake and internal fan operating points
+  within 0.1 % of the fan ∩ system curve intersection, 2R junction temperature equal to the hand
+  network (0.000 °C), and the copper loss equal to pcb_dc's I²R with all of it leaving the board.
+
 ## 8. Loads and supports reference
 
 | Load / support | Applies to | Inputs (units) | Notes |

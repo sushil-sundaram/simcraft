@@ -263,6 +263,32 @@ pub(super) fn draw_load_glyphs(
                     draw_arrow_3d(cam, rect, painter, c, e, 30.0, false, col, Some("E"));
                 }
             }
+            Load::PorousMedium { body, .. } | Load::Grille { body, .. } | Load::CompactPackage { body, .. } | Load::PcbJouleHeat { body, .. } => {
+                let (c, _) = body_center_and_radius(model, mesh, Some(body));
+                let sp = world_to_screen(cam, rect, c);
+                let tag = match &item.load {
+                    Load::Grille { .. } => "Grille",
+                    Load::CompactPackage { .. } => "Tj",
+                    Load::PcbJouleHeat { .. } => "I²R",
+                    _ => "Porous",
+                };
+                painter.circle_stroke(sp, 7.0, Stroke::new(2.0, col));
+                painter.text(sp + vec2(10.0, -8.0), Align2::LEFT_CENTER, tag, FontId::proportional(11.0), col);
+            }
+            Load::Fan { body, direction, .. } => {
+                let mut d = direction.unwrap_or([0.0, 0.0, 0.0]);
+                if let Some(b) = body {
+                    let (c, _) = body_center_and_radius(model, mesh, Some(b));
+                    if d == [0.0; 3] {
+                        d = [1.0, 0.0, 0.0];
+                    }
+                    draw_arrow_3d(cam, rect, painter, c, d, 30.0, true, col, Some("Fan"));
+                } else {
+                    for (c, n) in anchors {
+                        draw_arrow_3d(cam, rect, painter, c, scale(n, -1.0), 30.0, false, col, Some("Fan"));
+                    }
+                }
+            }
             Load::BoltPretension { body, axis, cut_mm, .. } => {
                 let (mut c, _) = body_center_and_radius(model, mesh, Some(body));
                 let mut ax = [0.0, 0.0, 1.0];
