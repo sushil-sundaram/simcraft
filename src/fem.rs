@@ -539,6 +539,10 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
             }
         }
         Magnetostatic => crate::fields::magnetostatic(model, mesh, prog, &mut res)?,
+        EddyCurrent => {
+            crate::eddy::solve(model, mesh, prog, &mut res)?;
+        }
+        InductionHeating => crate::eddy::induction_heating(model, mesh, prog, &mut res)?,
         Fluid | ConjugateHeatTransfer => crate::cfd::solve(model, mesh, prog, &mut res)?,
     }
     // a non-finite field means a degenerate model (zero stiffness, extreme properties, unstable

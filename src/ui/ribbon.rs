@@ -310,6 +310,9 @@ impl SimApp {
                             num(ui, "Frequency", st.frequency_hz / 1e9, "frequency_ghz", 0.01, " GHz", &mut changes);
                             num(ui, "Max RF periods", st.max_periods as f64, "max_periods", 10.0, "", &mut changes);
                         }
+                        if matches!(kind, AnalysisType::EddyCurrent | AnalysisType::InductionHeating) {
+                            num(ui, "Frequency", st.ac_frequency_hz, "ac_frequency_hz", (st.ac_frequency_hz * 0.01).max(0.1), " Hz", &mut changes);
+                        }
                         if kind == AnalysisType::BroadbandEm {
                             let (flo, fhi) = st.band();
                             num(ui, "From", flo / 1e9, "freq_min_ghz", 0.01, " GHz", &mut changes);
@@ -317,7 +320,7 @@ impl SimApp {
                             num(ui, "Points", st.freq_steps as f64, "freq_steps", 1.0, "", &mut changes);
                             num(ui, "Max periods", st.max_periods as f64, "max_periods", 10.0, "", &mut changes);
                         }
-                        if matches!(kind, AnalysisType::TransientThermal | AnalysisType::MicrowaveHeating) {
+                        if matches!(kind, AnalysisType::TransientThermal | AnalysisType::MicrowaveHeating | AnalysisType::InductionHeating) {
                             num(ui, "Initial temp.", st.initial_temperature, "initial_temperature", 0.5, " °C", &mut changes);
                         }
                         if matches!(kind, AnalysisType::TransientStructural | AnalysisType::HarmonicResponse | AnalysisType::ResponseSpectrum | AnalysisType::RandomVibration) {

@@ -288,6 +288,8 @@ pub fn suggested_responses(model: &Model) -> Vec<String> {
         Electrostatic => f(&["quantity:Capacitance (from energy)", "max:electric_field"]),
         CurrentFlow | ThermalElectric => f(&["quantity:Resistance", "quantity:Total Joule heating power", "max:current_density", "max:temperature"]),
         Magnetostatic => f(&["quantity:Peak |B| in solids", "quantity:Stored magnetic energy", "max:magnetic_flux_density"]),
+        EddyCurrent => f(&["quantity:Eddy-current loss", "quantity:Coil inductance factor A_L", "quantity:Coil AC resistance factor", "max:current_density"]),
+        InductionHeating => f(&["max:temperature", "min:temperature", "quantity:Eddy-current loss", "quantity:Temperature spread"]),
         FullWaveEm => f(&["quantity:Absorbed power", "quantity:Absorbed fraction", "max:electric_field", "max:absorbed_power"]),
         BroadbandEm => f(&["quantity:Minimum |S11|", "quantity:Worst emission margin", "max:electric_field"]),
         MicrowaveHeating => f(&["max:temperature", "min:temperature", "quantity:Absorbed power", "quantity:Temperature spread"]),

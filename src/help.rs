@@ -153,7 +153,7 @@ fn snippet(body: &str, byte_pos: usize) -> String {
 pub fn analysis_topic(key: &str) -> &'static str {
     match key {
         "steady_thermal" | "transient_thermal" | "thermal_stress" => "Thermal",
-        "electrostatic" | "current_flow" | "thermal_electric" | "magnetostatic" => "Electromagnetic",
+        "electrostatic" | "current_flow" | "thermal_electric" | "magnetostatic" | "eddy_current" | "induction_heating" => "Electromagnetic",
         "full_wave_em" | "microwave_heating" => "Full-wave electromagnetics",
         "fluid" | "conjugate_heat_transfer" => "Fluids",
         _ => "Structural",
