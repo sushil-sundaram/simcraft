@@ -279,6 +279,8 @@ pub struct StepData {
     pub unit_name: String,
     pub unit_scale_mm: f64,
     pub volume_mm3: f64,
+    /// Open surface (sheet body): meshed with shell elements, not voxels.
+    pub sheet: bool,
 }
 
 impl StepData {
@@ -307,6 +309,7 @@ impl StepData {
             unit_name: self.unit_name.clone(),
             unit_scale_mm: self.unit_scale_mm,
             volume_mm3: self.volume_mm3,
+            sheet: self.sheet,
         }
     }
 
@@ -1077,6 +1080,26 @@ fn build_step_part(
         bail!("STEP solid '{}' produced no triangles on tessellation", ext.name);
     }
     let mut mesh = StlData::from_segmented(all_tris, all_normals, all_seg, faces.len())?;
+    if is_open_surface(&mesh.tris) {
+        // sheet body: no inside / outside, so keep the kernel's face orientation
+        for (fidx, face) in faces.iter_mut().enumerate() {
+            if let Some(ti) = mesh.segment.iter().position(|&s| s as usize == fidx) {
+                let t = &mesh.tris[ti];
+                let ctr = scale(add(t[0], add(t[1], t[2])), 1.0 / 3.0);
+                orient_analytic(&mut face.analytic, ctr, mesh.normals[ti]);
+            }
+        }
+        return Ok(StepData {
+            mesh,
+            faces,
+            part_name: ext.name.clone(),
+            part_index,
+            unit_name: unit_name.to_string(),
+            unit_scale_mm,
+            volume_mm3: 0.0,
+            sheet: true,
+        });
+    }
 
     // Orient every B-rep face's triangles & analytic surface strictly outward from the solid
     // using winding-independent ray-crossing parity (fixes faces whose kernel tessellation
@@ -1160,7 +1183,36 @@ fn build_step_part(
         unit_name: unit_name.to_string(),
         unit_scale_mm,
         volume_mm3: total_vol.abs(),
+        sheet: false,
     })
+}
+
+/// True when more than 1 % of the triangle edges are used by only one triangle (an open surface).
+pub fn is_open_surface(tris: &[[V3; 3]]) -> bool {
+    if tris.is_empty() {
+        return false;
+    }
+    let (lo, hi) = tris.iter().flatten().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(mut lo, mut hi), p| {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+        (lo, hi)
+    });
+    let tol = 1e-6 * norm(sub(hi, lo)).max(1e-9);
+    let key = |p: V3| [(p[0] / tol).round() as i64, (p[1] / tol).round() as i64, (p[2] / tol).round() as i64];
+    let mut count: HashMap<([i64; 3], [i64; 3]), u32> = HashMap::new();
+    for t in tris {
+        for e in 0..3 {
+            let (a, b) = (key(t[e]), key(t[(e + 1) % 3]));
+            if a == b {
+                continue;
+            }
+            *count.entry(if a < b { (a, b) } else { (b, a) }).or_insert(0) += 1;
+        }
+    }
+    let open = count.values().filter(|&&c| c == 1).count();
+    open * 100 > count.len()
 }
 
 /// Load all solid bodies from a STEP file (`.step` / `.stp`), converting STEP length units

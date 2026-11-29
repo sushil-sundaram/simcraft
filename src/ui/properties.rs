@@ -835,11 +835,12 @@ impl SimApp {
                             ui.label(RichText::new(format!("Offset ({})", lsf.trim())).small().color(p.weak));
                             xyz_scaled(ui, "eb-soff", offset, ls, "", 0.5);
                         }
-                        Shape::Step { path, part_name, scale, offset, data, .. } => {
+                        Shape::Step { path, part_name, scale, offset, thickness, data, .. } => {
                             let fname = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+                            let sheet = data.as_ref().is_some_and(|d| d.sheet);
                             let unit_info = data
                                 .as_ref()
-                                .map(|d| format!(" ({}, {} B-rep faces)", d.unit_name, d.faces.len()))
+                                .map(|d| format!(" ({}, {} B-rep faces{})", d.unit_name, d.faces.len(), if d.sheet { ", sheet body" } else { "" }))
                                 .unwrap_or_default();
                             ui.label(RichText::new(format!("STEP: {fname} · {part_name}{unit_info}")).small().color(p.weak));
                             ui.horizontal(|ui| {
@@ -848,6 +849,56 @@ impl SimApp {
                             });
                             ui.label(RichText::new(format!("Offset ({})", lsf.trim())).small().color(p.weak));
                             xyz_scaled(ui, "eb-stepoff", offset, ls, "", 0.5);
+                            if sheet {
+                                let t = thickness.get_or_insert(crate::shell::DEFAULT_THICKNESS_MM);
+                                ui.horizontal(|ui| {
+                                    ui.label("Shell thickness");
+                                    drag_scaled(ui, t, ls, lsf, 0.05, Some((1e-3, 1e4)));
+                                });
+                            }
+                        }
+                        Shape::Plate { origin, u, v, thickness } => {
+                            ui.label(RichText::new(format!("Corner ({})", lsf.trim())).small().color(p.weak));
+                            xyz_scaled(ui, "eb-porig", origin, ls, "", 0.5);
+                            if let Some(c) = snap_pt
+                                && ui.small_button("📍 Snap corner to selected face center").clicked() {
+                                    *origin = c;
+                                }
+                            ui.label(RichText::new(format!("Edge u ({})", lsf.trim())).small().color(p.weak));
+                            xyz_scaled(ui, "eb-pu", u, ls, "", 0.5);
+                            ui.label(RichText::new(format!("Edge v ({})", lsf.trim())).small().color(p.weak));
+                            xyz_scaled(ui, "eb-pv", v, ls, "", 0.5);
+                            ui.horizontal(|ui| {
+                                ui.label("Shell thickness");
+                                drag_scaled(ui, thickness, ls, lsf, 0.05, Some((1e-3, 1e4)));
+                            });
+                        }
+                        Shape::CylShell { base, axis, radius, length, start_deg, span_deg, thickness } => {
+                            ui.label(RichText::new(format!("Base centre ({})", lsf.trim())).small().color(p.weak));
+                            xyz_scaled(ui, "eb-csbase", base, ls, "", 0.5);
+                            ui.horizontal(|ui| {
+                                ui.label("Axis");
+                                for a in [Axis::X, Axis::Y, Axis::Z] {
+                                    ui.selectable_value(axis, a, format!("{a:?}"));
+                                }
+                            });
+                            egui::Grid::new("eb-cylshell").num_columns(2).show(ui, |ui| {
+                                ui.label("Radius");
+                                drag_scaled(ui, radius, ls, lsf, 0.2, Some((0.01, 1e6)));
+                                ui.end_row();
+                                ui.label("Length");
+                                drag_scaled(ui, length, ls, lsf, 0.5, Some((0.01, 1e6)));
+                                ui.end_row();
+                                ui.label("Start angle");
+                                ui.add(egui::DragValue::new(start_deg).speed(1.0).suffix("°").range(-360.0..=360.0));
+                                ui.end_row();
+                                ui.label("Span");
+                                ui.add(egui::DragValue::new(span_deg).speed(1.0).suffix("°").range(1.0..=360.0));
+                                ui.end_row();
+                                ui.label("Shell thickness");
+                                drag_scaled(ui, thickness, ls, lsf, 0.05, Some((1e-3, 1e4)));
+                                ui.end_row();
+                            });
                         }
                         Shape::Pcb { path, offset, .. } => {
                             let fname = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
@@ -1174,6 +1225,82 @@ impl SimApp {
                         a["name"] = json!(self.f.name.trim());
                     }
                     if self.run("add_cylinder", a) {
+                        self.f.name.clear();
+                        self.need_fit = true;
+                    }
+                }
+            }
+            Form::Plate => {
+                ui.heading("Plate (shell)");
+                card(ui, &p, |ui| {
+                    ui.label(RichText::new("A thin flat sheet meshed with shell elements: corner + s·u + t·v. Pressure pushes against the normal u × v.").small().color(p.weak));
+                    name_row(ui, &mut self.f.name);
+                    ui.label(RichText::new(format!("Corner ({})", lsf.trim())).small().color(p.weak));
+                    xyz_scaled(ui, "porig", &mut self.f.porigin, ls, "", 0.5);
+                    if let Some(c) = snap_pt
+                        && ui.small_button("📍 Snap corner to selected face center").clicked() {
+                            self.f.porigin = c;
+                        }
+                    ui.label(RichText::new(format!("Edge u ({})", lsf.trim())).small().color(p.weak));
+                    xyz_scaled(ui, "pu", &mut self.f.pu, ls, "", 0.5);
+                    ui.label(RichText::new(format!("Edge v ({})", lsf.trim())).small().color(p.weak));
+                    xyz_scaled(ui, "pv", &mut self.f.pv, ls, "", 0.5);
+                    ui.horizontal(|ui| {
+                        ui.label("Thickness");
+                        drag_scaled(ui, &mut self.f.pthick, ls, lsf, 0.05, Some((1e-3, 1e4)));
+                    });
+                });
+                ui.add_space(8.0);
+                if ui.add(primary(&p, "Create")).clicked() {
+                    let mut a = json!({"origin": self.f.porigin, "u": self.f.pu, "v": self.f.pv, "thickness": self.f.pthick});
+                    if !self.f.name.trim().is_empty() {
+                        a["name"] = json!(self.f.name.trim());
+                    }
+                    if self.run("add_plate", a) {
+                        self.f.name.clear();
+                        self.need_fit = true;
+                    }
+                }
+            }
+            Form::CylSheet => {
+                ui.heading("Curved sheet (shell)");
+                card(ui, &p, |ui| {
+                    ui.label(RichText::new("A cylindrical sheet meshed with shell elements: a pipe or tank wall (span 360°) or a curved panel.").small().color(p.weak));
+                    name_row(ui, &mut self.f.name);
+                    ui.label(RichText::new(format!("Base centre ({})", lsf.trim())).small().color(p.weak));
+                    xyz_scaled(ui, "csbase", &mut self.f.cbase, ls, "", 0.5);
+                    ui.horizontal(|ui| {
+                        ui.label("Axis");
+                        for (i, a) in ["X", "Y", "Z"].iter().enumerate() {
+                            ui.selectable_value(&mut self.f.caxis, i, *a);
+                        }
+                    });
+                    egui::Grid::new("cylsheet").num_columns(2).show(ui, |ui| {
+                        ui.label("Radius");
+                        drag_scaled(ui, &mut self.f.cradius, ls, lsf, 0.2, Some((0.01, 1e6)));
+                        ui.end_row();
+                        ui.label("Length");
+                        drag_scaled(ui, &mut self.f.cslength, ls, lsf, 0.5, Some((0.01, 1e6)));
+                        ui.end_row();
+                        ui.label("Start angle");
+                        ui.add(egui::DragValue::new(&mut self.f.csstart).speed(1.0).suffix("°").range(-360.0..=360.0));
+                        ui.end_row();
+                        ui.label("Span");
+                        ui.add(egui::DragValue::new(&mut self.f.csspan).speed(1.0).suffix("°").range(1.0..=360.0));
+                        ui.end_row();
+                        ui.label("Thickness");
+                        drag_scaled(ui, &mut self.f.pthick, ls, lsf, 0.05, Some((1e-3, 1e4)));
+                        ui.end_row();
+                    });
+                });
+                ui.add_space(8.0);
+                if ui.add(primary(&p, "Create")).clicked() {
+                    let axis = ["x", "y", "z"][self.f.caxis];
+                    let mut a = json!({"base": self.f.cbase, "axis": axis, "radius": self.f.cradius, "length": self.f.cslength, "start_deg": self.f.csstart, "span_deg": self.f.csspan, "thickness": self.f.pthick});
+                    if !self.f.name.trim().is_empty() {
+                        a["name"] = json!(self.f.name.trim());
+                    }
+                    if self.run("add_cylinder_shell", a) {
                         self.f.name.clear();
                         self.need_fit = true;
                     }

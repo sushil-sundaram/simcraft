@@ -50,6 +50,14 @@ impl SimApp {
                         self.form = Form::Sphere;
                     }
                 });
+                group(ui, &p, "SHEET", |ui| {
+                    if tool(ui, &p, "▭", "Plate", Some(p.accent), true) {
+                        self.form = Form::Plate;
+                    }
+                    if tool(ui, &p, "◠", "Curved sheet", Some(p.accent), true) {
+                        self.form = Form::CylSheet;
+                    }
+                });
                 group(ui, &p, "MODIFY", |ui| {
                     if tool(ui, &p, "⭕", "Hole", Some(p.weak), true) {
                         self.f.subtract = true;
@@ -528,7 +536,7 @@ impl SimApp {
                     }
                 });
                 group(ui, &p, "TUTORIALS", |ui| {
-                    for (icon, label, topic) in [("🔩", "Bracket", "Tutorial 1"), ("🌡", "Heat sink", "Tutorial 2"), ("🎵", "Vibration", "Tutorial 3"), ("🟩", "KiCad board", "Tutorial 4"), ("🎯", "Optimize", "Tutorial 5"), ("📡", "Emissions", "Tutorial 6"), ("🤖", "AI agent", "Tutorial 7")] {
+                    for (icon, label, topic) in [("🔩", "Bracket", "Tutorial 1"), ("🌡", "Heat sink", "Tutorial 2"), ("🎵", "Vibration", "Tutorial 3"), ("🟩", "KiCad board", "Tutorial 4"), ("🎯", "Optimize", "Tutorial 5"), ("📡", "Emissions", "Tutorial 6"), ("▭", "Sheet metal", "Tutorial 7"), ("🤖", "AI agent", "Tutorial 8")] {
                         if tool(ui, &p, icon, label, Some(p.ok), true) {
                             open = Some(topic);
                         }

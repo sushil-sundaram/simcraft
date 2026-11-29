@@ -78,6 +78,8 @@ fn shape_desc(s: &Shape) -> String {
             Some(d) => format!("KiCad board — {} ({} × {} × {} mm, {} copper layers)", esc(path), num(d.size[0]), num(d.size[1]), num(d.thickness), d.layers.len()),
             None => format!("KiCad board — {}", esc(path)),
         },
+        Shape::Plate { origin, u, v: ev, thickness } => format!("Plate (shell) — corner ({}) mm, edges ({}) and ({}) mm, t = {} mm", v(origin), v(u), v(ev), num(*thickness)),
+        Shape::CylShell { base, axis, radius, length, span_deg, thickness, .. } => format!("Cylindrical sheet (shell) — base ({}) mm, axis {:?}, r = {} mm, L = {} mm, {}°, t = {} mm", v(base), axis, num(*radius), num(*length), num(*span_deg), num(*thickness)),
     }
 }
 

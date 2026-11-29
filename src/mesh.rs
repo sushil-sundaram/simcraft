@@ -118,6 +118,8 @@ pub struct Mesh {
     pub hanging: Vec<crate::octree::HangingNode>,
     /// Per-node integer lattice coordinates at `h / 2^max_level` (empty for uniform meshes).
     pub node_lat: Vec<[u32; 3]>,
+    /// Shell elements of sheet bodies (nodes after the solid nodes, faces after the solid faces).
+    pub shell: crate::shell::ShellMesh,
 }
 
 /// Local hex node index for corner offset (dx,dy,dz).
@@ -261,7 +263,16 @@ pub fn build_mesh_ex(bodies: &[Body], h: f64, materials: &[Material], with_enclo
 }
 
 pub fn build_mesh_ex_cancellable(bodies: &[Body], h: f64, materials: &[Material], with_enclosure: bool, max_cells: usize, conservative: bool, cancel: &AtomicBool) -> Result<Mesh> {
-    build_mesh_ex_model_cancellable(bodies, h, materials, with_enclosure, max_cells, conservative, None, cancel)
+    let sheets = crate::shell::sheet_bodies(bodies);
+    if sheets.is_empty() {
+        return build_mesh_ex_model_cancellable(bodies, h, materials, with_enclosure, max_cells, conservative, None, cancel);
+    }
+    // plain voxel mesh of the solids only (sheet bodies need shell elements)
+    let solids: Vec<Body> = bodies.iter().enumerate().filter(|(i, _)| !sheets.contains(i)).map(|(_, b)| b.clone()).collect();
+    let map: Vec<usize> = (0..bodies.len()).filter(|i| !sheets.contains(i)).collect();
+    let mut m = build_mesh_ex_model_cancellable(&solids, h, materials, with_enclosure, max_cells, conservative, None, cancel)?;
+    m.remap_bodies(&map, bodies);
+    Ok(m)
 }
 
 pub fn build_mesh_ex_model_cancellable(
@@ -1077,6 +1088,7 @@ pub fn build_mesh_ex_model_cancellable(
         elem_size_mm: Vec::new(),
         hanging: Vec::new(),
         node_lat: Vec::new(),
+        shell: Default::default(),
     };
     if !conservative
         && let Some(mdl) = model {
@@ -1101,6 +1113,31 @@ pub fn build_for_octree_adaptive_cancellable(
     hint: Option<&crate::octree::AdaptiveHint>,
     cancel: &AtomicBool,
 ) -> Result<Mesh> {
+    let sheets = crate::shell::sheet_bodies(&model.bodies);
+    if !sheets.is_empty() {
+        // solids are voxel-meshed without the sheets, then the sheets are added as shells
+        let mut solid_model = model.clone();
+        solid_model.bodies = model.bodies.iter().enumerate().filter(|(i, _)| !sheets.contains(i)).map(|(_, b)| b.clone()).collect();
+        // refinements on a sheet body set its shell element size instead of refining voxels
+        let is_sheet_name = |n: &str| sheets.iter().any(|&i| model.bodies[i].name.eq_ignore_ascii_case(n.trim()));
+        solid_model.mesh.refinements.retain(|r| !r.body.as_deref().is_some_and(is_sheet_name) && !r.faces.iter().any(|f| f.split('.').next().is_some_and(is_sheet_name)));
+        let sizes: Vec<(String, f64)> = model
+            .mesh
+            .refinements
+            .iter()
+            .filter(|r| r.size_mm.is_finite() && r.size_mm > 0.0)
+            .filter_map(|r| r.body.clone().or_else(|| r.faces.first().and_then(|f| f.split('.').next().map(String::from))).filter(|n| is_sheet_name(n)).map(|n| (n, r.size_mm)))
+            .collect();
+        let map: Vec<usize> = (0..model.bodies.len()).filter(|i| !sheets.contains(i)).collect();
+        let mut m = if solid_model.bodies.iter().any(|b| b.op == Op::Add) {
+            build_for_octree_adaptive_cancellable(&solid_model, h, max_cells, hint, cancel)?
+        } else {
+            Mesh::empty(h, &model.materials())
+        };
+        m.remap_bodies(&map, &model.bodies);
+        crate::shell::append_shells(&mut m, &model.bodies, h, &sizes)?;
+        return Ok(m);
+    }
     let fit = model.mesh_fitted();
     let use_octree = (model.uses_octree() || hint.is_some()) && model.analysis.kind.supports_octree();
     let mut m = if use_octree {
@@ -1123,6 +1160,67 @@ pub fn build_for_octree_adaptive_cancellable(
         m.build_contact_pairs(model)?;
     }
     Ok(m)
+}
+
+impl Mesh {
+    /// Mesh with no elements (a model made only of sheet bodies).
+    pub fn empty(h: f64, materials: &[Material]) -> Mesh {
+        Mesh {
+            h,
+            origin: [0.0; 3],
+            dims: [0; 3],
+            nodes: Vec::new(),
+            elems: Vec::new(),
+            elem_mat: Vec::new(),
+            elem_region: Vec::new(),
+            elem_body: Vec::new(),
+            elem_cell: Vec::new(),
+            materials: materials.to_vec(),
+            faces: Vec::new(),
+            patches: Vec::new(),
+            warnings: Vec::new(),
+            bbox: ([0.0; 3], [0.0; 3]),
+            body_names: Vec::new(),
+            with_enclosure: false,
+            patch_src: Vec::new(),
+            fitted: Vec::new(),
+            contacts: Vec::new(),
+            pretensions: Vec::new(),
+            octree: false,
+            max_level: 0,
+            elem_level: Vec::new(),
+            elem_size_mm: Vec::new(),
+            hanging: Vec::new(),
+            node_lat: Vec::new(),
+            shell: Default::default(),
+        }
+    }
+
+    /// Re-index body references after meshing a filtered body list (`map[i]` = index in `all`).
+    pub fn remap_bodies(&mut self, map: &[usize], all: &[Body]) {
+        for b in self.elem_body.iter_mut() {
+            *b = map.get(*b as usize).copied().unwrap_or(0) as u16;
+        }
+        for p in self.patch_src.iter_mut() {
+            p.0 = map.get(p.0 as usize).copied().unwrap_or(0) as u32;
+        }
+        for ps in self.pretensions.iter_mut() {
+            ps.body_idx = map.get(ps.body_idx).copied().unwrap_or(0);
+        }
+        self.body_names = all.iter().map(|b| b.name.clone()).collect();
+        // the bounding box covers the sheets too
+        let (mut lo, mut hi) = if self.elems.is_empty() { ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]) } else { self.bbox };
+        for b in all.iter().filter(|b| b.shape.is_sheet()) {
+            let (l, u) = b.shape.bounds();
+            for k in 0..3 {
+                lo[k] = lo[k].min(l[k]);
+                hi[k] = hi[k].max(u[k]);
+            }
+        }
+        if lo.iter().all(|v| v.is_finite()) {
+            self.bbox = (lo, hi);
+        }
+    }
 }
 
 /// Smallest corner det J (relative to the undistorted cube) a fitted element may have.
@@ -1155,6 +1253,20 @@ pub fn hex_det_j(x: &[V3; 8], xi: V3) -> f64 {
 
 impl Mesh {
     #[inline]
+    /// Body index owning boundary face `fi` (solid element or sheet).
+    pub fn face_body(&self, fi: usize) -> usize {
+        let f = &self.faces[fi];
+        if f.elem == crate::shell::SHELL_ELEM {
+            return self.shell.face_quad(fi).map(|q| self.shell.quads[q].body as usize).unwrap_or(0);
+        }
+        self.elem_body.get(f.elem as usize).copied().unwrap_or(0) as usize
+    }
+
+    /// True when boundary face `fi` is a shell quad.
+    pub fn is_shell_face(&self, fi: usize) -> bool {
+        self.faces.get(fi).is_some_and(|f| f.elem == crate::shell::SHELL_ELEM)
+    }
+
     pub fn elem_h_mm(&self, e: usize) -> f64 {
         self.elem_size_mm.get(e).copied().unwrap_or(self.h)
     }
@@ -1601,6 +1713,9 @@ impl Mesh {
                     }
                 }
             }
+            if out.len() == before && self.shell.lines.iter().any(|l| l.name.to_lowercase() == sl) {
+                continue; // a sheet edge or corner: no faces, resolved by `shell::select`
+            }
             if out.len() == before {
                 let avail: Vec<&str> = self.patches.iter().map(|p| p.name.as_str()).collect();
                 bail!("face selector '{s}' matched nothing in the current mesh. Available faces: {avail:?} (also bbox.xmin..bbox.zmax, all)");
@@ -1664,7 +1779,7 @@ impl Mesh {
     }
 
     /// Trilinear shape-function weights for the 8 nodes of a hexahedron at reference `xi in [-1, 1]^3`.
-    fn trilin_weights(xi: V3) -> [f64; 8] {
+    pub(crate) fn trilin_weights(xi: V3) -> [f64; 8] {
         let mut w = [0.0; 8];
         for (a, c) in CORNER.iter().enumerate() {
             let s = [2.0 * c[0] as f64 - 1.0, 2.0 * c[1] as f64 - 1.0, 2.0 * c[2] as f64 - 1.0];
@@ -1738,6 +1853,11 @@ impl Mesh {
 
     /// Locate each query point inside the mesh, returning `(elem_idx, trilinear_node_weights)`.
     pub fn locate_points(&self, pts: &[V3]) -> Vec<Option<(usize, [f64; 8])>> {
+        self.locate_points_xi(pts).into_iter().map(|o| o.map(|(e, xi)| (e, Self::trilin_weights(xi)))).collect()
+    }
+
+    /// Containing element and reference coordinates of each point (None outside the mesh).
+    pub fn locate_points_xi(&self, pts: &[V3]) -> Vec<Option<(usize, V3)>> {
         if pts.is_empty() || self.elems.is_empty() {
             return vec![None; pts.len()];
         }
@@ -1772,7 +1892,7 @@ impl Mesh {
         let eps_in = 1e-4 * self.min_h_mm();
         pts.iter()
             .map(|&p| {
-                let mut near: Option<(f64, usize, [f64; 8])> = None;
+                let mut near: Option<(f64, usize, V3)> = None;
                 for &(e, lo, hi) in &cands {
                     let e_pad = 0.08 * self.elem_h_mm(e);
                     if (0..3).any(|k| p[k] < lo[k] - e_pad || p[k] > hi[k] + e_pad) {
@@ -1782,10 +1902,10 @@ impl Mesh {
                     if let Some(xi) = self.inv_hex(e, p, if strict_box { 1.0005 } else { 1.04 }) {
                         let mx = xi.iter().map(|v| v.abs()).fold(0.0, f64::max);
                         if mx <= 1.0005 {
-                            return Some((e, Self::trilin_weights(xi)));
+                            return Some((e, xi));
                         }
                         if near.as_ref().is_none_or(|b| mx < b.0) {
-                            near = Some((mx, e, Self::trilin_weights(xi)));
+                            near = Some((mx, e, xi));
                         }
                     }
                 }
@@ -1853,7 +1973,7 @@ impl Mesh {
                 anyhow::bail!("contact references unknown body '{name}' (bodies: {:?})", self.body_names);
             };
             Ok((0..self.faces.len())
-                .filter(|&fi| !self.faces[fi].outer && self.elem_body[self.faces[fi].elem as usize] as usize == bi)
+                .filter(|&fi| !self.faces[fi].outer && self.face_body(fi) == bi)
                 .collect())
         };
         let mut out_contacts = Vec::new();

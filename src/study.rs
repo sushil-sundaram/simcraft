@@ -125,8 +125,11 @@ fn shape_fields(shape: &Shape) -> Vec<String> {
         Shape::Box { .. } => [v3("min"), v3("size")].concat(),
         Shape::Cylinder { .. } => [v3("base"), vec!["radius".into(), "height".into()]].concat(),
         Shape::Sphere { .. } => [v3("center"), vec!["radius".into()]].concat(),
+        Shape::Step { data: Some(d), .. } if d.sheet => [vec!["scale".into()], v3("offset"), vec!["thickness".into()]].concat(),
         Shape::Stl { .. } | Shape::Step { .. } => [vec!["scale".into()], v3("offset")].concat(),
         Shape::Pcb { .. } => v3("offset"),
+        Shape::Plate { .. } => [v3("origin"), v3("u"), v3("v"), vec!["thickness".into()]].concat(),
+        Shape::CylShell { .. } => [v3("base"), ["radius", "length", "start_deg", "span_deg", "thickness"].map(String::from).to_vec()].concat(),
     }
 }
 

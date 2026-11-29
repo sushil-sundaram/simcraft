@@ -1534,6 +1534,92 @@ END-ISO-10303-21;
             }),
         });
     }
+    {
+        // Navier series for the centre deflection of a simply supported square plate
+        let (a, t, q, e, nu) = (100.0f64, 1.0f64, 0.01f64, 200e3f64, 0.3f64);
+        let d = e * t.powi(3) / (12.0 * (1.0 - nu * nu));
+        let mut sum = 0.0;
+        for mm in (1..200).step_by(2) {
+            for nn in (1..200).step_by(2) {
+                let (mf, nf) = (mm as f64, nn as f64);
+                sum += ((mf * std::f64::consts::FRAC_PI_2).sin() * (nf * std::f64::consts::FRAC_PI_2).sin()) / (mf * nf * ((mf * mf + nf * nf) / (a * a)).powi(2));
+            }
+        }
+        let w = 16.0 * q / (std::f64::consts::PI.powi(6) * d) * sum;
+        v.push(Case {
+            id: "shell_plate",
+            group: "Structural",
+            title: "Simply supported square plate (100 × 100 × 1 mm) under 0.01 MPa, MITC4 shells (P2.11)",
+            source: "Kirchhoff plate, Navier series; centre stress 0.2874 q a²/t² (Timoshenko & Woinowsky-Krieger)",
+            sizes: vec![20.0, 10.0, 5.0],
+            size_unit: "mm",
+            quick: true,
+            metrics: vec![m("shell_plate.w", "centre deflection", w, "mm", 0.02), m("shell_plate.s", "centre bending stress", 0.2874 * q * a * a / (t * t), "MPa", 0.04)],
+            run: Box::new(move |hh| {
+                let c = new_core();
+                let r = script(&c, &[
+                    ("define_material", json!({"name": "PlateSteel", "based_on": "Structural Steel", "youngs_modulus_gpa": 200.0, "poisson_ratio": 0.3})),
+                    ("add_plate", json!({"name": "P", "u": [a, 0, 0], "v": [0, a, 0], "thickness": t, "material": "PlateSteel"})),
+                    ("set_analysis", json!({"type": "static_structural"})),
+                    ("set_mesh", json!({"element_size_mm": hh})),
+                    ("add_displacement", json!({"faces": ["P.edge0", "P.edge1", "P.edge2", "P.edge3"], "x": 0, "y": 0, "z": 0})),
+                    ("add_pressure", json!({"faces": ["P.face"], "value_mpa": q})),
+                    ("solve", json!({})),
+                ])?;
+                out(vec![-probe(&c, [a / 2.0, a / 2.0, 0.0], "deformation_z")?, probe(&c, [a / 2.0, a / 2.0, 0.0], "von_mises")?], &r)
+            }),
+        });
+    }
+    v.push(Case {
+        id: "scordelis_lo",
+        group: "Structural",
+        title: "Scordelis–Lo roof (quarter model): free-edge mid-span deflection under self weight, MITC4 shells (P2.11)",
+        source: "MacNeal & Harder (1985) standard benchmark: 0.3024 (ft, scaled here to mm)",
+        sizes: vec![3.0, 2.0, 1.1],
+        size_unit: "mm",
+        quick: true,
+        metrics: vec![m("scordelis.w", "free-edge deflection", 0.3024, "mm", 0.03)],
+        run: Box::new(|hh| {
+            let c = new_core();
+            let area = 25.0 * 40f64.to_radians() * 25.0;
+            let r = script(&c, &[
+                ("define_material", json!({"name": "Roof", "based_on": "Structural Steel", "youngs_modulus_gpa": 0.432, "poisson_ratio": 0.0})),
+                ("add_cylinder_shell", json!({"name": "R", "axis": "x", "radius": 25.0, "length": 25.0, "start_deg": 50.0, "span_deg": 40.0, "thickness": 0.25, "material": "Roof"})),
+                ("set_analysis", json!({"type": "static_structural"})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("add_displacement", json!({"faces": ["R.edge0"], "y": 0, "z": 0})),
+                ("add_symmetry", json!({"faces": ["R.edge1", "R.edge2"]})),
+                ("add_force", json!({"faces": ["R.face"], "vector": [0, 0, -90.0 * area * 1e-6]})),
+                ("solve", json!({})),
+            ])?;
+            let th = 50f64.to_radians();
+            out(vec![-probe(&c, [25.0, 25.0 * th.cos(), 25.0 * th.sin()], "deformation_z")?], &r)
+        }),
+    });
+    v.push(Case {
+        id: "pinched_cylinder",
+        group: "Structural",
+        title: "Pinched cylinder with rigid end diaphragms (one eighth): deflection under the load, MITC4 shells (P2.11)",
+        source: "MacNeal & Harder (1985): w = 1.8248e-5 · P/E for R = 300, L = 600, t = 3 (here in mm with E = 3 MPa, P = 1 N)",
+        sizes: vec![20.0, 9.8],
+        size_unit: "mm",
+        quick: false,
+        metrics: vec![m("pinched.w", "deflection under the load", 18.248, "mm", 0.06)],
+        run: Box::new(|hh| {
+            let c = new_core();
+            let r = script(&c, &[
+                ("define_material", json!({"name": "Cyl", "based_on": "Structural Steel", "youngs_modulus_gpa": 0.003, "poisson_ratio": 0.3})),
+                ("add_cylinder_shell", json!({"name": "C", "axis": "x", "radius": 300.0, "length": 300.0, "span_deg": 90.0, "thickness": 3.0, "material": "Cyl"})),
+                ("set_analysis", json!({"type": "static_structural"})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("add_displacement", json!({"faces": ["C.edge0"], "y": 0, "z": 0})),
+                ("add_symmetry", json!({"faces": ["C.edge1", "C.edge2", "C.edge3"]})),
+                ("add_force", json!({"faces": ["C.corner2"], "vector": [0, 0, -0.25]})),
+                ("solve", json!({})),
+            ])?;
+            out(vec![-probe(&c, [300.0, 0.0, 300.0], "deformation_z")?], &r)
+        }),
+    });
     v.push(Case {
         id: "coil_inductance",
         group: "Electromagnetics",

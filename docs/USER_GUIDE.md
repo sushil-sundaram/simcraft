@@ -165,7 +165,9 @@ SimCraft builds parts from simple shapes combined in order (constructive solid g
 | **Cylinder** | cylinder along X, Y or Z from its base centre | `Name.side`, `Name.bottom`, `Name.top` |
 | **Sphere** | sphere | `Name.surface` |
 | **Hole / Pocket** | a cylinder / box that *subtracts* material | the cut surfaces, e.g. `Hole.side` |
-| **Import STEP** | a `.step` / `.stp` CAD solid or multi-part assembly (ISO 10303-21 AP203/AP214/AP242); auto-converts length units to mm and preserves exact B-rep surfaces | `Name.face0_plane`, `face1_cylinder`, … |
+| **Plate** (SHEET) | a thin flat sheet meshed with shell elements: corner + edge vectors u, v and a thickness | `Name.face`, edges `Name.edge0` … `edge3`, corners `Name.corner0` … `corner3` |
+| **Curved sheet** (SHEET) | a cylindrical sheet (pipe, tank wall, curved panel) meshed with shell elements | `Name.face`, `Name.edge0` … `edge3`, `Name.corner0` … `corner3` (a closed tube: `edge0`, `edge2`) |
+| **Import STEP** | a `.step` / `.stp` CAD solid or multi-part assembly (ISO 10303-21 AP203/AP214/AP242); auto-converts length units to mm and preserves exact B-rep surfaces. Open surfaces become sheet bodies (shell elements) | `Name.face0_plane`, `face1_cylinder`, …; sheets also `Name.edge0`, `edge1`, … |
 | **Import STL** | a closed STL solid (e.g. exported from SolidCraft, Fusion 360, FreeCAD, KiCad 3D) | smooth regions become `Name.face0`, `face1`, … |
 | **Enclosure** | the air / water / oil box around your parts (see below) | `Enclosure.xmin` … `Enclosure.zmax` |
 
@@ -198,6 +200,50 @@ analysis settings — whether you made it or an AI agent did. MCP: `edit_body`, 
 Water or Engine Oil. It is ignored by structural and thermal analyses. Its outer faces are where you
 put CFD inlets and outlets; magnetic fields are held at zero there, so leave enough room (≥ 1–2 part
 sizes) around coils and magnets.
+
+### Sheet bodies (shell elements)
+
+Thin walls — sheet metal, panels, covers, pipe and tank walls — are best modelled as **sheet
+bodies**: a surface with a thickness, meshed with four-node **MITC4 shell elements** instead of
+voxels. A 1 mm sheet then needs a few elements across its width instead of several through its
+thickness, and bending is exact for thin plates (no shear locking). Create one with
+**GEOMETRY ▸ SHEET ▸ Plate** or **Curved sheet** (MCP: `add_plate`, `add_cylinder_shell`), or import a
+STEP file whose part is an open surface (a surface model or a sheet-metal mid-surface;
+`import_step` with `thickness`). Change the thickness in the body's Properties.
+
+- **Plate**: the parallelogram *corner + s·u + t·v* (s, t from 0 to 1). Its normal is u × v; edges are
+  `edge0` (t = 0, along u from the corner), `edge1` (s = 1), `edge2` (t = 1) and `edge3` (s = 0);
+  corners `corner0` … `corner3` sit at (0, 0), (1, 0), (1, 1), (0, 1).
+- **Curved sheet**: mid-surface radius *r* around the X, Y or Z axis from a base centre, *length*
+  long, spanning *span* degrees from *start* (360° = a closed tube). Angles are measured from the
+  next axis (axis Z → from +X towards +Y; X → from +Y towards +Z; Y → from +Z towards +X).
+  `edge0` is the arc at the base, `edge2` the far arc, `edge3` and `edge1` the start and end lines.
+- **STEP sheets**: the surface faces keep their B-rep names; the boundary is split at sharp corners
+  into `edge0`, `edge1`, … (longest first — check **list_faces**, which gives each edge's centroid).
+
+**Supports and loads on sheets.** Faces, edges and corners are selected like faces:
+
+| On a sheet | Fixed support | Displacement | Symmetry | Force | Pressure |
+|---|---|---|---|---|---|
+| surface (`.face`) | clamps it | translations | — | spread by area | pushes against the normal |
+| edge (`.edgeN`) | **clamped** (translations and rotations) | translations only: x = y = z = 0 is **simply supported** | the edge lies in a symmetry plane normal to x, y or z | spread along the length | — |
+| corner (`.cornerN`) | clamped point | point support | — | **point load** | — |
+
+Gravity acts on the sheet mass. Sheets that meet along an edge (two plates sharing a fold line) are
+joined rigidly where their nodes coincide — give sheets that share an edge the same element size and
+divisible lengths. A mesh refinement on a sheet body (MESH ▸ refinement, or `set_mesh` `refinements`
+with its `body`) sets that sheet's element size. A sheet node that lies on or inside a solid is **bonded** to it — translations and
+rotations — so a sheet edge welded to a solid face, or a strip embedded in a block, carries forces
+and moments into the solid (results list "Shell nodes bonded to solids").
+
+**Results.** Displacement, von Mises, principal stresses and the safety factor show on the sheet
+surface. Shell stresses are evaluated on the top (+normal) and bottom surfaces; the contour shows
+whichever is higher at each point, and the results list the peak of each ("Max shell von Mises
+(top / bottom surface)"). VTK export writes the shells as quads with their thickness.
+
+**Rules of thumb.** Use at least 4 elements across the smallest span (more for curved shells and
+point loads); keep the thickness below about 1/5 of the span (thicker parts are solids); sheets work
+in Static Structural and Modal analyses.
 
 ### Importing a KiCad board
 
@@ -1046,20 +1092,22 @@ thermal expansion, parallel-plate capacitance, resistance and Joule heating, rin
 laminar channel flow, large deflection (Bisshopp–Drucker cantilever, post-buckled elastica column,
 Mooney–Rivlin uniaxial/biaxial rubber, inflated neo-Hookean tube with follower pressure), eddy
 currents (round bar vs the Bessel solution, rectangular slab vs the exact Fourier series, coil
-inductance vs magnetostatics and Wheeler's formula, induction-heating energy balance),
+inductance vs magnetostatics and Wheeler's formula, induction-heating energy balance), shell
+elements (simply supported and clamped plates vs Kirchhoff theory, plate frequency, Scordelis–Lo
+roof, pinched cylinder, a STEP sheet vs the same plates, a sheet bonded into a solid),
 plate-with-hole stress concentration, Lamé thick cylinder, pipe-wall conduction and rod bending frequency (boundary-fitted), lid-driven cavity (Ghia), natural convection (de Vahl Davis), LVEL turbulent
 channel friction (Dean), conjugate-heat energy balance, contact reactions, cylindrical stress paths and Richardson mesh-convergence extrapolation) and the GPU solver against the CPU. See the README for the
 numbers.
 
 ### Benchmark suite (`simcraft bench`)
 
-`simcraft bench` runs 52 reference cases — NAFEMS LE1 and T4, closed-form structural (including
-large-deflection elastica and rubber), thermal and eddy-current /
+`simcraft bench` runs 55 reference cases — NAFEMS LE1 and T4, closed-form structural (including
+large-deflection elastica and rubber, and shells: Kirchhoff plate, Scordelis–Lo roof, pinched cylinder), thermal and eddy-current /
 electromagnetic problems, Ghia / de Vahl Davis / Dean flows, waveguide and dipole fields, KiCad copper,
 cylindrical paths and convergence checks — each at several element sizes, and writes `bench-out/bench.json` and a self-contained
 `bench-out/bench.html`: per case the reference and its source, value, error, unknowns and time per
 mesh, the observed convergence order, and a log-log plot of error against unknowns with the pass
-tolerance. `--quick` runs the 37 cheap cases at one size (≈ 50 s; CI runs it on every change and
+tolerance. `--quick` runs the 39 cheap cases at one size (≈ 50 s; CI runs it on every change and
 fails if a case leaves its tolerance), `--filter thermal` selects by id or group.
 
 **Comparing with another solver** (Ansys, COMSOL, Abaqus …): `simcraft bench --template > ansys.json`
@@ -1117,8 +1165,12 @@ mesh too, and check its licence terms before publishing comparisons.
   media); temperature tables cover conductivity and specific heat (not density, expansion or E).
 - Large deflection: no arc-length method yet (load control stops at a limit point or snap-through),
   no viscoelastic / Mullins damage in rubbers, and no frictional contact with large sliding.
-- Not included: eddy currents and induction heating, contact between two deformable bodies, phase
-  change, strain-life (ε-N) and weld fatigue, acoustics, moving parts.
+- Shell elements (sheet bodies) are linear and work in Static Structural and Modal analyses only
+  (no shell buckling, thermal stress, large deflection, plasticity or contact yet); thickness is
+  uniform per body (no composite layups); sheets bond to solids only where their nodes lie on or in
+  the solid. MITC4 converges more slowly for curved shells under point loads (pinched cylinder:
+  use ≥ 30 elements along the quarter circle).
+- Not included: phase change, strain-life (ε-N) and weld fatigue, acoustics, moving parts.
 - Vibration analyses use mode superposition with proportional (modal) damping and the lumped mass
   matrix; very high modes are approximate.
   The Planner flags these when your goal needs them.

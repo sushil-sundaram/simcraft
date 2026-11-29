@@ -81,7 +81,7 @@ impl SimApp {
 
         let (_, bb) = render::background(self.dark);
         let c32 = |c: [f32; 3]| Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
-        let ghost_form = matches!(self.form, Form::Box | Form::Cylinder | Form::Sphere | Form::Enclosure);
+        let ghost_form = matches!(self.form, Form::Box | Form::Cylinder | Form::Sphere | Form::Plate | Form::CylSheet | Form::Enclosure);
         let Some(mesh) = mesh else {
             painter.rect_filled(rect, 0.0, c32(bb));
             if self.mesh_job.is_some() {
@@ -336,8 +336,7 @@ impl SimApp {
             let shift = ui.input(|i| i.modifiers.shift || i.modifiers.command);
             match clicked_fid {
                 Some(fid) if self.select_mode == SelectMode::Body => {
-                    let face = &mesh.faces[fid as usize];
-                    let bi = mesh.elem_body.get(face.elem as usize).copied().unwrap_or(0) as usize;
+                    let bi = mesh.face_body(fid as usize);
                     if let Some(bname) = mesh.body_names.get(bi).cloned() {
                         if shift {
                             if !self.sel_bodies.remove(&bname) {
@@ -354,8 +353,8 @@ impl SimApp {
                         }
                         self.selected.clear();
                         let active_bodies: std::collections::HashSet<&str> = self.sel_bodies.iter().map(String::as_str).collect();
-                        for f2 in &mesh.faces {
-                            let b2 = mesh.elem_body.get(f2.elem as usize).copied().unwrap_or(0) as usize;
+                        for (fi2, f2) in mesh.faces.iter().enumerate() {
+                            let b2 = mesh.face_body(fi2);
                             if mesh.body_names.get(b2).is_some_and(|n| active_bodies.contains(n.as_str())) {
                                 self.selected.insert(f2.patch);
                             }
@@ -393,7 +392,7 @@ impl SimApp {
         let card_fill = p.card.gamma_multiply(0.92);
         if let (Some(hp), Some(fid)) = (hover_pos, hover_fid)
             && let Some(pi) = mesh.patches.get(mesh.faces[fid as usize].patch as usize) {
-                let bi = mesh.elem_body.get(mesh.faces[fid as usize].elem as usize).copied().unwrap_or(0) as usize;
+                let bi = mesh.face_body(fid as usize);
                 let tip = if self.select_mode == SelectMode::Body {
                     format!("Body: {}  ({})", mesh.body_names.get(bi).map(String::as_str).unwrap_or(""), pi.name)
                 } else {

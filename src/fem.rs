@@ -455,7 +455,7 @@ pub fn node_volumes(mesh: &Mesh, e: usize) -> [f64; 8] {
 pub fn face_shares(mesh: &Mesh, fi: usize) -> ([V3; 4], [f64; 4]) {
     let face = &mesh.faces[fi];
     let h = mesh.elem_h_m(face.elem as usize);
-    if mesh.fitted.is_empty() {
+    if mesh.fitted.is_empty() && face.elem != crate::shell::SHELL_ELEM {
         return ([scale(dir_normal(face.dir), h * h / 4.0); 4], [h * h / 4.0; 4]);
     }
     let q = face.nodes.map(|n| mesh.nodes[n as usize].map(|v| v * 1e-3));
@@ -476,6 +476,12 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
     crate::gpu::take_fallback();
     crate::sparse::SOLVE_NANOS.store(0, std::sync::atomic::Ordering::Relaxed);
     let mut res = Results::new(kind);
+    if !mesh.shell.is_empty() && !matches!(kind, AnalysisType::StaticStructural | AnalysisType::Modal) {
+        bail!("sheet bodies (shell elements) are supported in Static Structural and Modal analyses; {} cannot use them yet", kind.label());
+    }
+    if !mesh.shell.is_empty() && model.analysis.large_deflection && kind == AnalysisType::StaticStructural {
+        bail!("large deflection is not available with sheet bodies (shell elements) yet: turn it off");
+    }
     res.warnings = mesh.warnings.clone();
     res.info.nodes = mesh.nodes.len();
     res.info.elements = mesh.elems.len();
@@ -483,7 +489,14 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
     res.info.mass_kg = (0..mesh.elems.len())
         .filter(|&e| mesh.elem_region[e] == crate::mesh::REGION_SOLID)
         .map(|e| mesh.materials[mesh.elem_mat[e] as usize].density * mesh.elem_volume(e) * 1e-9)
-        .sum();
+        .sum::<f64>()
+        + mesh
+            .shell
+            .quads
+            .iter()
+            .map(|q| mesh.materials[q.mat as usize].density * q.thickness_mm * 1e-3 * crate::shell::area(&crate::shell::geo_of(mesh, q)))
+            .sum::<f64>();
+    res.info.elements += mesh.shell.quads.len();
 
     if !mesh.fitted.is_empty() {
         res.quantity("Boundary-fitted elements", mesh.fitted.iter().filter(|f| **f).count() as f64, "");
@@ -759,6 +772,8 @@ pub struct StructuralCouplings {
     springs: Vec<SpringCoupling>,
     remotes: Vec<RemoteCoupling>,
     centroid_masses: Vec<CentroidMass>,
+    /// Shell elements of sheet bodies (rotations on pseudo-nodes `nn..nn + shell nodes`).
+    pub shell: crate::shell::ShellCoupling,
 }
 
 impl StructuralCouplings {
@@ -795,7 +810,9 @@ impl StructuralCouplings {
         let mut springs = Vec::new();
         let mut remotes = Vec::new();
         let mut centroid_masses = Vec::new();
-        let mut vnodes = 0usize;
+        let (shell, shell_edges) = crate::shell::ShellCoupling::build(mesh, nn)?;
+        extra_edges.extend(shell_edges);
+        let mut vnodes = shell.n_nodes;
         let mut remote_bcs: Vec<(u32, String, Vec<(usize, f64)>, Vec<u32>)> = Vec::new();
         let mut ground_springs: Vec<(u32, String, Vec<u32>)> = Vec::new();
 
@@ -965,8 +982,9 @@ impl StructuralCouplings {
             support_nodes.push((id, label, nodes));
         }
         support_nodes.extend(ground_springs);
+        shell.apply_bcs(model, mesh, &mut fixed, &mut owner.0, &mut support_nodes)?;
 
-        let plan = StructuralCouplings { total_nodes, avg_eh, extra_edges, springs, remotes, centroid_masses };
+        let plan = StructuralCouplings { total_nodes, avg_eh, extra_edges, springs, remotes, centroid_masses, shell };
         Ok((plan, fixed, support_nodes, owner.0))
     }
 
@@ -976,9 +994,11 @@ impl StructuralCouplings {
             || !self.springs.is_empty()
             || !self.remotes.is_empty()
             || !self.centroid_masses.is_empty()
+            || self.shell.n_nodes > 0
     }
 
     pub fn apply_elastic_couplings(&self, k: &mut NodeSparse) {
+        self.shell.apply_stiffness(k);
         let eye = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
         for sp in &self.springs {
             for &(a, b, w) in &sp.links {
@@ -1071,6 +1091,7 @@ impl StructuralCouplings {
     }
 
     pub fn apply_mass_diag(&self, mdiag: &mut [f64]) {
+        self.shell.apply_mass_diag(mdiag);
         for cm in &self.centroid_masses {
             for &(nd, dm) in &cm.nodes {
                 for c in 0..3 {
@@ -1088,6 +1109,7 @@ impl StructuralCouplings {
     }
 
     pub fn add_internal_forces(&self, u: &[f64], fint: &mut [f64]) {
+        self.shell.add_internal_forces(u, fint);
         for sp in &self.springs {
             for &(a, b, w) in &sp.links {
                 let du = if a == b {
@@ -1306,7 +1328,7 @@ fn structural_bcs_len(model: &Model, mesh: &Mesh, total_nodes: usize) -> Result<
 pub const MG_MIN_ELEMENTS: usize = 60_000;
 
 fn use_multigrid(model: &Model, mesh: &Mesh) -> bool {
-    if mesh.octree || !mesh.contacts.is_empty()
+    if mesh.octree || !mesh.shell.is_empty() || !mesh.contacts.is_empty()
         || !mesh.pretensions.is_empty()
         || model.loads.iter().any(|l| {
             matches!(
@@ -1406,7 +1428,10 @@ pub fn external_forces(model: &Model, mesh: &Mesh, temps: Option<&[f64]>) -> Res
         match &it.load {
             Load::Force { faces, vector } => {
                 let fs = mesh.resolve_faces(faces)?;
-                if mesh.octree {
+                if fs.is_empty() {
+                    continue; // sheet edges / corners only (shell::add_loads)
+                }
+                if mesh.octree || fs.iter().any(|&fi| mesh.is_shell_face(fi as usize)) {
                     // mixed face sizes: spread as a uniform traction (area-weighted nodal shares)
                     let sh: Vec<[f64; 4]> = fs.iter().map(|&fi| face_shares(mesh, fi as usize).1).collect();
                     let area: f64 = sh.iter().flatten().sum::<f64>().max(1e-300);
@@ -1499,6 +1524,7 @@ pub fn external_forces(model: &Model, mesh: &Mesh, temps: Option<&[f64]>) -> Res
             _ => {}
         }
     }
+    crate::shell::add_loads(model, mesh, &mut f)?;
     if let Some(acc) = gravity_acc {
         for it in &model.loads {
             if let Load::PointMass { faces, mass_kg, point } = &it.load {
@@ -2154,6 +2180,9 @@ pub fn structural_post_ex(model: &Model, mesh: &Mesh, u: &[f64], temps: Option<&
     res.s3 = Some(princ.iter().map(|p| p.1).collect());
     res.safety = Some(safety);
     res.stress = Some(stress);
+    if let Some(cp) = couplings {
+        crate::shell::post(mesh, &cp.shell, u, res);
+    }
 }
 
 /// Corner stresses [MPa] and internal forces [N] of a boundary-fitted element.

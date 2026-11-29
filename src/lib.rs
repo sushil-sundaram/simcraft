@@ -30,6 +30,7 @@ pub mod report;
 pub mod radiation;
 pub mod results;
 pub mod session;
+pub mod shell;
 pub mod sparse;
 pub mod step;
 pub mod study;

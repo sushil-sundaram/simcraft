@@ -687,6 +687,7 @@ fn step_round_trip_project_save_open_edit_transform_and_undo() {
             part_name: "Ext".into(),
             scale: 1.0,
             offset: [0.0; 3],
+            thickness: None,
             data: Some(d_ext),
         },
         op: Default::default(),
