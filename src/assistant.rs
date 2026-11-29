@@ -120,7 +120,7 @@ pub fn capabilities() -> String {
     format!(
         "SimCraft is a desktop finite-element simulation app (units mm, N, MPa, °C).\n\
 GEOMETRY: boxes, cylinders, spheres combined by add/subtract (holes, pockets), closed STL import (e.g. from CAD). \
-An optional ENCLOSURE (air, water or oil box) surrounds the parts for electrostatic, magnetostatic and fluid analyses. Voxel hexahedral mesh with a user-set element size.\n\
+An optional ENCLOSURE (air, water or oil box) surrounds the parts for electrostatic, magnetostatic, eddy-current / induction-heating and fluid analyses. Voxel hexahedral mesh with a user-set element size.\n\
 ANALYSES:\n{}\n\
 LOADS & SUPPORTS: fixed support, prescribed displacement, compression-only support (contact with a rigid surface), symmetry, force, pressure, gravity, \
 temperature, heat flux, convection, internal heat generation (whole model or one body), base excitation tables (shock spectrum in g, PSD in g²/Hz), voltage, DC current, coil current density (in a body), permanent magnet (in a body), \
@@ -195,7 +195,7 @@ pub fn known_gaps(goal: &str) -> Vec<String> {
 fn names_simcraft_analysis(text: &str) -> bool {
     let t = text.to_lowercase();
     ["transient thermal", "steady-state thermal", "steady state thermal", "thermal analysis", "static structural", "modal analysis", "buckling analysis",
-        "thermal-stress", "thermal stress", "electrostatic analysis", "current flow", "thermal-electric", "magnetostatic analysis", "fluid flow analysis", "cfd analysis"]
+        "thermal-stress", "thermal stress", "electrostatic analysis", "current flow", "thermal-electric", "magnetostatic analysis", "eddy current", "induction heating", "fluid flow analysis", "cfd analysis"]
         .iter()
         .any(|k| t.contains(k))
 }
@@ -210,7 +210,7 @@ fn only_supported(text: &str) -> bool {
     }
     let ok = ["full-wave", "full wave", "fdtd", "microwave", "rf port", "absorbed power", "sar", "dielectric heating", "modal", "vibration", "harmonic", "response spectrum", "shock", "psd", "random", "fatigue", "transient thermal", "steady-state thermal", "steady state thermal", "thermal analysis", "heat conduction", "conduction", "convection", "static structural",
         "stress", "deformation", "buckling", "plastic", "mesh", "material", "geometry", "import", "stl", "results", "temperature", "heat flux", "heat generation", "electrostatic",
-        "capacitance", "current flow", "joule", "magnetostatic", "laminar", "turbulen", "lvel", "conjugate", "heat sink", "heatsink", "natural convection", "buoyan", "fluid flow", "probe", "contour"];
+        "capacitance", "current flow", "joule", "magnetostatic", "eddy", "induction", "skin depth", "skin effect", "laminar", "turbulen", "lvel", "conjugate", "heat sink", "heatsink", "natural convection", "buoyan", "fluid flow", "probe", "contour"];
     ok.iter().any(|k| t.contains(k))
 }
 
@@ -323,7 +323,7 @@ pub fn explain_issue(error_or_msg: &str) -> String {
     if e.contains("no supports") || e.contains("rigid-body") {
         "The structure can translate or rotate freely in 3D. Select a mounting face and apply Fixed Support (or constrain X/Y/Z with Displacement).".into()
     } else if e.contains("enclosure") {
-        "Fluid, electrostatic, magnetostatic, and FDTD analyses solve in the surrounding space. Add an Enclosure (Air/Water) from GEOMETRY ▸ Enclosure.".into()
+        "Fluid, electrostatic, magnetostatic, eddy-current, and FDTD analyses solve in the surrounding space. Add an Enclosure (Air/Water) from GEOMETRY ▸ Enclosure.".into()
     } else if e.contains("outlet") {
         "Incompressible CFD needs a fixed-pressure exit paired with a Velocity Inlet. Apply Outlet (0 Pa) on the downstream enclosure face.".into()
     } else if e.contains("rf port") || e.contains("no power") {
@@ -343,14 +343,14 @@ Rules: use only the capabilities listed; mark a step `ready` if SimCraft can do 
 Put concrete numbers and units in `detail` when sensible (element sizes, typical material values, load magnitudes). \
 Each `task` is a short imperative phrase naming the action (e.g. \"Model the PCB stack-up\", \"Apply the estimated absorbed power as heat generation\"), never a bare tab name like \"setup\". \
 SUPPORTed physics that must never be marked missing: heat conduction, convection boundaries, transient heating/cooling, internal heat generation, linear and plastic stress, large deflection with rubber/silicone (hyperelastic) materials and follower pressure, vibration (modal, harmonic, shock response spectrum, random PSD), high-cycle fatigue, buckling, \
-electrostatics, DC current and Joule heating, magnetostatics, laminar flow, full-wave EM at one frequency (FDTD) and microwave/dielectric heating. \
+electrostatics, DC current and Joule heating, magnetostatics, eddy currents and induction heating (AC coils: skin effect, losses, coil inductance), laminar flow, full-wave EM at one frequency (FDTD) and microwave/dielectric heating. \
 Pick physically sensible materials from the library (food or water-rich items ≈ Water; PCBs: import the KiCad board with import_kicad when available, otherwise FR-4 with Copper). Use realistic element sizes (a few mm for parts of tens of mm). \
 Do not add steps for settings SimCraft handles automatically (solver tolerances, convergence settings). \
 Choosing the analysis: temperature changing over time (heating, cooling, warm-up) → transient_thermal; steady temperatures → steady_thermal; \
 stress/deflection under loads → static_structural; natural frequencies → modal; sinusoidal excitation / unbalance → harmonic_response; shock or seismic spectrum → response_spectrum; \
 random vibration / PSD / transport or launch vibration → random_vibration (then fatigue); impact or time-varying loads → transient_structural; yielding → nonlinear_structural; large rotations or strains, rubber / silicone parts, seals, snap fits, pneumatic soft actuators and grippers → static_structural with large_deflection true (silicone materials in the library; fit test data with define_material); \
 slender parts in compression → linear_buckling; heat-induced stress → thermal_stress; capacitance or E-field → electrostatic; DC current/resistance → current_flow; \
-current heating → thermal_electric; microwave ovens, RF/dielectric heating → microwave_heating; RF fields, shielding, cavity modes → full_wave_em; coils/magnets → magnetostatic; electronics cooling, heat sinks, natural convection → conjugate_heat_transfer; liquid/air flow → fluid. \
+current heating → thermal_electric; microwave ovens, RF/dielectric heating → microwave_heating; RF fields, shielding, cavity modes → full_wave_em; coils/magnets (DC) → magnetostatic; AC coils, eddy-current losses, skin effect, shielding at low frequency, coil inductance / AC resistance → eddy_current; induction heating / hardening / melting → induction_heating (add convection or radiation for cooling);  electronics cooling, heat sinks, natural convection → conjugate_heat_transfer; liquid/air flow → fluid. \
 `inputs_needed` lists what the user must provide (dimensions, CAD/STL, material data, operating conditions). \
 `missing_capabilities` lists features SimCraft would need to do the job properly. Be concise and specific.";
 

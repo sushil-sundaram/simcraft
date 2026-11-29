@@ -193,7 +193,7 @@ analysis settings — whether you made it or an AI agent did. MCP: `edit_body`, 
 - the extreme flat faces of the whole model: `bbox.xmin` … `bbox.zmax` (handy for STEP / STL parts)
 - `all` — every outer surface of the parts (e.g. convection everywhere)
 
-**Enclosure** — electrostatic, magnetostatic and fluid analyses need the space *around* the parts.
+**Enclosure** — electrostatic, magnetostatic, eddy-current and fluid analyses need the space *around* the parts.
 **GEOMETRY ▸ Enclosure** adds a box (default: 50 % of the part size on every side) filled with Air,
 Water or Engine Oil. It is ignored by structural and thermal analyses. Its outer faces are where you
 put CFD inlets and outlets; magnetic fields are held at zero there, so leave enough room (≥ 1–2 part
@@ -524,8 +524,29 @@ solve. Add electrical terminals *and* thermal boundaries (e.g. convection on `al
 **Magnetostatic** — magnetic fields of coils and permanent magnets, with iron parts. Needs an
 Enclosure. Sources: **Coil** (current density in a body, flowing around an axis for windings or along
 it for bus bars) and **Magnet** (remanence vector, e.g. `0, 0, 1.3` T for N42 along +Z; use the
-NdFeB material). Results: B (T), H (A/m), stored energy, peak |B| in the solids. View it with the cut
-plane.
+NdFeB material). Results: B (T), H (A/m), stored energy, peak |B| in the solids. With a single coil
+and no magnet it also reports the coil's **inductance factor A_L** (nH per turn²: multiply by N² for
+an N-turn winding). View it with the cut plane.
+
+**Eddy Currents (AC magnetic)** — a coil driven at one frequency (**Frequency**, Hz) induces currents
+in nearby conductors: skin effect, eddy-current losses, magnetic shielding, transformer and
+induction-coil design. Needs an Enclosure. The Coil's current density is the **peak** AC value; the
+winding itself is stranded (no eddy currents inside it), every other solid with an electrical
+conductivity is a conductor. Results: time-averaged loss density (W/m³) and total loss per body,
+induced current density (peak, A/mm²), |B| (peak), the skin depth δ = √(2/ωμσ) of each conducting
+material, and for a single coil its inductance factor A_L (nH/turn²), AC resistance factor
+(mΩ/turn², the loss the conductors reflect into the coil; add the winding's own DC resistance) and
+power factor. Mesh the conductors with **at least two elements per skin depth** near the surface
+(a body refinement in MESH works well) — the preflight check and a results warning say when they are
+coarser. Enclosure walls are *flux-parallel* (field lines run along them); a **Symmetry** face makes
+its whole plane *flux-normal* (field lines cross it at right angles): use it on the mid-plane of a
+coil to model half, or on all walls of a thin slice to model a very long coil.
+
+**Induction Heating** — eddy currents, then transient heating of the solids by the time-averaged loss
+over **End time**. Add Convection / Radiation on the workpiece for cooling (without them it heats
+adiabatically). Results: temperatures over time, heating power, energy induced, mean workpiece
+temperature and spread, plus all the eddy-current results. The electromagnetic properties are taken
+at the start temperature (no Curie point or σ(T) yet).
 
 ### Full-wave electromagnetics (RF and microwaves)
 
@@ -747,7 +768,7 @@ are ignored — that exchange is computed; use them on the enclosure's outer fac
 | Heat Generation | whole model or one body (e.g. a KiCad component `U1`) | total power (W) or W/m³ | total power is spread over the body (exact on any mesh); W/m³ = power ÷ body volume, e.g. 2 W in a 10×10×2 mm chip = 10⁷ W/m³ (corrected to the exact volume for boxes, cylinders and spheres) |
 | Voltage | faces | V | electrostatic, current flow |
 | Current | faces | A (into the body) | needs a 0 V ground elsewhere |
-| Coil | body | current density (A/mm²), axis, around/along | magnetostatic; ampere-turns = J × coil cross-section |
+| Coil | body | current density (A/mm²), axis, around/along | magnetostatic, eddy currents (peak AC value), induction heating; ampere-turns = J × coil cross-section |
 | Magnet | body | remanence (T) vector | magnetostatic |
 | Velocity Inlet | faces | m/s into the domain, inflow temperature (°C, conjugate heat transfer) | CFD |
 | Moving Wall | faces | wall velocity (m/s), tangential | CFD: lids, belts |
@@ -1023,20 +1044,22 @@ spectrum vs. static 1 g, random-vibration RMS (Miles), Basquin/Goodman fatigue l
 WR-340 guide wavelength, closed-cavity power balance, microwave-heating energy balance, plastic yielding, conduction, transient heating,
 thermal expansion, parallel-plate capacitance, resistance and Joule heating, ring-coil field,
 laminar channel flow, large deflection (Bisshopp–Drucker cantilever, post-buckled elastica column,
-Mooney–Rivlin uniaxial/biaxial rubber, inflated neo-Hookean tube with follower pressure),
+Mooney–Rivlin uniaxial/biaxial rubber, inflated neo-Hookean tube with follower pressure), eddy
+currents (round bar vs the Bessel solution, rectangular slab vs the exact Fourier series, coil
+inductance vs magnetostatics and Wheeler's formula, induction-heating energy balance),
 plate-with-hole stress concentration, Lamé thick cylinder, pipe-wall conduction and rod bending frequency (boundary-fitted), lid-driven cavity (Ghia), natural convection (de Vahl Davis), LVEL turbulent
 channel friction (Dean), conjugate-heat energy balance, contact reactions, cylindrical stress paths and Richardson mesh-convergence extrapolation) and the GPU solver against the CPU. See the README for the
 numbers.
 
 ### Benchmark suite (`simcraft bench`)
 
-`simcraft bench` runs 48 reference cases — NAFEMS LE1 and T4, closed-form structural (including
-large-deflection elastica and rubber), thermal and
+`simcraft bench` runs 52 reference cases — NAFEMS LE1 and T4, closed-form structural (including
+large-deflection elastica and rubber), thermal and eddy-current /
 electromagnetic problems, Ghia / de Vahl Davis / Dean flows, waveguide and dipole fields, KiCad copper,
 cylindrical paths and convergence checks — each at several element sizes, and writes `bench-out/bench.json` and a self-contained
 `bench-out/bench.html`: per case the reference and its source, value, error, unknowns and time per
 mesh, the observed convergence order, and a log-log plot of error against unknowns with the pass
-tolerance. `--quick` runs the 34 cheap cases at one size (≈ 50 s; CI runs it on every change and
+tolerance. `--quick` runs the 37 cheap cases at one size (≈ 50 s; CI runs it on every change and
 fails if a case leaves its tolerance), `--filter thermal` selects by id or group.
 
 **Comparing with another solver** (Ansys, COMSOL, Abaqus …): `simcraft bench --template > ansys.json`
@@ -1053,7 +1076,7 @@ mesh too, and check its licence terms before publishing comparisons.
 |---|---|
 | "under-constrained" / "matrix is singular" | The part can move freely: add supports (all 3 directions overall, and enough to stop rotation). |
 | "face selector … matched nothing" | The face name doesn't exist in the current mesh; hover faces or use `list_faces`. Enclosure faces only exist in analyses that use the enclosure. |
-| "needs an enclosure" | Add **GEOMETRY ▸ Enclosure** (electrostatic, magnetostatic, CFD). |
+| "needs an enclosure" | Add **GEOMETRY ▸ Enclosure** (electrostatic, magnetostatic, eddy currents, induction heating, CFD). |
 | "thermal model needs at least one Temperature or Convection" | Give the heat a way out. |
 | CFD "did not reach a steady state" / "SIMPLE did not settle" | The flow is unsteady: the projection method's time average is shown. Lower the velocity, enlarge the domain, or raise max iterations for a longer average. |
 | Nonlinear step "did not converge" | The structure is collapsing at that load; reduce the load or add support. |
@@ -1073,7 +1096,13 @@ mesh too, and check its licence terms before publishing comparisons.
 
 - Voxel meshes stair-step curved surfaces in buckling, plasticity, EM, CFD and topology optimisation;
   structural, thermal, modal and vibration analyses fit them (see §6).
-- Magnetostatics uses nodal elements: very high permeability contrasts are approximate.
+- Magnetostatics and eddy currents use nodal elements (the A,v–A formulation): very high
+  permeability contrasts and re-entrant iron corners are approximate. Eddy currents are linear and
+  single-frequency (no B–H saturation, hysteresis loss or harmonics), coils are stranded windings
+  with a prescribed current (no voltage-driven coils or circuits), and induction heating uses the
+  properties at the start temperature (no σ(T), Curie point or re-solving the field as the part
+  heats). Large eddy-current models solve more slowly than magnetostatics (a 4-unknown complex
+  system: ~400 k unknowns in ~10 s, 280 k in a finely refined slice ~45 s).
 - CFD is incompressible; turbulence models are LVEL (algebraic) and k-ω SST with wall functions (no
   LES); separated flows need fine meshes with SST (a backward-facing step at 10 cells per step height
   reattaches too early); in

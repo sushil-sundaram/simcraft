@@ -21,7 +21,7 @@ pub const EPS0: f64 = 8.854_187_812_8e-12;
 pub const MU0: f64 = 1.256_637_062_12e-6;
 
 /// Average element values onto nodes.
-fn to_nodes(mesh: &Mesh, elem: &[f64], only_region: Option<u8>) -> Vec<f64> {
+pub(crate) fn to_nodes(mesh: &Mesh, elem: &[f64], only_region: Option<u8>) -> Vec<f64> {
     let nn = mesh.nodes.len();
     let mut acc = vec![0.0; nn];
     let mut cnt = vec![0u32; nn];
@@ -254,6 +254,61 @@ fn grad_integrals() -> Vec<V3> {
     out
 }
 
+/// A coil's current density per element [A/m²] and its ampere-turns N·I [A] (the current
+/// crossing one cross-section of the winding).
+pub(crate) struct CoilSource {
+    pub elems: Vec<(usize, V3)>,
+    pub ampere_turns: f64,
+}
+
+pub(crate) fn coil_source(mesh: &Mesh, load: &Load) -> Result<CoilSource> {
+    let Load::Coil { body, current_density, axis, mode, center } = load else {
+        bail!("not a coil load");
+    };
+    let els = mesh.body_elems(body)?;
+    let ax = axis.idx();
+    let c0 = center.unwrap_or_else(|| {
+        let mut s = [0.0; 3];
+        for &e in &els {
+            s = add(s, mesh.elem_center(e));
+        }
+        scale(s, 1.0 / els.len().max(1) as f64)
+    });
+    let mut e_ax = [0.0; 3];
+    e_ax[ax] = 1.0;
+    let jmag = current_density * 1e6;
+    let mut out = Vec::with_capacity(els.len());
+    let mut turns = 0.0;
+    let (mut lo, mut hi, mut vol) = (f64::INFINITY, f64::NEG_INFINITY, 0.0);
+    for &e in &els {
+        let v = mesh.elem_volume(e) * 1e-9;
+        let dir = match mode {
+            CoilMode::Axial => {
+                let c = mesh.elem_center(e)[ax];
+                let hh = mesh.elem_h_mm(e) / 2.0;
+                lo = lo.min(c - hh);
+                hi = hi.max(c + hh);
+                vol += v;
+                e_ax
+            }
+            CoilMode::Circumferential => {
+                let mut r = sub(mesh.elem_center(e), c0);
+                r[ax] = 0.0;
+                if norm(r) < 1e-9 {
+                    continue;
+                }
+                turns += jmag.abs() * v / (2.0 * std::f64::consts::PI * norm(r) * 1e-3);
+                normalize(cross(e_ax, r))
+            }
+        };
+        out.push((e, scale(dir, jmag)));
+    }
+    if matches!(mode, CoilMode::Axial) && hi > lo {
+        turns = jmag.abs() * vol / ((hi - lo) * 1e-3);
+    }
+    Ok(CoilSource { elems: out, ampere_turns: turns })
+}
+
 pub fn magnetostatic(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Result<()> {
     let nn = mesh.nodes.len();
     prog.report(0.0, "assembling magnetic system")?;
@@ -276,42 +331,15 @@ pub fn magnetostatic(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) 
     let mut has_source = false;
     for it in &model.loads {
         match &it.load {
-            Load::Coil { body, current_density, axis, mode, center } => {
-                let els = mesh.body_elems(body)?;
-                let ax = axis.idx();
-                let c0 = center.unwrap_or_else(|| {
-                    let mut s = [0.0; 3];
-                    for &e in &els {
-                        s = add(s, mesh.elem_center(e));
-                    }
-                    scale(s, 1.0 / els.len() as f64)
-                });
-                let mut e_ax = [0.0; 3];
-                e_ax[ax] = 1.0;
-                let jmag = current_density * 1e6;
-                let mut total_area_current = 0.0;
-                for &e in &els {
-                    let dir = match mode {
-                        CoilMode::Axial => e_ax,
-                        CoilMode::Circumferential => {
-                            let mut r = sub(mesh.elem_center(e), c0);
-                            r[ax] = 0.0;
-                            if norm(r) < 1e-9 {
-                                continue;
-                            }
-                            normalize(cross(e_ax, r))
-                        }
-                    };
-                    let j = scale(dir, jmag);
+            Load::Coil { .. } => {
+                for (e, j) in coil_source(mesh, &it.load)?.elems {
                     let h = mesh.elem_h_m(e);
-                    total_area_current += jmag * h * h * h;
                     for &n in &mesh.elems[e] {
                         for c in 0..3 {
                             f[n as usize * 3 + c] += j[c] * h * h * h / 8.0;
                         }
                     }
                 }
-                let _ = total_area_current;
                 has_source = true;
             }
             Load::Magnet { body, remanence } => {
@@ -373,6 +401,14 @@ pub fn magnetostatic(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) 
     }
     let _ = k0;
     res.quantity("Stored magnetic energy", energy, "J");
+    let coils: Vec<&Load> = model.loads.iter().map(|l| &l.load).filter(|l| matches!(l, Load::Coil { .. })).collect();
+    if coils.len() == 1 && !model.loads.iter().any(|l| matches!(l.load, Load::Magnet { .. })) {
+        let ni = coil_source(mesh, coils[0])?.ampere_turns;
+        if ni > 0.0 {
+            // L = 2W / I² for N turns: per turn² (multiply by N² for the winding)
+            res.quantity("Coil inductance factor A_L", 2.0 * energy / (ni * ni) * 1e9, "nH/turn²");
+        }
+    }
     res.quantity("Peak |B| in solids", (0..mesh.elems.len()).filter(|&e| mesh.elem_region[e] == REGION_SOLID).map(|e| bmag[e]).fold(0.0, f64::max), "T");
     res.extra.insert(Field::MagneticFluxDensity, to_nodes(mesh, &bmag, None));
     res.extra.insert(Field::MagneticFieldIntensity, to_nodes(mesh, &hmag, None));

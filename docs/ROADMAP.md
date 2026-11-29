@@ -50,7 +50,7 @@ Sizes: **S** ≈ one session, **M** ≈ 2–3, **L** ≈ 4–6, **XL** > 6.
 | P2.7 | Fans, grilles / porous media, compact package models, PCB Joule heat | M | Icepak parity for boards and enclosures | done |
 | P2.8 | Transient CFD + k-ω SST turbulence | L | unsteady flows, better separated-flow accuracy | done |
 | P2.9 | Large deformation + hyperelastic materials | L | seals, snap fits, rubber, soft robotics | done |
-| P2.10 | Eddy currents and induction heating | L | needs edge elements | planned |
+| P2.10 | Eddy currents and induction heating | L | nodal A,v–A (edge elements not needed) | done |
 | P2.11 | Shell elements for sheet bodies | L | depends on P2.3 (STEP sheet bodies) | planned |
 
 See also the **Platform, Security, UX & Architecture track** below (`P2.S`, `P2.A1`, `P2.A2`, `P2.U`, `P2.W`; checklist in `todo.md`) — `P2.S` and `P2.A1` are prerequisites before `P2.3` (STEP) and `P2.5` (octree).
@@ -258,6 +258,23 @@ Trilinear hex-mesh point locator and straight-line path sampling (`Mesh::locate_
   induction heating; coil impedance.
 - **Validate**: skin depth and loss in a conducting slab; induction heating of a billet vs the
   analytic power; coil inductance vs the magnetostatic solver.
+- **Done** (`src/eddy.rs`, `src/vector_mg.rs`, `tests/eddy_current.rs`): `eddy_current` and
+  `induction_heating` analyses. Nodal A,v–A formulation (Bíró–Preis): Coulomb-gauged vector
+  potential everywhere (the magnetostatic operator) plus a modified scalar potential on solid
+  conductors only, so induced currents stay divergence-free inside them — this keeps the existing
+  voxel / octree mesh, hanging-node condensation and interface ties instead of adding Nédélec edge
+  elements. Complex symmetric system solved by flexible GMRES, right-preconditioned with the real
+  SPD matrix K + ωM (spectrum on the segment 1…j: 7–25 iterations in the validation cases), applied by a
+  direct factor when small or by a new block-generic geometric multigrid CG (trilinear lattice
+  transfers, Galerkin coarse operators, Chebyshev smoothing) — 100× fewer inner iterations than
+  Jacobi-PCG. Coils are stranded; Symmetry faces become flux-normal planes (A·n = 0), walls stay
+  flux-parallel. Results: loss density and per-body loss, |J|, |B|, skin depth per material, coil
+  A_L / AC resistance / power factor; induction heating feeds the loss into transient thermal.
+  Validated on 2-D slices of an infinite solenoid: round bar vs the Bessel solution 1.9 % (R/δ =
+  2.5) and 0.8 % (R/δ = 5) with the |J| profile within 5 %; 4 × 24 mm slab vs the exact Fourier
+  series 2.5 %; coil A_L vs the magnetostatic energy 0.7 % and Wheeler's formula 4 %;
+  induction-heating mean temperature rise vs E/(ρcV) 0.4 %. Not yet: B–H saturation, voltage-driven
+  coils / circuits, σ(T) coupling during heating, faster solves for very large models.
 
 ### P2.11 Shells (L)
 

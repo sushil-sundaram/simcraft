@@ -6,6 +6,8 @@ pub mod broadband;
 pub mod bridge;
 pub mod cfd;
 pub mod dynamics;
+pub mod eddy;
+pub mod vector_mg;
 pub mod elastic_mg;
 pub mod fatigue;
 pub mod fdtd;

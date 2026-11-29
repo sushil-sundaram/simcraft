@@ -1459,6 +1459,107 @@ END-ISO-10303-21;
             out(vec![probe(&c, [0.0, 0.0, 0.0], "magnetic_flux_density")? * 1e3], &r)
         }),
     });
+    // P2.10 eddy currents: thin slices of an infinite solenoid (Symmetry = flux-normal walls)
+    {
+        const MU0: f64 = 1.256_637_062_12e-6;
+        let sigma = 1e7;
+        let fdel = move |d_mm: f64| 2.0 / (2.0 * std::f64::consts::PI * MU0 * sigma * (d_mm * 1e-3).powi(2));
+        let slice = move |c: &Shared, part: (&'static str, Value), name: &str, f: f64, r1: f64, r2: f64, fine: f64, kind: &str| -> Result<Value> {
+            let half = r2 + 6.0;
+            script(c, &[
+                ("define_material", json!({"name": "Test Conductor", "based_on": "Aluminum 6061-T6", "electrical_conductivity": sigma, "relative_permeability": 1.0})),
+                ("add_cylinder", json!({"name": "Coil", "base": [0, 0, 0], "radius": r2, "height": 2, "material": "Copper C101"})),
+                ("add_cylinder", json!({"name": "Bore", "base": [0, 0, 0], "radius": r1, "height": 2, "operation": "subtract"})),
+                part,
+                ("set_material", json!({"body": name, "material": "Test Conductor"})),
+                ("add_enclosure", json!({"min": [-half, -half, 0], "size": [2.0 * half, 2.0 * half, 2]})),
+                ("set_analysis", json!({"type": kind, "ac_frequency_hz": f, "end_time": 2.0, "time_steps": 20, "initial_temperature": 20})),
+                ("set_mesh", json!({"element_size_mm": 1.0, "refinements": [{"body": name, "size_mm": fine}], "max_levels": 3})),
+                ("add_coil", json!({"body": "Coil", "current_density": 5, "axis": "z", "center": [0, 0, 0]})),
+                ("add_symmetry", json!({"faces": ["Enclosure"]})),
+                ("solve", json!({})),
+            ])
+        };
+        let h0 = |c: &Shared, p: [f64; 3]| -> Result<f64> { Ok(probe(c, p, "magnetic_flux_density")? / MU0) };
+        let bar = eddy_round_bar_loss(0.01, 4e-3, sigma);
+        v.push(Case {
+            id: "eddy_round_bar",
+            group: "Electromagnetics",
+            title: "Eddy currents in a round bar (R = 10 mm, σ = 10 MS/m, δ = 4 mm) in a long solenoid: loss per metre / H0² (P2.10)",
+            source: "Exact Bessel solution J = H0 γ I1(γr)/I0(γR), γ = (1+j)/δ",
+            sizes: vec![0.5],
+            size_unit: "mm",
+            quick: true,
+            metrics: vec![m("eddy_bar.p", "loss per metre / H0²", bar * 1e9, "nW·m/A²", 0.03)],
+            run: Box::new(move |hh| {
+                let c = new_core();
+                let r = slice(&c, ("add_cylinder", json!({"name": "Bar", "base": [0, 0, 0], "radius": 10, "height": 2})), "Bar", fdel(4.0), 12.0, 14.0, hh, "eddy_current")?;
+                let h = h0(&c, [11.0, 0.0, 1.0])?;
+                out(vec![qty(&r, "Loss in Bar")? / 2e-3 / (h * h) * 1e9], &r)
+            }),
+        });
+        let slab = eddy_rect_bar_loss(0.004, 0.024, 1.5e-3, sigma);
+        v.push(Case {
+            id: "eddy_slab",
+            group: "Electromagnetics",
+            title: "Eddy currents in a 4 × 24 mm conducting slab (δ = 1.5 mm) in a long solenoid: loss per metre / H0² (P2.10)",
+            source: "Exact 2-D Fourier-series solution of ∇²H = γ²H in the rectangle, H = H0 on its surface",
+            sizes: vec![0.25],
+            size_unit: "mm",
+            quick: false,
+            metrics: vec![m("eddy_slab.p", "loss per metre / H0²", slab * 1e9, "nW·m/A²", 0.03)],
+            run: Box::new(move |hh| {
+                let c = new_core();
+                let r = slice(&c, ("add_box", json!({"name": "Slab", "min": [-2, -12, 0], "size": [4, 24, 2]})), "Slab", fdel(1.5), 14.0, 16.0, hh, "eddy_current")?;
+                let h = h0(&c, [0.0, 13.0, 1.0])?;
+                out(vec![qty(&r, "Loss in Slab")? / 2e-3 / (h * h) * 1e9], &r)
+            }),
+        });
+        // adiabatic heating: ΔT = P t / (ρ c V) with P the Bessel loss
+        let rho_c_v = 2700.0 * 896.0 * std::f64::consts::PI * 1e-4 * 2e-3;
+        v.push(Case {
+            id: "induction_billet",
+            group: "Electromagnetics",
+            title: "Induction heating of the round bar for 2 s (adiabatic): mean temperature rise / H0² (P2.10)",
+            source: "Bessel loss × time / (ρ c V), aluminium ρc = 2700 × 896 J/(m³K)",
+            sizes: vec![0.5],
+            size_unit: "mm",
+            quick: true,
+            metrics: vec![m("induction.dt", "mean temperature rise / H0²", bar * 2e-3 * 2.0 / rho_c_v * 1e9, "nK·m²/A²", 0.03)],
+            run: Box::new(move |hh| {
+                let c = new_core();
+                let r = slice(&c, ("add_cylinder", json!({"name": "Bar", "base": [0, 0, 0], "radius": 10, "height": 2})), "Bar", fdel(4.0), 12.0, 14.0, hh, "induction_heating")?;
+                let h = h0(&c, [11.0, 0.0, 1.0])?;
+                out(vec![(qty(&r, "Mean workpiece temperature")? - 20.0) / (h * h) * 1e9], &r)
+            }),
+        });
+    }
+    v.push(Case {
+        id: "coil_inductance",
+        group: "Electromagnetics",
+        title: "Short air-cored coil (r = 18–22 mm, 10 mm long): inductance factor from the eddy-current solver at 50 Hz (P2.10)",
+        source: "Wheeler's multilayer-coil formula L = 0.8 r²N²/(6r + 9l + 10b) (inches, µH; ~1–2 % for such coils)",
+        sizes: vec![1.0],
+        size_unit: "mm",
+        quick: true,
+        metrics: vec![m("coil_l.al", "A_L", {
+            let (r, l, b) = (20.0 / 25.4, 10.0 / 25.4, 4.0 / 25.4);
+            0.8 * r * r / (6.0 * r + 9.0 * l + 10.0 * b) * 1e3
+        }, "nH/turn²", 0.06)],
+        run: Box::new(|hh| {
+            let c = new_core();
+            let r = script(&c, &[
+                ("add_cylinder", json!({"name": "Coil", "base": [0, 0, -5], "radius": 22, "height": 10, "material": "Copper C101"})),
+                ("add_cylinder", json!({"name": "Bore", "base": [0, 0, -5], "radius": 18, "height": 10, "operation": "subtract"})),
+                ("add_enclosure", json!({"padding_mm": [60, 60, 60, 60, 60, 60]})),
+                ("set_analysis", json!({"type": "eddy_current", "ac_frequency_hz": 50})),
+                ("set_mesh", json!({"element_size_mm": 4.0, "refinements": [{"body": "Coil", "size_mm": hh}], "max_levels": 3})),
+                ("add_coil", json!({"body": "Coil", "current_density": 10, "axis": "z", "center": [0, 0, 0]})),
+                ("solve", json!({})),
+            ])?;
+            out(vec![qty(&r, "Coil inductance factor A_L")?], &r)
+        }),
+    });
     {
         let l0 = 299.792458 / 2.45;
         let lg = l0 / (1.0 - (l0 / 172.0f64).powi(2)).sqrt();
@@ -1922,4 +2023,51 @@ td,th{{padding:3px 10px;border-bottom:1px solid var(--line);text-align:right}}th
         r["cases"].as_array().map(|a| a.len()).unwrap_or(0),
         body
     )
+}
+
+/// Loss per metre per H0² [W·m/A²] of a round bar (exact Bessel solution).
+fn eddy_round_bar_loss(big_r: f64, delta: f64, sigma: f64) -> f64 {
+    type Cx = (f64, f64);
+    let mul = |a: Cx, b: Cx| -> Cx { (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0) };
+    let bi = |n: u32, z: Cx| -> Cx {
+        let q = mul(z, z);
+        let q = (q.0 / 4.0, q.1 / 4.0);
+        let mut t: Cx = if n == 0 { (1.0, 0.0) } else { (z.0 / 2.0, z.1 / 2.0) };
+        let mut s = t;
+        for k in 1..300usize {
+            t = mul(t, q);
+            let d = (k * (k + n as usize)) as f64;
+            t = (t.0 / d, t.1 / d);
+            s = (s.0 + t.0, s.1 + t.1);
+        }
+        s
+    };
+    let g: Cx = (1.0 / delta, 1.0 / delta);
+    let i0 = bi(0, (g.0 * big_r, g.1 * big_r));
+    let i0a = i0.0 * i0.0 + i0.1 * i0.1;
+    let n = 4000;
+    let dr = big_r / n as f64;
+    (0..n)
+        .map(|i| {
+            let r = (i as f64 + 0.5) * dr;
+            let j = mul(g, bi(1, (g.0 * r, g.1 * r)));
+            (j.0 * j.0 + j.1 * j.1) / i0a / (2.0 * sigma) * 2.0 * std::f64::consts::PI * r * dr
+        })
+        .sum()
+}
+
+/// Loss per metre per H0² [W·m/A²] of an a × b rectangular bar (exact Fourier series).
+fn eddy_rect_bar_loss(a: f64, b: f64, delta: f64, sigma: f64) -> f64 {
+    let g2 = 2.0 / (delta * delta);
+    let pi = std::f64::consts::PI;
+    let mut s = 0.0;
+    for m in (1..3000).step_by(2) {
+        for n in (1..3000).step_by(2) {
+            let lam = (m as f64 * pi / a).powi(2) + (n as f64 * pi / b).powi(2);
+            let c = 16.0 / (m as f64 * n as f64 * pi * pi);
+            // |γ² c / (λ + γ²)|² with γ² = j g2
+            s += (g2 * c).powi(2) / (lam * lam + g2 * g2) * lam;
+        }
+    }
+    s * a * b / 4.0 / (2.0 * sigma)
 }

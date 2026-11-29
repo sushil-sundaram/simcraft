@@ -23,6 +23,8 @@ pub enum AnalysisType {
     CurrentFlow,
     ThermalElectric,
     Magnetostatic,
+    EddyCurrent,
+    InductionHeating,
     FullWaveEm,
     BroadbandEm,
     MicrowaveHeating,
@@ -49,6 +51,8 @@ impl AnalysisType {
             CurrentFlow => "DC Current Flow",
             ThermalElectric => "Thermal-Electric (Joule Heating)",
             Magnetostatic => "Magnetostatic",
+            EddyCurrent => "Eddy Currents (AC magnetic)",
+            InductionHeating => "Induction Heating",
             FullWaveEm => "Full-Wave EM (FDTD)",
             BroadbandEm => "Broadband EM (S-parameters, emissions)",
             MicrowaveHeating => "Microwave Heating",
@@ -61,13 +65,13 @@ impl AnalysisType {
         match self {
             StaticStructural | Modal | LinearBuckling | TransientStructural | NonlinearStructural | HarmonicResponse | ResponseSpectrum | RandomVibration => "Structural",
             SteadyThermal | TransientThermal | ThermalStress => "Thermal",
-            Electrostatic | CurrentFlow | ThermalElectric | Magnetostatic | FullWaveEm | BroadbandEm | MicrowaveHeating => "Electromagnetic",
+            Electrostatic | CurrentFlow | ThermalElectric | Magnetostatic | EddyCurrent | InductionHeating | FullWaveEm | BroadbandEm | MicrowaveHeating => "Electromagnetic",
             Fluid | ConjugateHeatTransfer => "Fluids",
         }
     }
-    pub fn all() -> [AnalysisType; 20] {
+    pub fn all() -> [AnalysisType; 22] {
         use AnalysisType::*;
-        [StaticStructural, Modal, LinearBuckling, TransientStructural, NonlinearStructural, HarmonicResponse, ResponseSpectrum, RandomVibration, SteadyThermal, TransientThermal, ThermalStress, Electrostatic, CurrentFlow, ThermalElectric, Magnetostatic, FullWaveEm, BroadbandEm, MicrowaveHeating, Fluid, ConjugateHeatTransfer]
+        [StaticStructural, Modal, LinearBuckling, TransientStructural, NonlinearStructural, HarmonicResponse, ResponseSpectrum, RandomVibration, SteadyThermal, TransientThermal, ThermalStress, Electrostatic, CurrentFlow, ThermalElectric, Magnetostatic, EddyCurrent, InductionHeating, FullWaveEm, BroadbandEm, MicrowaveHeating, Fluid, ConjugateHeatTransfer]
     }
     pub fn key(self) -> String {
         serde_json::to_value(self).unwrap().as_str().unwrap().to_string()
@@ -80,7 +84,7 @@ impl AnalysisType {
     /// Uses thermal loads.
     pub fn thermal(self) -> bool {
         use AnalysisType::*;
-        matches!(self, SteadyThermal | TransientThermal | ThermalStress | ThermalElectric | MicrowaveHeating | ConjugateHeatTransfer)
+        matches!(self, SteadyThermal | TransientThermal | ThermalStress | ThermalElectric | MicrowaveHeating | InductionHeating | ConjugateHeatTransfer)
     }
     pub fn electric(self) -> bool {
         use AnalysisType::*;
@@ -88,13 +92,13 @@ impl AnalysisType {
     }
     /// Meshes the enclosure (air / fluid box) when one exists.
     pub fn uses_enclosure(self) -> bool {
-        matches!(self, AnalysisType::Electrostatic | AnalysisType::Magnetostatic | AnalysisType::Fluid | AnalysisType::ConjugateHeatTransfer | AnalysisType::FullWaveEm | AnalysisType::BroadbandEm | AnalysisType::MicrowaveHeating)
+        matches!(self, AnalysisType::Electrostatic | AnalysisType::Magnetostatic | AnalysisType::EddyCurrent | AnalysisType::InductionHeating | AnalysisType::Fluid | AnalysisType::ConjugateHeatTransfer | AnalysisType::FullWaveEm | AnalysisType::BroadbandEm | AnalysisType::MicrowaveHeating)
     }
     pub fn requires_enclosure(self) -> bool {
-        matches!(self, AnalysisType::Magnetostatic | AnalysisType::Fluid | AnalysisType::ConjugateHeatTransfer | AnalysisType::FullWaveEm | AnalysisType::BroadbandEm | AnalysisType::MicrowaveHeating)
+        matches!(self, AnalysisType::Magnetostatic | AnalysisType::EddyCurrent | AnalysisType::InductionHeating | AnalysisType::Fluid | AnalysisType::ConjugateHeatTransfer | AnalysisType::FullWaveEm | AnalysisType::BroadbandEm | AnalysisType::MicrowaveHeating)
     }
     pub fn transient(self) -> bool {
-        matches!(self, AnalysisType::TransientStructural | AnalysisType::TransientThermal | AnalysisType::MicrowaveHeating)
+        matches!(self, AnalysisType::TransientStructural | AnalysisType::TransientThermal | AnalysisType::MicrowaveHeating | AnalysisType::InductionHeating)
     }
     /// Finite-element analyses that support 2:1-balanced octree local refinement (CFD and FDTD stay uniform).
     pub fn supports_octree(self) -> bool {
@@ -162,6 +166,9 @@ pub struct AnalysisSettings {
     /// Full-wave EM: excitation frequency [Hz].
     #[serde(default = "mw_freq")]
     pub frequency_hz: f64,
+    /// Eddy currents / induction heating: coil current frequency [Hz].
+    #[serde(default = "ac_freq")]
+    pub ac_frequency_hz: f64,
     /// Full-wave EM outer boundary: "pec" (metal cavity walls) or "open" (absorbing layer).
     #[serde(default = "pec")]
     pub em_boundary: String,
@@ -222,6 +229,9 @@ fn laminar() -> String {
 }
 fn mw_freq() -> f64 {
     2.45e9
+}
+fn ac_freq() -> f64 {
+    10e3
 }
 fn pec() -> String {
     "pec".into()
@@ -292,6 +302,7 @@ impl Default for AnalysisSettings {
             cfd_scheme: "auto".into(),
             boundary_fit: true,
             frequency_hz: 2.45e9,
+            ac_frequency_hz: 10e3,
             em_boundary: "pec".into(),
             max_periods: 400,
             ground_plane: false,
@@ -726,6 +737,8 @@ impl Load {
             CurrentFlow => matches!(self, Load::Voltage { .. } | Load::Current { .. }),
             ThermalElectric => matches!(self, Load::Voltage { .. } | Load::Current { .. }) || self.is_thermal(),
             Magnetostatic => matches!(self, Load::Coil { .. } | Load::Magnet { .. }),
+            EddyCurrent => matches!(self, Load::Coil { .. } | Load::Symmetry { .. }),
+            InductionHeating => matches!(self, Load::Coil { .. } | Load::Symmetry { .. }) || self.is_thermal(),
             FullWaveEm => matches!(self, Load::Port { .. }),
             BroadbandEm => matches!(self, Load::LumpedPort { .. }),
             MicrowaveHeating => matches!(self, Load::Port { .. }) || self.is_thermal(),
@@ -1125,6 +1138,33 @@ pub fn preflight_check(model: &Model, mesh: Option<&crate::mesh::Mesh>, elem_siz
                 out.push(item("excitation", "Needs Current / 2nd V", "Add a Current load or second Voltage boundary.".into(), PreflightStatus::Warn, "setup"));
             } else {
                 out.push(item("excitation", "Electric BCs", "Current path defined.".into(), PreflightStatus::Pass, "setup"));
+            }
+        }
+        EddyCurrent | InductionHeating => {
+            if !has(&|l| matches!(l, Load::Coil { .. })) {
+                out.push(item("excitation", "Needs Coil", "Add a Coil current: its current density is the peak value of the AC current at the analysis frequency.".into(), PreflightStatus::Fail, "setup"));
+            } else {
+                out.push(item("excitation", "AC Coil", "Coil current defined.".into(), PreflightStatus::Pass, "setup"));
+            }
+            let f = model.analysis.ac_frequency_hz;
+            // with local refinement the conductor may be meshed finer than the base size
+            let elem_size_mm = mesh.map(|m| m.min_h_mm()).filter(|h| *h > 0.0).unwrap_or(elem_size_mm);
+            if f > 0.0 && elem_size_mm > 0.0 {
+                let worst = resolved_mats
+                    .iter()
+                    .filter(|m| m.electrical_conductivity > 0.0)
+                    .map(|m| ((2.0 / (2.0 * std::f64::consts::PI * f * crate::fields::MU0 * m.relative_permeability.max(1e-6) * m.electrical_conductivity)).sqrt() * 1e3, m.name.clone()))
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((d, name)) = worst {
+                    if elem_size_mm > d / 2.0 {
+                        out.push(item("skin_depth", "Mesh > Skin Depth", format!("Skin depth in {name} is {d:.2} mm at {f:.0} Hz but elements are {elem_size_mm:.2} mm: currents crowd into a thinner layer than the mesh resolves, so losses are underestimated — aim for ≥ 2 elements per skin depth near the surface (finer mesh or local refinement)."), PreflightStatus::Warn, "mesh"));
+                    } else {
+                        out.push(item("skin_depth", "Skin Depth Resolved", format!("Skin depth in {name}: {d:.2} mm ≥ 2 × element size"), PreflightStatus::Pass, "mesh"));
+                    }
+                }
+            }
+            if kind == InductionHeating && !has_thermal_bc {
+                out.push(item("thermal_bc", "No Cooling BC", "No convection / radiation / temperature boundary: the workpiece heats adiabatically.".into(), PreflightStatus::Warn, "setup"));
             }
         }
         Magnetostatic => {

@@ -88,6 +88,7 @@ density, permanent magnet, velocity inlet, pressure outlet.
 - **Electronics-cooling components (P2.7)**: fans with datasheet curves (intake or internal, operating point solved), vent grilles from open area, porous filters (Darcy–Forchheimer), JEDEC two-resistor package models with junction temperature, and a KiCad net's copper loss as a heat source.
 - **Transient CFD and k-ω SST (P2.8)**: implicit (BDF2) time stepping for flow and conjugate heat transfer with instantaneous frames, time-averaged fields, force history and shedding frequency (cylinder at Re 100: St 0.163); the k-ω SST turbulence model with wall functions next to LVEL.
 - **Large deflection and rubber (P2.9)**: geometrically nonlinear static structural with neo-Hookean, Mooney–Rivlin and Yeoh materials (fit to test data), follower pressure for pneumatic soft actuators, load-level frames at true scale (Bisshopp–Drucker cantilever within 0.5 %, post-buckled column 0.7 %).
+- **Eddy currents and induction heating (P2.10)**: AC coils with skin effect, eddy-current losses, coil inductance and AC resistance (nodal A,v–A formulation, complex FGMRES with a geometric-multigrid preconditioner), flux-normal symmetry planes, and transient induction heating of the conductors (round bar vs Bessel solution 0.8–1.9 %, slab vs exact series 2.5 %, inductance vs magnetostatics 0.7 %).
 - **Broadband EM (P2.6)**: one pulsed FDTD run gives S-parameters, input impedance, VSWR and resonances at lumped ports, plus the radiated-emissions spectrum at 3 m / 10 m against FCC / CISPR limits, in free space or over a ground plane with an antenna-height scan (dipole: Rin 70.6 Ω at resonance, radiated = delivered within 1.6 %).
 
 ### Validation (`cargo test --release`)
@@ -105,6 +106,10 @@ density, permanent magnet, velocity inlet, pressure outlet.
 | Parallel-plate capacitance | 14.875 pF | 14.875 pF |
 | Copper bar resistance / Joule power | 17.241 µΩ / 58.0 mW | 17.241 µΩ / 58.0 mW |
 | Ring-coil centre field | 4.92 mT | 5.03 mT |
+| Eddy loss, round bar R/δ = 2.5 / 5 (per H0²) | +1.9 % / +0.8 % | Bessel solution |
+| Eddy loss, 4 × 24 mm slab, δ = 1.5 mm | +2.5 % | exact Fourier series |
+| Coil A_L, eddy (50 Hz) vs magnetostatic | 48.34 / 48.03 nH | Wheeler 50.39 nH |
+| Induction heating, adiabatic mean ΔT | 17.91 K | 17.97 K (E / ρcV) |
 | Laminar channel peak velocity | 1.47 mm/s | 1.50 mm/s |
 | Channel pressure drop (incl. entrance) | 7.8 mPa | 7.2 mPa fully developed |
 | Compression-only reaction / lift-off | 1000 N / detected | 1000 N |
@@ -144,9 +149,9 @@ density, permanent magnet, velocity inlet, pressure outlet.
 | Cantilever Richardson extrapolation (3 coarse meshes, 4 → 2 mm) | 2.6617 mm | 2.6719 mm (Timoshenko, 0.38 %) |
 
 ### Benchmarks (`simcraft bench`)
-48 reference cases (NAFEMS LE1 and T4, closed forms, Hertz & Coulomb contact, RBE3 remote moment, large-deflection elastica and rubber, Ghia, de Vahl Davis, Dean, waveguide and dipole
+52 reference cases (NAFEMS LE1 and T4, closed forms, Hertz & Coulomb contact, RBE3 remote moment, large-deflection elastica and rubber, eddy currents and induction heating, Ghia, de Vahl Davis, Dean, waveguide and dipole
 fields, KiCad copper, cylindrical paths and Richardson convergence), each at several mesh sizes → `bench-out/bench.html` with error-vs-unknowns
-plots and convergence order. `--quick` (34 cases) gates every CI run; `--template` /
+plots and convergence order. `--quick` (37 cases) gates every CI run; `--template` /
 `--compare FILE` put another solver's results (e.g. Ansys) next to SimCraft's in the same report.
 
 ### Limitations
