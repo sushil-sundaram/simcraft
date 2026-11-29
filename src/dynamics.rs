@@ -423,13 +423,13 @@ fn btilde(eu: &ElemUnit) -> Vec<Vec<[f64; 6]>> {
         .collect()
 }
 
-fn principal(s: &[f64; 6]) -> (f64, f64) {
+pub(crate) fn principal(s: &[f64; 6]) -> (f64, f64) {
     let m = [s[0], s[3], s[5], s[3], s[1], s[4], s[5], s[4], s[2]];
     let (ev, _) = sym_eigen(&m, 3);
     (ev.iter().cloned().fold(f64::NEG_INFINITY, f64::max), ev.iter().cloned().fold(f64::INFINITY, f64::min))
 }
 
-fn von_mises(s: &[f64; 6]) -> f64 {
+pub(crate) fn von_mises(s: &[f64; 6]) -> f64 {
     (0.5 * ((s[0] - s[1]).powi(2) + (s[1] - s[2]).powi(2) + (s[2] - s[0]).powi(2)) + 3.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])).sqrt()
 }
 

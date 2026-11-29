@@ -127,6 +127,10 @@ pub struct AnalysisSettings {
     /// Load steps for nonlinear analysis.
     #[serde(default = "ten")]
     pub load_steps: usize,
+    /// Static structural: large deflection (geometric nonlinearity, hyperelastic rubbers,
+    /// follower pressure), solved by Newton iterations over `load_steps` load increments.
+    #[serde(default)]
+    pub large_deflection: bool,
     /// Harmonic response: frequency range [Hz] (None = automatic around the modes) and points.
     #[serde(default)]
     pub freq_min: Option<f64>,
@@ -275,6 +279,7 @@ impl Default for AnalysisSettings {
             initial_temperature: 22.0,
             damping_ratio: 0.02,
             load_steps: 10,
+            large_deflection: false,
             max_iterations: 3000,
             compute: Default::default(),
             freq_min: None,

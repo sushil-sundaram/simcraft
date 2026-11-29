@@ -441,6 +441,110 @@ END-ISO-10303-21;
             }),
         });
     }
+    // ---- P2.9 large deflection and hyperelasticity
+    v.push(Case {
+        id: "cantilever_large",
+        group: "Structural",
+        title: "Large-deflection cantilever under a dead tip load PL²/EI = 3 (P2.9)",
+        source: "Bisshopp & Drucker (1945), Mattiasson (1981): elastica u/L = 0.25442, v/L = 0.60325",
+        sizes: vec![2.5, 1.25],
+        size_unit: "mm",
+        quick: true,
+        metrics: vec![m("cl.v", "vertical tip deflection v/L", 0.60325, "", 0.02), m("cl.u", "horizontal tip deflection u/L", 0.25442, "", 0.04)],
+        run: Box::new(|hh| {
+            let c = new_core();
+            let ei = 200e9 * (5e-3f64).powi(4) / 12.0;
+            let r = script(&c, &[
+                ("define_material", json!({"name": "Steel nu0", "based_on": "Structural Steel", "poisson_ratio": 0.0})),
+                ("add_box", json!({"name": "Beam", "size": [100, 5, 5], "material": "Steel nu0"})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("set_analysis", json!({"type": "static_structural", "large_deflection": true, "load_steps": 10})),
+                ("add_fixed_support", json!({"faces": ["Beam.xmin"]})),
+                ("add_force", json!({"faces": ["Beam.xmax"], "vector": [0, 0, -3.0 * ei / 0.01]})),
+                ("solve", json!({})),
+            ])?;
+            let v = -probe(&c, [100.0, 2.5, 2.5], "deformation_z")? / 100.0;
+            let u = -probe(&c, [100.0, 2.5, 2.5], "deformation_x")? / 100.0;
+            out(vec![v, u], &r)
+        }),
+    });
+    v.push(Case {
+        id: "elastica_column",
+        group: "Structural",
+        title: "Post-buckled cantilever column at P = 1.1517 P_cr, 60° tip rotation (P2.9)",
+        source: "Euler elastica: P/P_cr = (2K(k)/π)², k = sin 30°; δ/L = 2k/K(k) = 0.5932",
+        sizes: vec![1.25],
+        size_unit: "mm",
+        quick: false,
+        metrics: vec![m("col.d", "lateral tip deflection δ/L", 0.5932, "", 0.03)],
+        run: Box::new(|hh| {
+            let c = new_core();
+            let ei = 200e9 * (5e-3f64).powi(4) / 12.0;
+            let p = 1.1517 * std::f64::consts::PI.powi(2) * ei / (4.0 * 0.01);
+            let r = script(&c, &[
+                ("define_material", json!({"name": "Steel nu0", "based_on": "Structural Steel", "poisson_ratio": 0.0})),
+                ("add_box", json!({"name": "Column", "size": [5, 5, 100], "material": "Steel nu0"})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("set_analysis", json!({"type": "static_structural", "large_deflection": true, "load_steps": 20})),
+                ("add_fixed_support", json!({"faces": ["Column.zmin"]})),
+                ("add_force", json!({"faces": ["Column.zmax"], "vector": [p * 1e-3, 0, -p]})),
+                ("solve", json!({})),
+            ])?;
+            out(vec![probe(&c, [2.5, 2.5, 100.0], "deformation_x")? / 100.0], &r)
+        }),
+    });
+    v.push(Case {
+        id: "rubber_uniaxial",
+        group: "Structural",
+        title: "Mooney–Rivlin rubber block stretched to λ = 2 (ν = 0.49): nominal stress (P2.9)",
+        source: "Incompressible closed form P = 2(λ − λ⁻²)(C10 + C01/λ), C10 = 0.16, C01 = 0.014 MPa",
+        sizes: vec![2.5],
+        size_unit: "mm",
+        quick: true,
+        metrics: vec![m("rub.p", "nominal stress", 2.0 * (2.0 - 0.25) * (0.16 + 0.007), "MPa", 0.03)],
+        run: Box::new(|hh| {
+            let c = new_core();
+            let r = script(&c, &[
+                ("define_material", json!({"name": "Rubber", "based_on": "Natural Rubber", "hyperelastic_model": "mooney_rivlin", "c10_mpa": 0.16, "c01_mpa": 0.014, "poisson_ratio": 0.49})),
+                ("add_box", json!({"name": "Block", "size": [10, 10, 10], "material": "Rubber"})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("set_analysis", json!({"type": "static_structural", "large_deflection": true, "load_steps": 10})),
+                ("add_displacement", json!({"faces": ["Block.xmin"], "x": 0})),
+                ("add_displacement", json!({"faces": ["Block.ymin"], "y": 0})),
+                ("add_displacement", json!({"faces": ["Block.zmin"], "z": 0})),
+                ("add_displacement", json!({"faces": ["Block.xmax"], "x": 10})),
+                ("solve", json!({})),
+            ])?;
+            let f = r["reactions"].as_array().and_then(|a| a.iter().find(|x| x["load_id"] == 4)).and_then(|x| x["force_n"][0].as_f64()).ok_or_else(|| anyhow!("no reaction"))?;
+            out(vec![f / 100.0], &r)
+        }),
+    });
+    v.push(Case {
+        id: "tube_inflation",
+        group: "Structural",
+        title: "Neo-Hookean tube inflated by follower pressure p = 0.4 μ (plane strain): inner stretch (P2.9)",
+        source: "Incompressible closed form p = μ[ln(λa/λb) + 1/(2λb²) − 1/(2λa²)], A = 10, B = 20 mm: λa = 1.44224",
+        sizes: vec![1.0],
+        size_unit: "mm",
+        quick: true,
+        metrics: vec![m("tube.l", "inner radius stretch λa", 1.44224, "", 0.02)],
+        run: Box::new(|hh| {
+            let c = new_core();
+            let r = script(&c, &[
+                ("define_material", json!({"name": "NH", "based_on": "Natural Rubber", "hyperelastic_model": "neo_hookean", "c10_mpa": 0.1, "poisson_ratio": 0.499})),
+                ("add_cylinder", json!({"name": "Tube", "base": [0, 0, 0], "axis": "z", "radius": 20, "height": 2, "material": "NH"})),
+                ("add_cylinder", json!({"name": "Bore", "base": [0, 0, -1], "axis": "z", "radius": 10, "height": 4, "operation": "subtract"})),
+                ("add_box", json!({"name": "CutX", "min": [-25, -25, -1], "size": [25, 50, 4], "operation": "subtract"})),
+                ("add_box", json!({"name": "CutY", "min": [0, -25, -1], "size": [25, 25, 4], "operation": "subtract"})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("set_analysis", json!({"type": "static_structural", "large_deflection": true, "load_steps": 10})),
+                ("add_symmetry", json!({"faces": ["CutX.xmax", "CutY.ymax", "Tube.bottom", "Tube.top"]})),
+                ("add_pressure", json!({"faces": ["Bore.side"], "value_mpa": 0.08})),
+                ("solve", json!({})),
+            ])?;
+            out(vec![1.0 + field(&r, "total_deformation", "max")? / 10.0], &r)
+        }),
+    });
     {
         let (e, nu) = (steel.youngs_modulus_gpa * 1e3, steel.poisson_ratio);
         let (l, b, h, f) = (240.0f64, 12.0f64, 12.0f64, 200.0f64);

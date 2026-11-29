@@ -244,6 +244,35 @@ pub const MAT_KEYS: &[&str] = &[
     "conductivity_table", "specific_heat_table",
 ];
 
+/// The editable fields of a material for the material window (define_material arguments),
+/// with its rubber (hyperelastic) constants flattened to `hyperelastic_model`, `c10_mpa`, ….
+pub fn material_edit_json(m: &crate::material::Material, name: String) -> Value {
+    let full = serde_json::to_value(m).unwrap_or(json!({}));
+    let mut v = json!({"name": name});
+    for k in MAT_KEYS {
+        if let Some(x) = full.get(*k) {
+            v[*k] = x.clone();
+        } else if k.ends_with("_table") {
+            v[*k] = json!([]);
+        }
+    }
+    match &m.hyperelastic {
+        Some(h) => {
+            v["hyperelastic_model"] = json!(h.model);
+            v["c10_mpa"] = json!(h.c10_mpa);
+            if h.model == "mooney_rivlin" {
+                v["c01_mpa"] = json!(h.c01_mpa);
+            }
+            if h.model == "yeoh" {
+                v["c20_mpa"] = json!(h.c20_mpa);
+                v["c30_mpa"] = json!(h.c30_mpa);
+            }
+        }
+        None => v["hyperelastic_model"] = json!("none"),
+    }
+    v
+}
+
 /// Edit the fields of a JSON object in place: numbers, [x,y,z] vectors, text, face lists, switches.
 pub fn json_editor(ui: &mut egui::Ui, v: &mut Value, mats: &[String], id: &str) -> bool {
     let mut changed = false;

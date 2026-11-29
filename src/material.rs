@@ -60,6 +60,142 @@ pub struct Material {
     /// Specific heat vs temperature [[°C, J/(kg·K)], …]; empty = constant `specific_heat`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub specific_heat_table: Vec<[f64; 2]>,
+    /// Rubber-like (hyperelastic) behaviour for large-deflection analyses; None = the material is
+    /// treated as compressible neo-Hookean with the shear and bulk moduli of E and ν.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperelastic: Option<Hyperelastic>,
+}
+
+/// Isotropic hyperelastic strain-energy function in the deviatoric invariants Ī₁, Ī₂ and J:
+/// W = Σᵢ Cᵢ₀ (Ī₁ − 3)ⁱ + C₀₁ (Ī₂ − 3) + κ/2 (J − 1)², κ from the initial shear modulus
+/// μ₀ = 2 (C₁₀ + C₀₁) and the material's Poisson ratio. Neo-Hooke: C₁₀ only; Mooney–Rivlin:
+/// C₁₀ and C₀₁; Yeoh: C₁₀, C₂₀, C₃₀ [MPa].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Hyperelastic {
+    /// "neo_hookean", "mooney_rivlin" or "yeoh".
+    pub model: String,
+    pub c10_mpa: f64,
+    #[serde(default)]
+    pub c01_mpa: f64,
+    #[serde(default)]
+    pub c20_mpa: f64,
+    #[serde(default)]
+    pub c30_mpa: f64,
+}
+
+pub const HYPER_MODELS: [&str; 3] = ["neo_hookean", "mooney_rivlin", "yeoh"];
+
+impl Hyperelastic {
+    /// Initial shear modulus μ₀ [MPa].
+    pub fn mu0(&self) -> f64 {
+        2.0 * (self.c10_mpa + self.c01_mpa)
+    }
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !HYPER_MODELS.contains(&self.model.as_str()) {
+            anyhow::bail!("hyperelastic model must be one of {HYPER_MODELS:?}");
+        }
+        let c = [self.c10_mpa, self.c01_mpa, self.c20_mpa, self.c30_mpa];
+        if c.iter().any(|v| !v.is_finite()) || !(self.mu0() > 0.0) {
+            anyhow::bail!("hyperelastic constants must be finite with C10 + C01 > 0");
+        }
+        Ok(())
+    }
+}
+
+/// Least-squares fit of hyperelastic constants to rubber test data (incompressible closed forms).
+/// `uniaxial` and `biaxial` (equibiaxial) rows are [stretch λ, nominal (engineering) stress MPa].
+/// Returns the constants and the RMS relative error of the fit.
+pub fn fit_hyperelastic(model: &str, uniaxial: &[[f64; 2]], biaxial: &[[f64; 2]]) -> anyhow::Result<(Hyperelastic, f64)> {
+    if !HYPER_MODELS.contains(&model) {
+        anyhow::bail!("hyperelastic model must be one of {HYPER_MODELS:?}");
+    }
+    let np = match model {
+        "neo_hookean" => 1,
+        "mooney_rivlin" => 2,
+        _ => 3,
+    };
+    // rows: nominal stress P = Σ_k a_k(λ) c_k, linear in the constants
+    let mut rows: Vec<(Vec<f64>, f64)> = Vec::new();
+    let mut push = |l: f64, p: f64, biax: bool| -> anyhow::Result<()> {
+        if !(l.is_finite() && p.is_finite() && l > 0.0) {
+            anyhow::bail!("test data must be finite [stretch > 0, nominal stress MPa] pairs");
+        }
+        if (l - 1.0).abs() < 1e-9 {
+            return Ok(());
+        }
+        let (g, i1, i2_fac) = if biax { (2.0 * (l - l.powi(-5)), 2.0 * l * l + l.powi(-4), l * l) } else { (2.0 * (l - l.powi(-2)), l * l + 2.0 / l, 1.0 / l) };
+        let x = i1 - 3.0;
+        let a = match model {
+            "neo_hookean" => vec![g],
+            "mooney_rivlin" => vec![g, g * i2_fac],
+            _ => vec![g, g * 2.0 * x, g * 3.0 * x * x],
+        };
+        rows.push((a, p));
+        Ok(())
+    };
+    for r in uniaxial {
+        push(r[0], r[1], false)?;
+    }
+    for r in biaxial {
+        push(r[0], r[1], true)?;
+    }
+    if rows.len() < np {
+        anyhow::bail!("need at least {np} test points (other than λ = 1) to fit {model}");
+    }
+    // normal equations, scaled by 1/|P| so every point counts by its relative error
+    let mut ata = vec![0.0; np * np];
+    let mut atb = vec![0.0; np];
+    let pmax = rows.iter().map(|r| r.1.abs()).fold(0.0, f64::max).max(1e-30);
+    for (a, p) in &rows {
+        let w = 1.0 / p.abs().max(1e-3 * pmax);
+        for i in 0..np {
+            atb[i] += a[i] * p * w * w;
+            for j in 0..np {
+                ata[i * np + j] += a[i] * a[j] * w * w;
+            }
+        }
+    }
+    let c = solve_small(&mut ata, &mut atb, np).ok_or_else(|| anyhow::anyhow!("test data cannot determine the {model} constants (singular fit)"))?;
+    let mut err = 0.0;
+    for (a, p) in &rows {
+        let f: f64 = a.iter().zip(&c).map(|(x, y)| x * y).sum();
+        err += ((f - p) / p.abs().max(1e-3 * pmax)).powi(2);
+    }
+    let rms = (err / rows.len() as f64).sqrt();
+    let h = match model {
+        "neo_hookean" => Hyperelastic { model: model.into(), c10_mpa: c[0], c01_mpa: 0.0, c20_mpa: 0.0, c30_mpa: 0.0 },
+        "mooney_rivlin" => Hyperelastic { model: model.into(), c10_mpa: c[0], c01_mpa: c[1], c20_mpa: 0.0, c30_mpa: 0.0 },
+        _ => Hyperelastic { model: model.into(), c10_mpa: c[0], c01_mpa: 0.0, c20_mpa: c[1], c30_mpa: c[2] },
+    };
+    h.validate()?;
+    Ok((h, rms))
+}
+
+/// Gaussian elimination with partial pivoting for a small dense system.
+fn solve_small(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64>> {
+    let scale = a.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    for k in 0..n {
+        let p = (k..n).max_by(|&i, &j| a[i * n + k].abs().total_cmp(&a[j * n + k].abs()))?;
+        if a[p * n + k].abs() <= 1e-14 * scale {
+            return None;
+        }
+        for j in 0..n {
+            a.swap(k * n + j, p * n + j);
+        }
+        b.swap(k, p);
+        for i in k + 1..n {
+            let f = a[i * n + k] / a[k * n + k];
+            for j in k..n {
+                a[i * n + j] -= f * a[k * n + j];
+            }
+            b[i] -= f * b[k];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for k in (0..n).rev() {
+        x[k] = (b[k] - (k + 1..n).map(|j| a[k * n + j] * x[j]).sum::<f64>()) / a[k * n + k];
+    }
+    Some(x)
 }
 
 fn interp(table: &[[f64; 2]], t: f64) -> f64 {
@@ -153,6 +289,7 @@ fn m(name: &str, e: f64, nu: f64, rho: f64, sy: f64, su: f64, k: f64, a: f64, cp
         conductivity_xyz: None,
         conductivity_table: Vec::new(),
         specific_heat_table: Vec::new(),
+        hyperelastic: None,
     }
 }
 
@@ -180,6 +317,13 @@ impl Material {
     /// Effective conductivity at frequency f [Hz]: σ + ωε₀εr·tanδ.
     pub fn sigma_at(&self, f: f64) -> f64 {
         self.electrical_conductivity + std::f64::consts::TAU * f * 8.854187817e-12 * self.relative_permittivity * self.loss_tangent
+    }
+    /// Rubber: hyperelastic constants [MPa]; E is set to the initial modulus 2μ₀(1 + ν).
+    fn rubber(mut self, model: &str, c10: f64, c01: f64, c20: f64, c30: f64) -> Self {
+        let h = Hyperelastic { model: model.into(), c10_mpa: c10, c01_mpa: c01, c20_mpa: c20, c30_mpa: c30 };
+        self.youngs_modulus_gpa = 2.0 * h.mu0() * (1.0 + self.poisson_ratio) * 1e-3;
+        self.hyperelastic = Some(h);
+        self
     }
     fn tangent(mut self, et: f64) -> Self {
         self.tangent_modulus_gpa = et;
@@ -215,6 +359,12 @@ pub fn library() -> Vec<Material> {
         // epoxy mould compound of IC packages / generic SMD component body
         m("IC Package (mold compound)", 24.0, 0.3, 1900.0, 100.0, 120.0, 0.8, 1.2e-5, 880.0).em(4.0, 1e-12, 1.0).loss(0.01),
         m("Microwave Glass Tray", 70.0, 0.22, 2500.0, 50.0, 50.0, 1.0, 9.0e-6, 840.0).em(6.0, 1e-12, 1.0).loss(0.002),
+        // rubbers and soft-robotics silicones: typical published fits (fit your own test data
+        // with define_material for design work); "yield" = tensile strength
+        m("Silicone Ecoflex 00-30", 0.0, 0.49, 1070.0, 1.4, 1.4, 0.2, 3.0e-4, 1460.0).em(2.8, 1e-13, 1.0).rubber("yeoh", 0.0110, 0.0, 2.2e-4, 0.0),
+        m("Silicone Dragon Skin 30", 0.0, 0.49, 1080.0, 3.4, 3.4, 0.2, 3.0e-4, 1460.0).em(2.8, 1e-13, 1.0).rubber("yeoh", 0.120, 0.0, 0.0020, 0.0),
+        m("Silicone Elastosil M4601", 0.0, 0.49, 1130.0, 6.5, 6.5, 0.2, 3.0e-4, 1460.0).em(2.8, 1e-13, 1.0).rubber("yeoh", 0.110, 0.0, 0.020, 0.0),
+        m("Natural Rubber", 0.0, 0.49, 930.0, 20.0, 20.0, 0.13, 2.2e-4, 1900.0).em(2.4, 1e-14, 1.0).rubber("mooney_rivlin", 0.16, 0.014, 0.0, 0.0),
         m("Engine Oil (SAE 30)", 1e-4, 0.3, 875.0, 0.0, 0.0, 0.145, 7.0e-4, 1900.0).em(2.2, 1e-12, 1.0).fluid(0.29).loss(0.002),
     ]
 }

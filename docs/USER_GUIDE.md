@@ -260,8 +260,9 @@ temperature, add the Joule power as heat generation in a thermal or CHT run.
 
 The library (SI properties) includes structural steel, stainless steel 304, aluminium 6061-T6 /
 7075-T6, titanium Ti-6Al-4V, copper, brass, cast iron, electrical steel (M19), NdFeB N42 magnet,
-concrete, ABS, PLA, nylon PA12, PTFE, FR-4, carbon fibre, oak, glass, and the fluids Air, Water and
-Engine Oil.
+concrete, ABS, PLA, nylon PA12, PTFE, FR-4, carbon fibre, oak, glass, the rubbers and soft-robotics
+silicones Natural Rubber, Ecoflex 00-30, Dragon Skin 30 and Elastosil M4601, and the fluids Air, Water
+and Engine Oil.
 
 Each material carries: Young's modulus, Poisson's ratio, density, yield and ultimate strength,
 plastic tangent modulus, thermal conductivity, expansion and specific heat, relative permittivity,
@@ -275,6 +276,17 @@ specific heat can also be tables against temperature (§7, Thermal).
 - Per body: click the body in the Browser and pick its material in Properties.
 - Per body: via the MCP tool `set_material` with `bodies`.
 - Custom: `define_material` (start from an existing one with `based_on` and override values).
+
+**Rubber and silicone (hyperelastic) materials.** For large-deflection analyses (§7, Structural) a
+material can carry a strain-energy model: **neo-Hookean** (`c10_mpa`), **Mooney–Rivlin** (`c10_mpa`,
+`c01_mpa`) or **Yeoh** (`c10_mpa`, `c20_mpa`, `c30_mpa`), with the Poisson ratio setting the
+compressibility (0.49 is typical for rubber: the bulk modulus is ≈ 50 × the shear modulus). Young's
+modulus then follows from the constants (E = 4 (C10 + C01)(1 + ν)) and is what linear analyses use.
+The library silicones carry typical published values — **fit your own test data** for design work:
+`define_material` with `uniaxial_data` and/or `biaxial_data` as `[[stretch, nominal stress MPa], …]`
+fits the chosen `hyperelastic_model` (default Yeoh) by least squares and reports the fit error. In the
+app, **✏ New / edit material…** shows `hyperelastic model` (`neo_hookean`, `mooney_rivlin`, `yeoh` or
+`none`) and the constants.
 
 ---
 
@@ -356,6 +368,33 @@ Needs at least one support (Fixed, Displacement, Compression-only or enough Symm
 load (Force, Pressure, Gravity or a prescribed Displacement). Results: deformation (total and X/Y/Z),
 von Mises, max/min principal stress, safety factor (yield ÷ von Mises, capped at 15), reaction forces.
 *Pitfall:* "under-constrained" means the part can still slide or rotate — add supports.
+
+**Large deflection** (SOLVE ▸ **Large deflection**, `set_analysis` `large_deflection: true`) — for
+parts that rotate or stretch a lot: rubber seals, snap fits, thin flexures and springs, buckled
+columns, and **pneumatic soft actuators and grippers**. SimCraft then solves the exact nonlinear
+equilibrium (Total-Lagrangian elements with incompatible modes, Newton iterations) in **load steps**
+(default 10): the load is ramped up and a step that fails to converge is cut back automatically.
+- Materials with rubber constants (§5) use them; every other material is neo-Hookean with its E and ν —
+  the same as linear elasticity at small strain, but correct for large rotations.
+- **Pressure follows the surface**: it stays normal to the deformed face and acts on its deformed
+  area, which is what inflates a chamber. Forces and gravity keep their direction.
+- Results are shown at **true scale**; the load slider in RESULTS steps through every load level
+  (deformed shape and von Mises stress), and the chart shows the largest displacement against the load
+  factor. Stresses are true (Cauchy) stresses on the deformed shape. Quantities: load factor reached,
+  increments, cut-backs, Newton iterations, **max principal stretch** (rubber tears at a few ×), and —
+  when the pressurised faces enclose a cavity — **chamber volume** and its change.
+- For rubber the safety factor is tensile strength ÷ von Mises.
+- *Soft actuator recipe:* model the body in silicone, cut the air chamber with a subtracted box or
+  cylinder, add a stiffer strain-limiting layer (a stiffer silicone, fabric or paper as a thin body),
+  fix the base, put a **Pressure** on all the chamber faces and solve. The finger bends towards the
+  strain-limiting side. Use ≥ 2 elements across every wall.
+- If it stops early ("did not converge even after cutting it back"), the part has snapped through,
+  buckled with nothing to stop it, or a wall has ballooned (rubber has a pressure limit) — check the
+  last frame; more load steps, a finer mesh or a displacement load instead of a force help.
+- Supported with it: fixed supports, displacements, symmetry, forces, pressure, gravity, bonded
+  bodies; springs and remote points act in their undeformed directions. Not yet: frictional/
+  frictionless contact, bolt pretension, compression-only supports (treated as fixed), plasticity
+  together with large deflection.
 
 **Modal** — natural frequencies and mode shapes. Needs supports only (no loads). Setting: number of
 modes (1–20). Results: frequency list; pick a mode in RESULTS and press **Animate**. A free-free part
@@ -983,18 +1022,21 @@ and frequency, Euler buckling, dynamic amplification, harmonic resonance amplifi
 spectrum vs. static 1 g, random-vibration RMS (Miles), Basquin/Goodman fatigue life, Steinberg damage,
 WR-340 guide wavelength, closed-cavity power balance, microwave-heating energy balance, plastic yielding, conduction, transient heating,
 thermal expansion, parallel-plate capacitance, resistance and Joule heating, ring-coil field,
-laminar channel flow, plate-with-hole stress concentration, Lamé thick cylinder, pipe-wall conduction and rod bending frequency (boundary-fitted), lid-driven cavity (Ghia), natural convection (de Vahl Davis), LVEL turbulent
+laminar channel flow, large deflection (Bisshopp–Drucker cantilever, post-buckled elastica column,
+Mooney–Rivlin uniaxial/biaxial rubber, inflated neo-Hookean tube with follower pressure),
+plate-with-hole stress concentration, Lamé thick cylinder, pipe-wall conduction and rod bending frequency (boundary-fitted), lid-driven cavity (Ghia), natural convection (de Vahl Davis), LVEL turbulent
 channel friction (Dean), conjugate-heat energy balance, contact reactions, cylindrical stress paths and Richardson mesh-convergence extrapolation) and the GPU solver against the CPU. See the README for the
 numbers.
 
 ### Benchmark suite (`simcraft bench`)
 
-`simcraft bench` runs 33 reference cases — NAFEMS LE1 and T4, closed-form structural, thermal and
+`simcraft bench` runs 48 reference cases — NAFEMS LE1 and T4, closed-form structural (including
+large-deflection elastica and rubber), thermal and
 electromagnetic problems, Ghia / de Vahl Davis / Dean flows, waveguide and dipole fields, KiCad copper,
 cylindrical paths and convergence checks — each at several element sizes, and writes `bench-out/bench.json` and a self-contained
 `bench-out/bench.html`: per case the reference and its source, value, error, unknowns and time per
 mesh, the observed convergence order, and a log-log plot of error against unknowns with the pass
-tolerance. `--quick` runs the 23 cheap cases at one size (≈ 21 s; CI runs it on every change and
+tolerance. `--quick` runs the 34 cheap cases at one size (≈ 50 s; CI runs it on every change and
 fails if a case leaves its tolerance), `--filter thermal` selects by id or group.
 
 **Comparing with another solver** (Ansys, COMSOL, Abaqus …): `simcraft bench --template > ansys.json`
@@ -1044,6 +1086,8 @@ mesh too, and check its licence terms before publishing comparisons.
   S-parameters, sub-cell thin wires or PCB traces in the FDTD grid; μr = 1.
 - Radiation is grey and diffuse (no wavelength-dependent or specular surfaces, no participating
   media); temperature tables cover conductivity and specific heat (not density, expansion or E).
+- Large deflection: no arc-length method yet (load control stops at a limit point or snap-through),
+  no viscoelastic / Mullins damage in rubbers, and no frictional contact with large sliding.
 - Not included: eddy currents and induction heating, contact between two deformable bodies, phase
   change, strain-life (ε-N) and weld fatigue, acoustics, moving parts.
 - Vibration analyses use mode superposition with proportional (modal) damping and the lumped mass

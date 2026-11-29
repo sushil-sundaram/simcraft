@@ -46,12 +46,10 @@ Sizes: **S** ≈ one session, **M** ≈ 2–3, **L** ≈ 4–6, **XL** > 6.
 | P2.3 | STEP import (spike first) | M–L | unlocks real CAD parts and assemblies | done |
 | P2.4 | Contact, bolt pretension, springs, remote points | L | assemblies; best after P2.3 | done |
 | P2.5 | Local mesh refinement (octree) + adaptive error control | XL | real parts with small features; touches every FE solver | done |
-| P2.6 | Broadband FDTD: lumped ports, S-parameters, emissions spectrum, ground plane | M–L | completes the EMC story started in Tier 3 | planned |
-| P2.7 | Fans, grilles / porous media, compact package models, PCB Joule heat | M | Icepak parity for boards and enclosures | done |
 | P2.6 | Broadband FDTD: lumped ports, S-parameters, emissions spectrum, ground plane | M–L | completes the EMC story started in Tier 3 | done |
-| P2.7 | Fans, grilles / porous media, compact package models, PCB Joule heat | M | Icepak parity for boards and enclosures | planned |
+| P2.7 | Fans, grilles / porous media, compact package models, PCB Joule heat | M | Icepak parity for boards and enclosures | done |
 | P2.8 | Transient CFD + k-ω SST turbulence | L | unsteady flows, better separated-flow accuracy | done |
-| P2.9 | Large deformation + hyperelastic materials | L | seals, snap fits, rubber | planned |
+| P2.9 | Large deformation + hyperelastic materials | L | seals, snap fits, rubber, soft robotics | done |
 | P2.10 | Eddy currents and induction heating | L | needs edge elements | planned |
 | P2.11 | Shell elements for sheet bodies | L | depends on P2.3 (STEP sheet bodies) | planned |
 
@@ -238,6 +236,21 @@ Trilinear hex-mesh point locator and straight-line path sampling (`Mesh::locate_
   and Mooney–Rivlin materials from test data.
 - **Validate**: large-deflection cantilever (Bisshopp–Drucker), uniaxial / biaxial rubber tests vs
   the closed forms, post-buckling of a column (arc length later).
+- **Done** (`src/hyper.rs`, `tests/large_deflection.rs`): `large_deflection` switch on static
+  structural; Total-Lagrangian hex8 with 9 Taylor-corrected incompatible modes (Simo–Armero enhanced
+  gradient, condensed per element); neo-Hooke / Mooney–Rivlin / Yeoh in the deviatoric invariants
+  with κ from ν, analytic tangent; other materials neo-Hookean from E, ν; follower pressure with its
+  (symmetrised) load stiffness; load increments with automatic cut-back, secant predictor, full
+  Newton steps guarded by a Crisfield line search, CG preconditioned by an earlier factorisation of
+  the tangent; least-squares fit of the constants to uniaxial / equibiaxial test data; rubber and
+  silicone library materials; load-level frames at true scale, max stretch and chamber volume.
+  Validated: Bisshopp–Drucker cantilever tip deflections at PL²/EI = 1, 3, 10 within 0.5 %;
+  elastica column at P = 1.15 P_cr (60° tip rotation) 0.7 % lateral, 1.8 % shortening; Mooney–Rivlin
+  homogeneous uniaxial / compression / equibiaxial exact to 0.01 %; plane-strain neo-Hookean tube
+  inflated by follower pressure to λ = 1.44, 0.03 %; small-load limit = linear solver. Soft-robotics
+  check: a pneumatic Ecoflex finger with a strain-limiting layer bends towards the layer. **Not done**:
+  arc-length continuation, viscoelasticity, large-sliding contact, plasticity with large deflection;
+  reduced-order models and co-simulation for controls (next).
 
 ### P2.10 Eddy currents and induction heating (L)
 

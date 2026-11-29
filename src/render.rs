@@ -533,7 +533,7 @@ fn prepare_scene(mesh: &Mesh, model: &Model, results: Option<&Results>, disp: &D
         }
         if let Some(d) = r.deformation(disp.mode)
             && d.len() == mesh.nodes.len() {
-                scale_used = disp.deformation_scale.unwrap_or_else(|| auto_scale(mesh, d));
+                scale_used = disp.deformation_scale.unwrap_or_else(|| if r.true_scale { 1.0 } else { auto_scale(mesh, d) });
                 defl = Some(d);
             }
     }

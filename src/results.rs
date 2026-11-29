@@ -312,6 +312,10 @@ pub struct Results {
     pub quantities: Vec<Quantity>,
     pub info: SolveInfo,
     pub warnings: Vec<String>,
+    /// Show the deformed shape at true scale by default (large-deflection results).
+    pub true_scale: bool,
+    /// Frames are load levels, labelled "<frame_label> <time>" (e.g. "Load × 0.50"); empty = time.
+    pub frame_label: String,
 }
 
 pub fn mag(v: &V3) -> f64 {
@@ -343,6 +347,8 @@ impl Results {
             quantities: vec![],
             info: SolveInfo::default(),
             warnings: vec![],
+            true_scale: false,
+            frame_label: String::new(),
         }
     }
 
@@ -368,6 +374,9 @@ impl Results {
             };
         }
         if let Some(f) = self.frames.get(i) {
+            if !self.frame_label.is_empty() {
+                return format!("{} {:.3}", self.frame_label, f.time);
+            }
             return format!("t = {:.4} s", f.time);
         }
         "Final".into()
