@@ -178,7 +178,7 @@ impl SimApp {
         let mut open = true;
         let mut save = false;
         egui::Window::new(RichText::new("✏ Material").strong()).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
-            ui.label(RichText::new(format!("Based on {base}. Units: E in GPa, strengths in MPa, density kg/m³, k W/m·K, α 1/K, c J/kg·K, σ S/m.")).small().color(p.weak));
+            ui.label(RichText::new(format!("Based on {base}. Units: E in GPa, strengths in MPa, density kg/m³, k W/m·K, α 1/K, c J/kg·K, σ S/m. Rubber: hyperelastic model neo_hookean, mooney_rivlin, yeoh or none, constants in MPa (E then follows from them).")).small().color(p.weak));
             ui.add_space(4.0);
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 json_editor(ui, &mut v, &[], "mated");

@@ -1,6 +1,6 @@
 //! Top ribbon tabs (Geometry, Material, Setup, Mesh, Solve, Results, Optimize, Help) and opt forms.
 
-use super::theme::{MAT_KEYS, card, group, primary, tool};
+use super::theme::{card, group, primary, tool};
 use super::{DrawerTab, Form, LoadKind, SimApp, Tab};
 use crate::model::AnalysisType;
 use crate::render;
@@ -90,15 +90,8 @@ impl SimApp {
                         }
                         if ui.button("✏ New / edit material…").on_hover_text("Create a custom material from the selected one, or change a custom material").clicked()
                             && let Some(m) = lib.iter().find(|m| m.name == self.f.material) {
-                                let full = serde_json::to_value(m).unwrap_or(json!({}));
-                                let mut v = json!({"name": if crate::material::library().iter().any(|x| x.name == m.name) { format!("{} (custom)", m.name) } else { m.name.clone() }});
-                                for k in MAT_KEYS {
-                                    if let Some(x) = full.get(*k) {
-                                        v[*k] = x.clone();
-                                    } else if k.ends_with("_table") {
-                                        v[*k] = json!([]);
-                                    }
-                                }
+                                let name = if crate::material::library().iter().any(|x| x.name == m.name) { format!("{} (custom)", m.name) } else { m.name.clone() };
+                                let v = crate::ui::theme::material_edit_json(m, name);
                                 self.mat_edit = Some((m.name.clone(), v));
                             }
                     });
@@ -119,6 +112,16 @@ impl SimApp {
                             kv(ui, "Density", format!("{} kg/m³", m.density));
                             kv(ui, "Conductivity", format!("{} W/m·K", m.thermal_conductivity));
                             ui.end_row();
+                            if let Some(h) = &m.hyperelastic {
+                                let c = match h.model.as_str() {
+                                    "mooney_rivlin" => format!("C10 {} · C01 {} MPa", h.c10_mpa, h.c01_mpa),
+                                    "yeoh" => format!("C10 {} · C20 {} · C30 {} MPa", h.c10_mpa, h.c20_mpa, h.c30_mpa),
+                                    _ => format!("C10 {} MPa", h.c10_mpa),
+                                };
+                                kv(ui, "Rubber model", h.model.replace('_', "-"));
+                                kv(ui, "Constants", c);
+                                ui.end_row();
+                            }
                         });
                     });
                 }
@@ -320,7 +323,13 @@ impl SimApp {
                         if matches!(kind, AnalysisType::TransientStructural | AnalysisType::HarmonicResponse | AnalysisType::ResponseSpectrum | AnalysisType::RandomVibration) {
                             num(ui, "Damping ratio", st.damping_ratio, "damping_ratio", 0.005, "", &mut changes);
                         }
-                        if kind == AnalysisType::NonlinearStructural {
+                        if kind == AnalysisType::StaticStructural {
+                            let mut ld = st.large_deflection;
+                            if ui.checkbox(&mut ld, "Large deflection").on_hover_text("Geometric nonlinearity: large rotations and strains, rubber / silicone (hyperelastic) materials, pressure that follows the deforming surface — soft actuators, seals, snap fits, flexures. Newton iterations over load steps; the load slider shows each load level at true scale").changed() {
+                                self.run("set_analysis", json!({"large_deflection": ld}));
+                            }
+                        }
+                        if kind == AnalysisType::NonlinearStructural || (kind == AnalysisType::StaticStructural && st.large_deflection) {
                             num(ui, "Load steps", st.load_steps as f64, "load_steps", 1.0, "", &mut changes);
                         }
                         if matches!(kind, AnalysisType::Fluid | AnalysisType::ConjugateHeatTransfer) {

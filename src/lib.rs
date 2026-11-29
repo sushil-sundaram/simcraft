@@ -16,6 +16,7 @@ pub mod kicad;
 pub mod gpu;
 pub mod gui;
 pub mod help;
+pub mod hyper;
 pub mod material;
 pub mod mcp;
 pub mod mesh;

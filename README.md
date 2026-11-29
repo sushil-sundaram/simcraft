@@ -87,6 +87,7 @@ density, permanent magnet, velocity inlet, pressure outlet.
 - **Local refinement (P2.5)**: 2:1-balanced octree meshes refined per face / body, automatically at small features, or adaptively from a Zienkiewicz–Zhu error estimate; hanging nodes are condensed inside the linear solver so every FE analysis supports them (plate with a hole: same Kt with 7× fewer elements).
 - **Electronics-cooling components (P2.7)**: fans with datasheet curves (intake or internal, operating point solved), vent grilles from open area, porous filters (Darcy–Forchheimer), JEDEC two-resistor package models with junction temperature, and a KiCad net's copper loss as a heat source.
 - **Transient CFD and k-ω SST (P2.8)**: implicit (BDF2) time stepping for flow and conjugate heat transfer with instantaneous frames, time-averaged fields, force history and shedding frequency (cylinder at Re 100: St 0.163); the k-ω SST turbulence model with wall functions next to LVEL.
+- **Large deflection and rubber (P2.9)**: geometrically nonlinear static structural with neo-Hookean, Mooney–Rivlin and Yeoh materials (fit to test data), follower pressure for pneumatic soft actuators, load-level frames at true scale (Bisshopp–Drucker cantilever within 0.5 %, post-buckled column 0.7 %).
 - **Broadband EM (P2.6)**: one pulsed FDTD run gives S-parameters, input impedance, VSWR and resonances at lumped ports, plus the radiated-emissions spectrum at 3 m / 10 m against FCC / CISPR limits, in free space or over a ground plane with an antenna-height scan (dipole: Rin 70.6 Ω at resonance, radiated = delivered within 1.6 %).
 
 ### Validation (`cargo test --release`)
@@ -143,9 +144,9 @@ density, permanent magnet, velocity inlet, pressure outlet.
 | Cantilever Richardson extrapolation (3 coarse meshes, 4 → 2 mm) | 2.6617 mm | 2.6719 mm (Timoshenko, 0.38 %) |
 
 ### Benchmarks (`simcraft bench`)
-35 reference cases (NAFEMS LE1 and T4, closed forms, Hertz & Coulomb contact, RBE3 remote moment, Ghia, de Vahl Davis, Dean, waveguide and dipole
+48 reference cases (NAFEMS LE1 and T4, closed forms, Hertz & Coulomb contact, RBE3 remote moment, large-deflection elastica and rubber, Ghia, de Vahl Davis, Dean, waveguide and dipole
 fields, KiCad copper, cylindrical paths and Richardson convergence), each at several mesh sizes → `bench-out/bench.html` with error-vs-unknowns
-plots and convergence order. `--quick` (27 cases) gates every CI run; `--template` /
+plots and convergence order. `--quick` (34 cases) gates every CI run; `--template` /
 `--compare FILE` put another solver's results (e.g. Ansys) next to SimCraft's in the same report.
 
 ### Limitations

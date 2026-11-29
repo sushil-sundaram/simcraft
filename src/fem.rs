@@ -221,7 +221,7 @@ pub fn hex_elastic_unit(nu: f64) -> ElemUnit {
     ElemUnit { k, r }
 }
 
-fn inv3(j: &[[f64; 3]; 3]) -> ([[f64; 3]; 3], f64) {
+pub(crate) fn inv3(j: &[[f64; 3]; 3]) -> ([[f64; 3]; 3], f64) {
     let det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0]) + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
     let id = 1.0 / det;
     let m = [
@@ -233,7 +233,7 @@ fn inv3(j: &[[f64; 3]; 3]) -> ([[f64; 3]; 3], f64) {
 }
 
 /// Jacobian J[a][b] = ∂x_a/∂ξ_b of a general hex (corners in CORNER order) at ξ.
-fn jacobian(x: &[[f64; 3]; 8], xi: [f64; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn jacobian(x: &[[f64; 3]; 8], xi: [f64; 3]) -> [[f64; 3]; 3] {
     let mut j = [[0.0; 3]; 3];
     for i in 0..8 {
         let g = dn_dxi(i, xi);
@@ -247,7 +247,7 @@ fn jacobian(x: &[[f64; 3]; 8], xi: [f64; 3]) -> [[f64; 3]; 3] {
 }
 
 /// grad_x = J⁻ᵀ grad_ξ
-fn map_grad(jinv: &[[f64; 3]; 3], g: [f64; 3]) -> [f64; 3] {
+pub(crate) fn map_grad(jinv: &[[f64; 3]; 3], g: [f64; 3]) -> [f64; 3] {
     [0, 1, 2].map(|a| (0..3).map(|b| jinv[b][a] * g[b]).sum())
 }
 
@@ -499,7 +499,13 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
 
     use AnalysisType::*;
     match kind {
-        StaticStructural => structural(model, mesh, None, prog, &mut res)?,
+        StaticStructural if model.analysis.large_deflection => crate::hyper::solve(model, mesh, prog, &mut res)?,
+        StaticStructural => {
+            if let Some(m) = mesh.materials.iter().find(|m| m.hyperelastic.is_some()) {
+                res.warnings.push(format!("{} is rubber-like: this linear analysis uses its initial modulus, valid for small strains only — turn on large deflection for stretches beyond a few percent", m.name));
+            }
+            structural(model, mesh, None, prog, &mut res)?
+        }
         SteadyThermal => thermal(model, mesh, None, prog, &mut res)?,
         ThermalStress => {
             thermal(model, mesh, None, prog.slice(0.0, 0.4), &mut res)?;

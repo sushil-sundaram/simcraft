@@ -1181,15 +1181,7 @@ impl eframe::App for SimApp {
                 self.f.material = m.to_string();
                 let lib = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.materials();
                 if let Some(mat) = lib.iter().find(|x| x.name == m) {
-                    let full = serde_json::to_value(mat).unwrap_or(json!({}));
-                    let mut v = json!({"name": format!("{} (custom)", mat.name)});
-                    for k in theme::MAT_KEYS {
-                        if let Some(x) = full.get(*k) {
-                            v[*k] = x.clone();
-                        } else if k.ends_with("_table") {
-                            v[*k] = json!([]);
-                        }
-                    }
+                    let v = theme::material_edit_json(mat, format!("{} (custom)", mat.name));
                     self.mat_edit = Some((mat.name.clone(), v));
                 }
             }
