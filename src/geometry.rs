@@ -226,6 +226,9 @@ pub enum Shape {
         scale: f64,
         #[serde(default)]
         offset: V3,
+        /// Thickness [mm] when the part is an open surface (sheet body meshed with shells).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thickness: Option<f64>,
         #[serde(skip)]
         data: Option<Arc<crate::step::StepData>>,
     },
@@ -238,6 +241,34 @@ pub enum Shape {
         #[serde(skip)]
         data: Option<Arc<crate::kicad::PcbData>>,
     },
+    /// Flat sheet (shell elements): the parallelogram `origin + s·u + t·v`, s, t ∈ [0, 1], of
+    /// thickness `thickness` [mm] centred on it. Normal = u × v. Edges: edge0 (t = 0),
+    /// edge1 (s = 1), edge2 (t = 1), edge3 (s = 0); corner0..3 at (0,0), (1,0), (1,1), (0,1).
+    Plate {
+        origin: V3,
+        u: V3,
+        v: V3,
+        thickness: f64,
+    },
+    /// Cylindrical sheet (shell elements) of mid-surface `radius` around `axis` from `base`,
+    /// `length` long, spanning `span_deg` degrees from `start_deg` (360 = closed tube). The angle
+    /// is measured from the next axis after `axis` (z → x, x → y, y → z). Normal points outward.
+    /// Edges: edge0 (base arc), edge1 (end line), edge2 (far arc), edge3 (start line).
+    CylShell {
+        base: V3,
+        #[serde(default)]
+        axis: Axis,
+        radius: f64,
+        length: f64,
+        #[serde(default)]
+        start_deg: f64,
+        #[serde(default = "full_turn")]
+        span_deg: f64,
+        thickness: f64,
+    },
+}
+fn full_turn() -> f64 {
+    360.0
 }
 fn one() -> f64 {
     1.0
@@ -277,6 +308,26 @@ impl Shape {
             Shape::Sphere { radius, .. } => Some(4.0 / 3.0 * std::f64::consts::PI * radius.powi(3)),
             Shape::Step { data: Some(d), .. } => Some(d.volume_mm3),
             Shape::Step { .. } | Shape::Stl { .. } | Shape::Pcb { .. } => None,
+            Shape::Plate { u, v, thickness, .. } => Some(norm(cross(*u, *v)) * thickness),
+            Shape::CylShell { radius, length, span_deg, thickness, .. } => Some(radius * span_deg.abs().min(360.0).to_radians() * length * thickness),
+        }
+    }
+
+    /// Sheet bodies are meshed with shell elements instead of voxels.
+    pub fn is_sheet(&self) -> bool {
+        match self {
+            Shape::Plate { .. } | Shape::CylShell { .. } => true,
+            Shape::Step { data: Some(d), .. } => d.sheet,
+            _ => false,
+        }
+    }
+
+    /// Shell thickness [mm] of a sheet body (None for solids).
+    pub fn sheet_thickness(&self) -> Option<f64> {
+        match self {
+            Shape::Plate { thickness, .. } | Shape::CylShell { thickness, .. } => Some(*thickness),
+            Shape::Step { data: Some(d), thickness, .. } if d.sheet => Some(thickness.unwrap_or(crate::shell::DEFAULT_THICKNESS_MM)),
+            _ => None,
         }
     }
     pub fn bounds(&self) -> (V3, V3) {
@@ -311,7 +362,30 @@ impl Shape {
                 Some(d) => crate::kicad::board_bounds(d, *offset),
                 None => (*offset, *offset),
             },
+            Shape::Plate { origin, u, v, .. } => {
+                let pts = [*origin, add(*origin, *u), add(*origin, *v), add(add(*origin, *u), *v)];
+                pts_bounds(&pts)
+            }
+            Shape::CylShell { .. } => {
+                let pts: Vec<V3> = (0..=64).flat_map(|i| [self.cyl_shell_point(i as f64 / 64.0, 0.0), self.cyl_shell_point(i as f64 / 64.0, 1.0)]).collect();
+                pts_bounds(&pts)
+            }
         }
+    }
+
+    /// Point on a cylindrical sheet at angle fraction `s` and axial fraction `t` (both 0..1).
+    pub fn cyl_shell_point(&self, s: f64, t: f64) -> V3 {
+        let Shape::CylShell { base, axis, radius, length, start_deg, span_deg, .. } = self else {
+            return [0.0; 3];
+        };
+        let a = axis.idx();
+        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+        let th = (start_deg + s * span_deg).to_radians();
+        let mut p = *base;
+        p[a] += t * length;
+        p[b] += radius * th.cos();
+        p[c] += radius * th.sin();
+        p
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -356,7 +430,28 @@ impl Shape {
                     bail!("KiCad board '{path}' is not loaded");
                 }
             }
+            Shape::Plate { origin, u, v, thickness } => {
+                if !finite(origin) || !finite(u) || !finite(v) || !thickness.is_finite() || *thickness <= 0.0 {
+                    bail!("plate origin, edge vectors and thickness must be finite, and thickness positive");
+                }
+                let a = norm(cross(*u, *v));
+                if a <= 1e-9 * (dot(*u, *u) + dot(*v, *v)) || a <= 0.0 {
+                    bail!("plate edge vectors u and v must be non-zero and not parallel");
+                }
+            }
+            Shape::CylShell { base, radius, length, span_deg, thickness, start_deg, .. } => {
+                if !finite(base) || ![*radius, *length, *span_deg, *thickness, *start_deg].iter().all(|v| v.is_finite()) {
+                    bail!("cylindrical sheet values must be finite");
+                }
+                if *radius <= 0.0 || *length <= 0.0 || *thickness <= 0.0 || *span_deg <= 0.0 || *span_deg > 360.0 {
+                    bail!("cylindrical sheet needs radius, length and thickness > 0 and 0 < span_deg ≤ 360");
+                }
+            }
         }
+        if let Some(t) = self.sheet_thickness()
+            && (!t.is_finite() || t <= 0.0) {
+                bail!("sheet thickness must be finite and positive");
+            }
         Ok(())
     }
 
@@ -378,7 +473,7 @@ impl Shape {
                 let d = sub(p, *center);
                 dot(d, d) <= radius * radius
             }
-            Shape::Stl { .. } | Shape::Step { .. } => false,
+            Shape::Stl { .. } | Shape::Step { .. } | Shape::Plate { .. } | Shape::CylShell { .. } => false,
             Shape::Pcb { data, offset, .. } => match data {
                 Some(d) => p[2] >= offset[2] && p[2] <= offset[2] + d.thickness && d.inside(p[0] - offset[0], p[1] - offset[1]),
                 None => false,
@@ -400,6 +495,14 @@ impl Shape {
             }
             Shape::Step { data, .. } => data.as_ref().map(|d| d.patch_names()).unwrap_or_default(),
             Shape::Pcb { .. } => ["edge", "bottom", "top"].iter().map(|s| s.to_string()).collect(),
+            Shape::Plate { .. } => ["face", "edge0", "edge1", "edge2", "edge3", "corner0", "corner1", "corner2", "corner3"].iter().map(|s| s.to_string()).collect(),
+            Shape::CylShell { span_deg, .. } => {
+                if *span_deg >= 360.0 - 1e-9 {
+                    ["face", "edge0", "edge2"].iter().map(|s| s.to_string()).collect()
+                } else {
+                    ["face", "edge0", "edge1", "edge2", "edge3", "corner0", "corner1", "corner2", "corner3"].iter().map(|s| s.to_string()).collect()
+                }
+            }
         }
     }
 
@@ -456,7 +559,7 @@ impl Shape {
                 best.map(|b| b.1)
             }
             Shape::Step { data, .. } => data.as_ref()?.project(patch, p),
-            Shape::Pcb { .. } => None,
+            Shape::Pcb { .. } | Shape::Plate { .. } | Shape::CylShell { .. } => None,
         }
     }
 
@@ -568,8 +671,21 @@ impl Shape {
                 .as_ref()
                 .map(|d| d.best_patch(p, n, h, subtract))
                 .unwrap_or((0, f64::INFINITY)),
+            Shape::Plate { .. } | Shape::CylShell { .. } => (0, f64::INFINITY),
         }
     }
+}
+
+fn pts_bounds(pts: &[V3]) -> (V3, V3) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in pts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    (lo, hi)
 }
 
 /// Closest point on triangle (Ericson, Real-Time Collision Detection 5.1.5).

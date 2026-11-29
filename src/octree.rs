@@ -1650,6 +1650,7 @@ pub fn build_octree_ex_model_cancellable(
         elem_size_mm,
         hanging,
         node_lat,
+        shell: Default::default(),
     };
     if !conservative
         && let Some(mdl) = model {

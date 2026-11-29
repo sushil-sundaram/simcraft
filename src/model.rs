@@ -1255,7 +1255,39 @@ pub fn preflight_check(model: &Model, mesh: Option<&crate::mesh::Mesh>, elem_siz
         if !m.warnings.is_empty() {
             out.push(item("mesh", "Mesh Warning", m.warnings[0].clone(), PreflightStatus::Warn, "mesh"));
         } else {
-            out.push(item("mesh", "Mesh Ready", format!("{} elements ({} mm)", m.elems.len(), m.h), PreflightStatus::Pass, "mesh"));
+            out.push(item("mesh", "Mesh Ready", if m.shell.is_empty() { format!("{} elements ({} mm)", m.elems.len(), m.h) } else { format!("{} solid + {} shell elements ({} mm)", m.elems.len(), m.shell.quads.len(), m.h) }, PreflightStatus::Pass, "mesh"));
+        }
+    }
+    // sheet bodies (shell elements)
+    let sheets: Vec<&crate::geometry::Body> = solids.iter().copied().filter(|b| b.shape.is_sheet()).collect();
+    if !sheets.is_empty() {
+        let names = sheets.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
+        if !matches!(kind, StaticStructural | Modal) {
+            out.push(item("shells", "Shells Unsupported", format!("Sheet bodies ({names}) use shell elements, available in Static Structural and Modal only: switch the analysis or remove them."), PreflightStatus::Fail, "geometry"));
+        } else if kind == StaticStructural && model.analysis.large_deflection {
+            out.push(item("shells", "Shells: Small Deflection", format!("Large deflection is not available with sheet bodies ({names}) yet: turn it off."), PreflightStatus::Fail, "solve"));
+        } else {
+            out.push(item("shells", "Shell Elements", format!("{} sheet body(s) meshed with MITC4 shells: {names}", sheets.len()), PreflightStatus::Pass, "geometry"));
+        }
+        for b in &sheets {
+            let span = match &b.shape {
+                crate::geometry::Shape::Plate { u, v, .. } => crate::geometry::norm(*u).min(crate::geometry::norm(*v)),
+                crate::geometry::Shape::CylShell { radius, length, span_deg, .. } => (radius * span_deg.to_radians()).min(*length),
+                s => {
+                    let (lo, hi) = s.bounds();
+                    (0..3).map(|k| hi[k] - lo[k]).filter(|d| *d > 1e-9).fold(f64::INFINITY, f64::min)
+                }
+            };
+            let t = b.shape.sheet_thickness().unwrap_or(crate::shell::DEFAULT_THICKNESS_MM);
+            if span.is_finite() && t > span / 5.0 {
+                out.push(item("shell_thick", "Thick Sheet", format!("'{}' is {t} mm thick over a {span:.1} mm span: shell theory is approximate beyond thickness/span ≈ 1/5 — model it as a solid for local stresses.", b.name), PreflightStatus::Warn, "geometry"));
+            }
+            if span.is_finite() && elem_size_mm > span / 4.0 {
+                out.push(item("shell_mesh", "Coarse Shell Mesh", format!("'{}' spans {span:.1} mm but elements are {elem_size_mm:.1} mm: use at least 4 shell elements across for bending results.", b.name), PreflightStatus::Warn, "mesh"));
+            }
+        }
+        if model.contacts.iter().any(|c| sheets.iter().any(|b| c.body_a.eq_ignore_ascii_case(&b.name) || c.body_b.eq_ignore_ascii_case(&b.name) || c.faces_a.iter().chain(&c.faces_b).any(|f| f.split('.').next().is_some_and(|p| p.eq_ignore_ascii_case(&b.name))))) {
+            out.push(item("shell_contact", "Shell Contact", "Contact pairs on sheet bodies are not supported: sheets bond to solids they touch or overlap.".into(), PreflightStatus::Fail, "setup"));
         }
     }
     out

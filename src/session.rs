@@ -300,7 +300,7 @@ impl Session {
             .collect();
         let mesh = if self.mesh_valid() {
             let m = self.mesh.as_ref().unwrap();
-            json!({"element_size_mm": m.h, "elements": m.elems.len(), "nodes": m.nodes.len(), "faces": m.patches.len(), "volume_mm3": m.volume_mm3(), "warnings": m.warnings})
+            json!({"element_size_mm": m.h, "elements": m.elems.len(), "shell_elements": m.shell.quads.len(), "nodes": m.nodes.len(), "faces": m.patches.len(), "volume_mm3": m.volume_mm3(), "warnings": m.warnings})
         } else {
             json!({"element_size_mm": self.model.element_size, "status": "not generated (generated automatically on solve)"})
         };
@@ -539,15 +539,17 @@ fn shift_shape(shape: &Shape, d: [f64; 3]) -> Result<Shape> {
             let data = Some(Arc::new(load_stl(&path, scale, offset)?));
             Shape::Stl { path, scale, offset, data }
         }
-        Shape::Step { path, part_index, part_name, scale, offset, data } => {
+        Shape::Step { path, part_index, part_name, scale, offset, thickness, data } => {
             let new_off = add(offset);
             let data = match data {
                 Some(prev) => Some(Arc::new(prev.translated(d))),
                 None => Some(Arc::new(crate::step::load_step_part(&path, part_index, scale, new_off)?)),
             };
-            Shape::Step { path, part_index, part_name, scale, offset: new_off, data }
+            Shape::Step { path, part_index, part_name, scale, offset: new_off, thickness, data }
         }
         Shape::Pcb { path, offset, data } => Shape::Pcb { path, offset: add(offset), data },
+        Shape::Plate { origin, u, v, thickness } => Shape::Plate { origin: add(origin), u, v, thickness },
+        Shape::CylShell { base, axis, radius, length, start_deg, span_deg, thickness } => Shape::CylShell { base: add(base), axis, radius, length, start_deg, span_deg, thickness },
     })
 }
 
@@ -566,7 +568,14 @@ fn mirror_shape(shape: &Shape, a: usize, at: f64) -> Result<Shape> {
             center[a] = 2.0 * at - center[a];
             Shape::Sphere { center, radius }
         }
-        _ => bail!("mirroring works on boxes, cylinders and spheres (STL, STEP parts and boards cannot be mirrored)"),
+        Shape::Plate { mut origin, mut u, mut v, thickness } => {
+            // mirror the corner and the edge vectors, then swap them so the normal stays u × v
+            origin[a] = 2.0 * at - origin[a];
+            u[a] = -u[a];
+            v[a] = -v[a];
+            Shape::Plate { origin, u: v, v: u, thickness }
+        }
+        _ => bail!("mirroring works on boxes, cylinders, spheres and plates (STL, STEP parts and boards cannot be mirrored)"),
     })
 }
 
@@ -685,7 +694,7 @@ fn field_arg(a: &Value) -> Result<Option<Field>> {
 fn tool_may_mutate(tool: &str) -> bool {
     matches!(
         tool,
-        "new_model" | "add_box" | "add_cylinder" | "add_sphere" | "import_stl" | "import_step" | "import_kicad"
+        "new_model" | "add_box" | "add_cylinder" | "add_sphere" | "add_plate" | "add_cylinder_shell" | "import_stl" | "import_step" | "import_kicad"
             | "add_enclosure" | "remove_body" | "define_material" | "set_material"
             | "set_analysis" | "set_mesh" | "edit_body" | "edit_load" | "transform_body"
             | "remove_load" | "clear_loads" | "apply_design" | "open_project"
@@ -851,6 +860,35 @@ impl Core {
                 let n = s.add_body(opt_str(a, "name"), "Cylinder", shape, op(a)?, opt_str(a, "material"))?;
                 s.view_request = Some("fit".into());
                 Ok(Output::text(format!("Added cylinder '{n}'. Its faces are {n}.side, {n}.bottom, {n}.top.")))
+            }
+            "add_plate" => {
+                let u = v3(a, "u")?;
+                let v = v3(a, "v")?;
+                let shape = Shape::Plate { origin: v3_or(a, "origin", [0.0; 3])?, u, v, thickness: num(a, "thickness")? };
+                let n = s.add_body(opt_str(a, "name"), "Plate", shape, Op::Add, opt_str(a, "material"))?;
+                s.view_request = Some("fit".into());
+                Ok(Output::text(format!(
+                    "Added plate '{n}' (shell elements). Surface {n}.face (normal u × v); edges {n}.edge0 (along u from the corner), {n}.edge1, {n}.edge2, {n}.edge3 (along v from the corner); corners {n}.corner0..3."
+                )))
+            }
+            "add_cylinder_shell" => {
+                let shape = Shape::CylShell {
+                    base: v3_or(a, "base", [0.0; 3])?,
+                    axis: axis(a)?,
+                    radius: num(a, "radius")?,
+                    length: num(a, "length")?,
+                    start_deg: opt_num(a, "start_deg").unwrap_or(0.0),
+                    span_deg: opt_num(a, "span_deg").unwrap_or(360.0),
+                    thickness: num(a, "thickness")?,
+                };
+                let closed = matches!(shape, Shape::CylShell { span_deg, .. } if span_deg >= 360.0 - 1e-9);
+                let n = s.add_body(opt_str(a, "name"), "Shell", shape, Op::Add, opt_str(a, "material"))?;
+                s.view_request = Some("fit".into());
+                Ok(Output::text(if closed {
+                    format!("Added cylindrical sheet '{n}' (closed tube, shell elements). Surface {n}.face; end edges {n}.edge0 (at the base) and {n}.edge2.")
+                } else {
+                    format!("Added cylindrical sheet '{n}' (shell elements). Surface {n}.face; edges {n}.edge0 (base arc), {n}.edge1 (end line), {n}.edge2 (far arc), {n}.edge3 (start line); corners {n}.corner0..3.")
+                }))
             }
             "add_sphere" => {
                 let shape = Shape::Sphere { center: v3_or(a, "center", [0.0; 3])?, radius: num(a, "radius")? };
@@ -1621,8 +1659,11 @@ impl Core {
                 let mut b = old.clone();
                 // shape fields
                 let mut sj = serde_json::to_value(&b.shape)?;
+                if b.shape.is_sheet() && sj.get("thickness").is_none() {
+                    sj["thickness"] = Value::Null;
+                }
                 let mut changed_shape = false;
-                for key in ["min", "size", "base", "axis", "radius", "height", "center", "scale", "offset"] {
+                for key in ["min", "size", "base", "axis", "radius", "height", "center", "scale", "offset", "origin", "u", "v", "thickness", "length", "start_deg", "span_deg"] {
                     if let Some(v) = a.get(key) {
                         if sj.get(key).is_none() {
                             bail!("a {} body has no '{key}' (it has: {})", sj["type"].as_str().unwrap_or("?"), sj.as_object().map(|o| o.keys().filter(|k| *k != "type" && *k != "path").cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default());
@@ -1663,6 +1704,9 @@ impl Core {
                         "subtract" => Op::Subtract,
                         _ => bail!("operation must be add or subtract"),
                     };
+                }
+                if b.op == Op::Subtract && b.shape.is_sheet() {
+                    bail!("a sheet body (shell elements) cannot subtract material");
                 }
                 let new_name = opt_str(a, "new_name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty() && *n != old.name);
                 if let Some(n) = &new_name {
@@ -1900,7 +1944,7 @@ impl Core {
                 let m = s.ensure_mesh()?;
                 let oct = if m.octree { format!(", octree refined to {:.3} mm, {} hanging nodes", m.min_h_mm(), m.hanging.len()) } else { String::new() };
                 s.log(format!("Mesh: {} elements, {} nodes, size {} mm{oct}", m.elems.len(), m.nodes.len(), m.h));
-                let mut out = json!({"element_size_mm": m.h, "elements": m.elems.len(), "nodes": m.nodes.len(), "dofs": m.nodes.len()*3, "warnings": m.warnings});
+                let mut out = json!({"element_size_mm": m.h, "elements": m.elems.len(), "shell_elements": m.shell.quads.len(), "nodes": m.nodes.len(), "dofs": m.nodes.len() * 3 + m.shell.n_nodes(m.nodes.len()) * 3, "warnings": m.warnings});
                 if m.octree {
                     let levels: Vec<usize> = (0..=m.max_level).map(|l| m.elem_level.iter().filter(|&&x| x == l).count()).collect();
                     out["octree"] = json!({"min_element_size_mm": m.min_h_mm(), "hanging_nodes": m.hanging.len(), "elements_per_level": levels});
@@ -2574,6 +2618,10 @@ impl Core {
         let operation = op(a)?;
         let mat_arg = opt_str(a, "material").map(String::from);
         let name_arg = opt_str(a, "name").map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let sheet_t = opt_num(a, "thickness").unwrap_or(crate::shell::DEFAULT_THICKNESS_MM);
+        if !sheet_t.is_finite() || sheet_t <= 0.0 {
+            bail!("'thickness' must be a positive number of mm");
+        }
 
         self.run_job("STEP import", || -> Result<Output> {
             {
@@ -2611,6 +2659,7 @@ impl Core {
                     part_name: data.part_name.clone(),
                     scale: sc,
                     offset: off,
+                    thickness: data.sheet.then_some(sheet_t),
                     data: Some(data.clone()),
                 };
                 let bname = s.add_body(Some(&want_name), "Part", shape, operation, mat_arg.as_deref())?;
@@ -2781,13 +2830,15 @@ pub fn tool_defs() -> Vec<Value> {
         t("new_model", "Discard everything and start an empty model.", json!({}), &[]),
         t("add_box", "Add a rectangular block (mm). Faces: <name>.xmin/xmax/ymin/ymax/zmin/zmax.", json!({"name": name, "min": v3s("Min corner [x,y,z] mm (default origin)"), "size": v3s("Size [dx,dy,dz] mm"), "operation": op, "material": mat}), &["size"]),
         t("add_cylinder", "Add a cylinder (mm) or, with operation=subtract, drill a hole. Faces: <name>.side/bottom/top.", json!({"name": name, "base": v3s("Centre of the bottom cap [x,y,z] mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number", "description": "Length along the axis from base"}, "operation": op, "material": mat}), &["radius", "height"]),
+        t("add_plate", "Add a flat sheet body meshed with shell elements (MITC4): the parallelogram corner 'origin' + s·u + t·v, with 'thickness' mm. For thin walls, panels and sheet metal (thickness ≪ width). Selectors: <name>.face (surface, normal u × v; pressure pushes against the normal), <name>.edge0 (t = 0, along u), edge1 (s = 1), edge2 (t = 1), edge3 (s = 0), <name>.corner0..3 at (0,0), (1,0), (1,1), (0,1). On edges: fixed support = clamped, displacement 0 = simply supported (rotation free), symmetry = edge in a symmetry plane. Overlap or touch a solid to bond the sheet to it. Static structural and modal only.", json!({"name": name, "origin": v3s("Corner [x,y,z] mm"), "u": v3s("First edge vector mm, e.g. [100,0,0]"), "v": v3s("Second edge vector mm, e.g. [0,50,0]"), "thickness": {"type": "number", "description": "Shell thickness mm"}, "material": mat}), &["u", "v", "thickness"]),
+        t("add_cylinder_shell", "Add a cylindrical sheet (shell elements, MITC4): mid-surface radius 'radius' around 'axis' from 'base', 'length' long, spanning span_deg degrees from start_deg (360 = closed tube; the angle is measured from the next axis: z→x, x→y, y→z). For pipes, tanks, curved panels. Selectors: <name>.face; edge0 (base arc), edge1 (end line), edge2 (far arc), edge3 (start line), corner0..3 (open panels only; a closed tube has edge0 and edge2). Static structural and modal only.", json!({"name": name, "base": v3s("Centre of the base circle [x,y,z] mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number", "description": "Mid-surface radius mm"}, "length": {"type": "number"}, "start_deg": {"type": "number"}, "span_deg": {"type": "number", "description": "Angular extent (default 360)"}, "thickness": {"type": "number", "description": "Shell thickness mm"}, "material": mat}), &["radius", "length", "thickness"]),
         t("add_sphere", "Add a sphere (mm). Face: <name>.surface.", json!({"name": name, "center": v3s("Centre mm"), "radius": {"type": "number"}, "operation": op, "material": mat}), &["radius"]),
         t("import_kicad", "Import a KiCad PCB (.kicad_pcb, KiCad 5–10): board outline and stack-up become a 'Board' body whose copper (tracks, pads, filled zones, vias) is homogenised per cell into orthotropic thermal conductivity; footprints larger than min_component_area_mm2 become component boxes named by reference (U1, Q2…). 'power' {reference: watts} adds heat sources. Then add convection/temperature boundaries (thermal) or an air enclosure + inlet (conjugate_heat_transfer). Board lies in XY, z from 0 to the thickness; top parts above, bottom parts below. Save the board in KiCad with zones filled.", json!({"path": {"type": "string"}, "name": {"type": "string", "description": "board body name (default Board)"}, "power": {"type": "object", "additionalProperties": {"type": "number"}, "description": "e.g. {\"U1\": 1.5, \"Q1\": 0.8} watts"}, "heights": {"type": "object", "additionalProperties": {"type": "number"}, "description": "component heights in mm by reference"}, "components": {"type": "boolean", "description": "create component boxes (default true)"}, "component_height_mm": {"type": "number", "description": "default component height (1 mm)"}, "min_component_area_mm2": {"type": "number", "description": "skip footprints smaller than this unless listed in power/heights (default 4)"}, "offset": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, "material": {"type": "string", "description": "laminate (default FR-4)"}}), &["path"]),
         t("pcb_nets", "List the nets of a KiCad board with their pads (REFERENCE.PAD), to choose 'from' / 'to' for pcb_dc. Uses the imported board unless 'path' is given.", json!({"path": {"type": "string"}}), &[]),
         t("pcb_dc", "DC current in one net of a KiCad board: resistance and voltage drop between two pads, Joule power, peak current density and where it occurs, current and IPC-2221 temperature rise of the tracks that carry it, and via currents. Pads are REFERENCE.PAD (e.g. U1.3 → J2.1). Uses the imported board's file unless 'path' is given.", json!({"path": {"type": "string", "description": ".kicad_pcb (default: the imported board)"}, "net": {"type": "string", "description": "net name (default: the net of 'from')"}, "from": {"type": "string", "description": "source pad, e.g. U1.3"}, "to": {"type": "string", "description": "sink pad, e.g. J2.1"}, "current": {"type": "number", "description": "amps (default 1)"}, "temperature_c": {"type": "number", "description": "copper temperature for resistivity (default 20 °C)"}}), &["from", "to"]),
         t("import_stl", "Import a closed STL solid (e.g. exported from SolidCraft / Fusion 360). Smooth regions become faces <name>.face0, face1 …", json!({"path": {"type": "string", "description": "Absolute path to .stl"}, "scale": {"type": "number", "description": "Multiply coordinates (use 1000 if the STL is in metres)"}, "offset": v3s("Translation mm"), "name": name, "operation": op, "material": mat}), &["path"]),
-        t("import_step", "Import a STEP CAD solid or multi-part assembly (.step / .stp). Automatically converts STEP length units (mm, m, in…) to millimetres, preserves assembly placements and part names, and keeps exact B-rep surfaces for boundary fitting.", json!({"path": {"type": "string", "description": "Path to .step or .stp"}, "scale": {"type": "number", "description": "Optional extra scale factor on top of STEP unit conversion (default 1.0)"}, "offset": v3s("Translation mm"), "name": {"type": "string", "description": "Body name (single solid) or name prefix (assembly)"}, "operation": op, "material": mat}), &["path"]),
-        t("edit_body", "Change an existing body: any shape field (box: min, size; cylinder: base, axis, radius, height; sphere: center, radius; STL/STEP: scale, offset; board: offset), material, operation (add/subtract) or new_name (loads on it follow the rename). Undoable.", json!({"name": {"type": "string"}, "new_name": {"type": "string"}, "material": {"type": "string"}, "operation": {"type": "string", "enum": ["add", "subtract"]}, "min": v3s("box corner mm"), "size": v3s("box size mm"), "base": v3s("cylinder base centre mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number"}, "center": v3s("sphere centre mm"), "scale": {"type": "number"}, "offset": v3s("STL / STEP / board offset mm")}), &["name"]),
+        t("import_step", "Import a STEP CAD solid or multi-part assembly (.step / .stp). Open surfaces (surface models, sheet metal mid-surfaces) become sheet bodies meshed with shell elements of the given 'thickness'; their boundary loops are <name>.edge0, edge1, … (longest first). Automatically converts STEP length units (mm, m, in…) to millimetres, preserves assembly placements and part names, and keeps exact B-rep surfaces for boundary fitting.", json!({"path": {"type": "string", "description": "Path to .step or .stp"}, "scale": {"type": "number", "description": "Optional extra scale factor on top of STEP unit conversion (default 1.0)"}, "offset": v3s("Translation mm"), "name": {"type": "string", "description": "Body name (single solid) or name prefix (assembly)"}, "thickness": {"type": "number", "description": "Shell thickness mm for open surfaces (sheet bodies), default 1"}, "operation": op, "material": mat}), &["path"]),
+        t("edit_body", "Change an existing body: any shape field (box: min, size; cylinder: base, axis, radius, height; sphere: center, radius; STL/STEP: scale, offset; board: offset; plate: origin, u, v, thickness; cylindrical sheet: base, axis, radius, length, start_deg, span_deg, thickness; STEP sheet: thickness), material, operation (add/subtract) or new_name (loads on it follow the rename). Undoable.", json!({"name": {"type": "string"}, "new_name": {"type": "string"}, "material": {"type": "string"}, "operation": {"type": "string", "enum": ["add", "subtract"]}, "min": v3s("box corner mm"), "size": v3s("box size mm"), "base": v3s("cylinder base centre mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number"}, "center": v3s("sphere centre mm"), "scale": {"type": "number"}, "offset": v3s("STL / STEP / board offset mm"), "origin": v3s("plate corner mm"), "u": v3s("plate edge u mm"), "v": v3s("plate edge v mm"), "thickness": {"type": "number", "description": "sheet thickness mm"}, "length": {"type": "number", "description": "cylindrical sheet length mm"}, "start_deg": {"type": "number"}, "span_deg": {"type": "number"}}), &["name"]),
         t("edit_load", "Change an existing support or load by id (see get_model): any of its fields, e.g. {id: 3, vector: [0, 0, -500]}, {id: 2, value_mpa: 4}, {id: 5, faces: [\"Plate.xmax\"]}. Undoable.", json!({"id": {"type": "integer"}}), &["id"]),
         t("transform_body", "Move, copy, pattern or mirror a body. move/copy/pattern use 'translate' [dx, dy, dz] mm (pattern: 'count' instances in total, each step 'translate' further); mirror uses 'axis' and the plane coordinate 'at' (copy: true by default). Copies get new names and no loads.", json!({"name": {"type": "string"}, "mode": {"type": "string", "enum": ["move", "copy", "pattern", "mirror"]}, "translate": v3s("offset mm"), "count": {"type": "integer"}, "axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number", "description": "mirror plane coordinate mm"}, "copy": {"type": "boolean"}}), &["name", "mode"]),
         t("get_help", "Read the SimCraft user guide: no arguments = table of contents; 'topic' = one section with its subsections (a number like '7' or a name like 'meshing', 'fatigue', 'KiCad'); 'query' = search the whole guide (ranked sections with snippets). Use it to learn how an analysis, load or result works.", json!({"topic": {"type": "string"}, "query": {"type": "string"}}), &[]),

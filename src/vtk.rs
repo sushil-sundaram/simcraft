@@ -12,17 +12,38 @@ pub fn export(path: &str, mesh: &Mesh, res: Option<&Results>) -> Result<()> {
     for p in &mesh.nodes {
         writeln!(f, "{} {} {}", p[0], p[1], p[2])?;
     }
-    writeln!(f, "CELLS {} {}", mesh.elems.len(), mesh.elems.len() * 9)?;
+    // hexahedra, then the shell quads of sheet bodies
+    let nq = mesh.shell.quads.len();
+    let ncell = mesh.elems.len() + nq;
+    writeln!(f, "CELLS {} {}", ncell, mesh.elems.len() * 9 + nq * 5)?;
     for e in &mesh.elems {
         writeln!(f, "8 {} {} {} {} {} {} {} {}", e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7])?;
     }
-    writeln!(f, "CELL_TYPES {}", mesh.elems.len())?;
+    for q in &mesh.shell.quads {
+        writeln!(f, "4 {} {} {} {}", q.nodes[0], q.nodes[1], q.nodes[2], q.nodes[3])?;
+    }
+    writeln!(f, "CELL_TYPES {ncell}")?;
     for _ in &mesh.elems {
         writeln!(f, "12")?;
     }
-    writeln!(f, "CELL_DATA {}\nSCALARS material int 1\nLOOKUP_TABLE default", mesh.elems.len())?;
+    for _ in &mesh.shell.quads {
+        writeln!(f, "9")?;
+    }
+    writeln!(f, "CELL_DATA {ncell}\nSCALARS material int 1\nLOOKUP_TABLE default")?;
     for m in &mesh.elem_mat {
         writeln!(f, "{m}")?;
+    }
+    for q in &mesh.shell.quads {
+        writeln!(f, "{}", q.mat)?;
+    }
+    if nq > 0 {
+        writeln!(f, "SCALARS shell_thickness_mm double 1\nLOOKUP_TABLE default")?;
+        for _ in &mesh.elems {
+            writeln!(f, "0")?;
+        }
+        for q in &mesh.shell.quads {
+            writeln!(f, "{}", q.thickness_mm)?;
+        }
     }
     if let Some(r) = res {
         writeln!(f, "POINT_DATA {}", mesh.nodes.len())?;

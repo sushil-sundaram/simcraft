@@ -150,7 +150,35 @@ parameters. **OPTIMIZE ▸ Topology** shows where material is actually needed.
 **Try next:** replace the feed by your enclosure and cable geometry with the port at the noise
 source. These are free-space estimates for pre-compliance — expect ±6 dB against a test site.
 
-## Tutorial 7 — Let an AI agent run the simulation
+## Tutorial 7 — A sheet-metal bracket with shell elements
+
+**You will learn:** sheet bodies, supports on edges, bonding a sheet to a solid, and reading shell
+stresses. **Time:** 10 minutes.
+
+1. **File ▸ New**. **GEOMETRY ▸ Box**: name `Post`, corner `-10, -10, -40`, size `20, 60, 50` mm →
+   **Create**. This is a rigid block the bracket is welded into.
+2. **GEOMETRY ▸ SHEET ▸ Plate**: name `Arm`, corner `0, 0, 0`, edge u `120, 0, 0`, edge v
+   `0, 40, 0`, thickness `3` mm → **Create**. The first 10 mm of the arm lie inside `Post`, so those
+   shell nodes are bonded to it.
+3. **GEOMETRY ▸ SHEET ▸ Plate** again: name `Flange`, corner `120, 0, 0`, edge u `0, 40, 0`, edge v
+   `0, 0, 25`, thickness `3` → **Create**. It shares the fold line at x = 120 with `Arm`, so the two
+   sheets are joined there.
+4. **MATERIAL**: *Aluminum 6061-T6* → **Assign to all bodies**.
+5. **SETUP ▸ ANALYSIS ▸ Static Structural**. **Fixed Support** on `Post.zmin`. **Force** on
+   `Flange.edge2` (type the name or pick it from the face list): `0, 0, -20` N.
+6. **MESH**: `4` mm → **SOLVE ▸ ⚡ Solve**. The results list *Shell elements*, *Shell nodes bonded
+   to solids* and the peak shell von Mises stress on the top and bottom surfaces.
+7. **RESULTS ▸ von Mises**: the highest stress sits at the arm's root where it leaves the post.
+   **Probe** the flange tip for its deflection (about 1.5 mm), then change both sheets' thickness
+   to `4` mm in their Properties and solve again — the tip deflection drops by about (3/4)³ ≈ 0.42,
+   as bending stiffness grows with thickness cubed. (Deflections well beyond the thickness need a
+   nonlinear analysis, which shells do not have yet.)
+
+**Try next:** a pipe — **Curved sheet** with span 360°, clamp `edge0`, and pressure on `face`; or
+import a sheet-metal part as an open STEP surface (`import_step` with `thickness`). Sheets work in
+Static Structural and Modal analyses.
+
+## Tutorial 8 — Let an AI agent run the simulation
 
 **You will learn:** driving SimCraft from Claude or another MCP client. **Time:** 5 minutes.
 

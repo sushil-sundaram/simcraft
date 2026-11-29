@@ -119,7 +119,9 @@ pub fn capabilities() -> String {
     let mats: Vec<String> = crate::material::library().iter().map(|m| m.name.clone()).collect();
     format!(
         "SimCraft is a desktop finite-element simulation app (units mm, N, MPa, °C).\n\
-GEOMETRY: boxes, cylinders, spheres combined by add/subtract (holes, pockets), closed STL import (e.g. from CAD). \
+GEOMETRY: boxes, cylinders, spheres combined by add/subtract (holes, pockets), closed STL import, STEP CAD import. \
+SHEET BODIES (thin walls, sheet metal, panels, pipes, tanks): add_plate, add_cylinder_shell or an open STEP surface, meshed with MITC4 shell elements with a thickness; \
+edges <name>.edge0.. and corners <name>.corner0.. take supports and forces (fixed = clamped, displacement 0 = simply supported); sheets bond to solids they touch or overlap; static_structural and modal only. \
 An optional ENCLOSURE (air, water or oil box) surrounds the parts for electrostatic, magnetostatic, eddy-current / induction-heating and fluid analyses. Voxel hexahedral mesh with a user-set element size.\n\
 ANALYSES:\n{}\n\
 LOADS & SUPPORTS: fixed support, prescribed displacement, compression-only support (contact with a rigid surface), symmetry, force, pressure, gravity, \
@@ -139,8 +141,8 @@ and microwave_heating (full_wave_em then transient heating of the solids: food i
 THERMAL RADIATION: add_radiation (emissivity, surroundings °C) to the surroundings, or enclosure: true for surface-to-surface exchange by view factors \
 (fins, lids, sealed boxes); in conjugate_heat_transfer to the surroundings only. Materials may have conductivity / specific-heat tables vs temperature.\n\
 EMI: full_wave_em with em_boundary open reports radiated power, directivity / gain and the field at 3 m / 10 m against FCC / CISPR 32 class B (free-space estimate).\n\
-NOT AVAILABLE (must be marked missing): S-parameters and broadband sweeps, sub-cell PCB traces in FDTD, \
-time-harmonic eddy currents and induction heating, contact between two deformable bodies and friction, compressible / supersonic flow, transient (time-accurate) CFD, \
+NOT AVAILABLE (must be marked missing): sub-cell PCB traces in FDTD, \
+compressible / supersonic flow, shell buckling / thermal stress / large deflection, \
 surface-to-surface radiation across a CFD fluid, phase change (melting/boiling/evaporation), moisture transport, strain-life (low-cycle) fatigue and crack growth, composites layups, \
 acoustics, electrochemistry, moving or rotating parts. \
 Workarounds are allowed when honest, e.g. an estimated absorbed power applied as internal heat generation, or a convection coefficient instead of CFD.\n\
@@ -160,9 +162,6 @@ pub fn known_gaps(goal: &str) -> Vec<String> {
     let mut out = Vec::new();
     if has(&["emi", "emc", "antenna", "radiated", "far field", "far-field", "s-parameter", "radar", "cispr"]) {
         out.push("S-parameters / broadband sweeps and sub-cell PCB trace models — full_wave_em runs one frequency (its far field and FCC / CISPR margins are free-space estimates).".into());
-    }
-    if has(&["induction", "eddy"]) {
-        out.push("Time-harmonic eddy currents / induction heating (low-frequency magnetic losses in conductors).".into());
     }
     if has(&["turntable", "rotating plate"]) {
         out.push("Microwave turntable rotation (approximate by averaging several food positions).".into());
@@ -203,14 +202,15 @@ fn names_simcraft_analysis(text: &str) -> bool {
 /// True when a step only involves things SimCraft can do (small models often mislabel these).
 fn only_supported(text: &str) -> bool {
     let t = text.to_lowercase();
-    let gap = ["emi", "emc", "antenna", "far field", "far-field", "s-param", "eddy", "induction", "phase change", "melt", "boil",
-        "evaporat", "moisture", "supersonic", "compressib", "crack", "friction", "acoustic", "temperature-dependent", "temperature dependent", "rotat", "moving"];
+    let gap = ["emi", "emc", "antenna", "far field", "far-field", "phase change", "melt", "boil",
+        "evaporat", "moisture", "supersonic", "compressib", "crack", "acoustic", "rotat", "moving"];
     if gap.iter().any(|g| t.contains(g)) {
         return false;
     }
     let ok = ["full-wave", "full wave", "fdtd", "microwave", "rf port", "absorbed power", "sar", "dielectric heating", "modal", "vibration", "harmonic", "response spectrum", "shock", "psd", "random", "fatigue", "transient thermal", "steady-state thermal", "steady state thermal", "thermal analysis", "heat conduction", "conduction", "convection", "static structural",
         "stress", "deformation", "buckling", "plastic", "mesh", "material", "geometry", "import", "stl", "results", "temperature", "heat flux", "heat generation", "electrostatic",
-        "capacitance", "current flow", "joule", "magnetostatic", "eddy", "induction", "skin depth", "skin effect", "laminar", "turbulen", "lvel", "conjugate", "heat sink", "heatsink", "natural convection", "buoyan", "fluid flow", "probe", "contour"];
+        "capacitance", "current flow", "joule", "magnetostatic", "eddy", "induction", "skin depth", "skin effect", "laminar", "turbulen", "lvel", "conjugate", "heat sink", "heatsink", "natural convection", "buoyan", "fluid flow", "probe", "contour",
+        "shell", "sheet", "plate", "thin wall", "thin-wall", "panel", "friction", "contact", "temperature-dependent", "temperature dependent"];
     ok.iter().any(|k| t.contains(k))
 }
 
@@ -343,11 +343,11 @@ Rules: use only the capabilities listed; mark a step `ready` if SimCraft can do 
 Put concrete numbers and units in `detail` when sensible (element sizes, typical material values, load magnitudes). \
 Each `task` is a short imperative phrase naming the action (e.g. \"Model the PCB stack-up\", \"Apply the estimated absorbed power as heat generation\"), never a bare tab name like \"setup\". \
 SUPPORTed physics that must never be marked missing: heat conduction, convection boundaries, transient heating/cooling, internal heat generation, linear and plastic stress, large deflection with rubber/silicone (hyperelastic) materials and follower pressure, vibration (modal, harmonic, shock response spectrum, random PSD), high-cycle fatigue, buckling, \
-electrostatics, DC current and Joule heating, magnetostatics, eddy currents and induction heating (AC coils: skin effect, losses, coil inductance), laminar flow, full-wave EM at one frequency (FDTD) and microwave/dielectric heating. \
+electrostatics, DC current and Joule heating, magnetostatics, eddy currents and induction heating (AC coils: skin effect, losses, coil inductance), shell elements for thin sheets / plates / pipes / tanks (static and modal), contact with friction and bolt pretension, laminar flow, full-wave EM at one frequency (FDTD) and microwave/dielectric heating. \
 Pick physically sensible materials from the library (food or water-rich items ≈ Water; PCBs: import the KiCad board with import_kicad when available, otherwise FR-4 with Copper). Use realistic element sizes (a few mm for parts of tens of mm). \
 Do not add steps for settings SimCraft handles automatically (solver tolerances, convergence settings). \
 Choosing the analysis: temperature changing over time (heating, cooling, warm-up) → transient_thermal; steady temperatures → steady_thermal; \
-stress/deflection under loads → static_structural; natural frequencies → modal; sinusoidal excitation / unbalance → harmonic_response; shock or seismic spectrum → response_spectrum; \
+stress/deflection under loads → static_structural (thin sheet-metal parts, panels, pipe and tank walls: model them as sheet bodies with add_plate / add_cylinder_shell, a few elements across the smallest span); natural frequencies → modal; sinusoidal excitation / unbalance → harmonic_response; shock or seismic spectrum → response_spectrum; \
 random vibration / PSD / transport or launch vibration → random_vibration (then fatigue); impact or time-varying loads → transient_structural; yielding → nonlinear_structural; large rotations or strains, rubber / silicone parts, seals, snap fits, pneumatic soft actuators and grippers → static_structural with large_deflection true (silicone materials in the library; fit test data with define_material); \
 slender parts in compression → linear_buckling; heat-induced stress → thermal_stress; capacitance or E-field → electrostatic; DC current/resistance → current_flow; \
 current heating → thermal_electric; microwave ovens, RF/dielectric heating → microwave_heating; RF fields, shielding, cavity modes → full_wave_em; coils/magnets (DC) → magnetostatic; AC coils, eddy-current losses, skin effect, shielding at low frequency, coil inductance / AC resistance → eddy_current; induction heating / hardening / melting → induction_heating (add convection or radiation for cooling);  electronics cooling, heat sinks, natural convection → conjugate_heat_transfer; liquid/air flow → fluid. \

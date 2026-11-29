@@ -571,17 +571,18 @@ fn prepare_scene(mesh: &Mesh, model: &Model, results: Option<&Results>, disp: &D
         if rev { 1.0 - t } else { t }
     };
 
+    let body_of_face = |fi: usize| mesh.body_names.get(mesh.face_body(fi)).map(String::as_str);
     let body_of_elem = |e: usize| mesh.elem_body.get(e).and_then(|&bi| mesh.body_names.get(bi as usize)).map(String::as_str);
     let mut quads = Vec::with_capacity(mesh.faces.len());
     let mut undeformed = Vec::new();
     let mut has_enclosure = false;
     for (fi, f) in mesh.faces.iter().enumerate() {
-        let bname = body_of_elem(f.elem as usize);
+        let bname = body_of_face(fi);
         if bname.is_some_and(|n| disp.hidden_bodies.contains(n)) {
             continue;
         }
         if let Some((a, pc)) = section
-            && !f.outer && mesh.elem_center(f.elem as usize)[a] < pc {
+            && !f.outer && (if f.elem == crate::shell::SHELL_ELEM { f.center } else { mesh.elem_center(f.elem as usize) })[a] < pc {
                 continue;
             }
         if f.outer {

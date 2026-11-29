@@ -364,7 +364,7 @@ pub(super) fn draw_hover_highlight(
     let face = &mesh.faces[fid as usize];
     let body_mode = app.select_mode == SelectMode::Body;
     let target_id = if body_mode {
-        mesh.elem_body.get(face.elem as usize).copied().unwrap_or(0) as u32
+        mesh.face_body(fid as usize) as u32
     } else {
         face.patch
     };
@@ -373,9 +373,9 @@ pub(super) fn draw_hover_highlight(
     let rebuild = app.hover_cache.as_ref().is_none_or(|(k, _)| *k != key);
     if rebuild {
         let mut counts: HashMap<(u32, u32), (u8, u32, u32)> = HashMap::new();
-        for f in &mesh.faces {
+        for (fi, f) in mesh.faces.iter().enumerate() {
             let matches = if body_mode {
-                mesh.elem_body.get(f.elem as usize).copied().unwrap_or(u16::MAX) as u32 == target_id
+                mesh.face_body(fi) as u32 == target_id
             } else {
                 f.patch == target_id
             };
@@ -427,6 +427,7 @@ fn shape_bbox(s: &Shape) -> Option<(V3, V3)> {
         Shape::Stl { data, offset, .. } => data.as_ref().map(|d| (add(d.min, *offset), add(d.max, *offset))),
         Shape::Step { data, .. } => data.as_ref().map(|d| d.bounds()),
         Shape::Pcb { data, offset, .. } => data.as_ref().map(|d| (*offset, add(*offset, [d.size[0], d.size[1], d.thickness]))),
+        Shape::Plate { .. } | Shape::CylShell { .. } => Some(s.bounds()),
     }
 }
 
@@ -524,6 +525,31 @@ pub(super) fn draw_ghost_and_gizmo(
             draw_wire_sphere(cam, rect, painter, app.f.scenter, app.f.sradius, if app.f.subtract { sub_stroke } else { ghost_stroke });
             gizmo_anchor = Some(app.f.scenter);
         }
+        Form::Plate => {
+            let o = app.f.porigin;
+            let c = [o, add(o, app.f.pu), add(add(o, app.f.pu), app.f.pv), add(o, app.f.pv)].map(|q| world_to_screen(cam, rect, q));
+            painter.add(egui::Shape::convex_polygon(c.to_vec(), Color32::from_rgba_unmultiplied(70, 195, 255, 26), ghost_stroke));
+            gizmo_anchor = Some(o);
+        }
+        Form::CylSheet => {
+            let s = crate::geometry::Shape::CylShell {
+                base: app.f.cbase,
+                axis: [crate::geometry::Axis::X, crate::geometry::Axis::Y, crate::geometry::Axis::Z][app.f.caxis.min(2)],
+                radius: app.f.cradius,
+                length: app.f.cslength,
+                start_deg: app.f.csstart,
+                span_deg: app.f.csspan,
+                thickness: app.f.pthick,
+            };
+            for t in [0.0, 1.0] {
+                let pts: Vec<Pos2> = (0..=48).map(|i| world_to_screen(cam, rect, s.cyl_shell_point(i as f64 / 48.0, t))).collect();
+                painter.add(egui::Shape::line(pts, ghost_stroke));
+            }
+            for sfrac in [0.0, 0.5, 1.0] {
+                painter.line_segment([world_to_screen(cam, rect, s.cyl_shell_point(sfrac, 0.0)), world_to_screen(cam, rect, s.cyl_shell_point(sfrac, 1.0))], ghost_stroke);
+            }
+            gizmo_anchor = Some(app.f.cbase);
+        }
         Form::Enclosure if app.f.enc_box => {
             let lo = app.f.enc_min;
             let hi = add(lo, app.f.enc_size);
@@ -546,7 +572,7 @@ pub(super) fn draw_ghost_and_gizmo(
                         draw_wire_sphere(cam, rect, painter, *center, *radius, ghost_stroke);
                         gizmo_anchor = Some(*center);
                     }
-                    Shape::Stl { .. } | Shape::Step { .. } | Shape::Pcb { .. } => {
+                    Shape::Stl { .. } | Shape::Step { .. } | Shape::Pcb { .. } | Shape::Plate { .. } | Shape::CylShell { .. } => {
                         if let Some((lo, hi)) = shape_bbox(&bd.shape) {
                             draw_wire_box(cam, rect, painter, lo, hi, ghost_stroke, None);
                             gizmo_anchor = Some(scale(add(lo, hi), 0.5));
@@ -621,6 +647,8 @@ pub(super) fn draw_ghost_and_gizmo(
                         Form::Box => app.f.bmin[k] += d_mm,
                         Form::Cylinder => app.f.cbase[k] += d_mm,
                         Form::Sphere => app.f.scenter[k] += d_mm,
+                        Form::Plate => app.f.porigin[k] += d_mm,
+                        Form::CylSheet => app.f.cbase[k] += d_mm,
                         Form::Enclosure if app.f.enc_box => app.f.enc_min[k] += d_mm,
                         Form::None => {
                             if let Some((_, EditTarget::Body(bd))) = &mut app.edit_target {
@@ -629,6 +657,8 @@ pub(super) fn draw_ghost_and_gizmo(
                                     Shape::Cylinder { base, .. } => base[k] += d_mm,
                                     Shape::Sphere { center, .. } => center[k] += d_mm,
                                     Shape::Stl { offset, .. } | Shape::Step { offset, .. } | Shape::Pcb { offset, .. } => offset[k] += d_mm,
+                                    Shape::Plate { origin, .. } => origin[k] += d_mm,
+                                    Shape::CylShell { base, .. } => base[k] += d_mm,
                                 }
                             }
                         }
@@ -741,7 +771,7 @@ pub(super) fn draw_context_menu(app: &mut SimApp, ui: &egui::Ui, mesh: &Mesh, mo
                 for &(fid, t, _) in &hits {
                     if let Some(f) = mesh.faces.get(fid as usize)
                         && seen_patches.insert(f.patch) {
-                            let body_idx = mesh.elem_body.get(f.elem as usize).copied().unwrap_or(0) as usize;
+                            let body_idx = mesh.face_body(fid as usize);
                             let bname = mesh.body_names.get(body_idx).cloned().unwrap_or_default();
                             let pname = mesh.patches.get(f.patch as usize).map(|x| x.name.clone()).unwrap_or_default();
                             unique_faces.push((f.patch, bname, pname, t));

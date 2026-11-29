@@ -84,6 +84,7 @@ density, permanent magnet, velocity inlet, pressure outlet.
   Chorin projection (time-averaging) as the fallback for unsteady flows; LVEL turbulence, Boussinesq
   buoyancy, conjugate heat transfer.
 - **Mesher**: voxel hex mesh of a CSG model (add/subtract boxes, cylinders, spheres, closed STL files).
+- **Shell elements for sheet bodies (P2.11)**: plates, cylindrical sheets and open STEP surfaces meshed with MITC4 shells (6 dofs per node, assumed transverse shear), clamped / simply supported / symmetry edges, point loads at corners, folds between sheets, and sheets bonded to the solids they touch or overlap; static structural and modal (Scordelis–Lo roof 0.6 %, pinched cylinder 0.03 %, Kirchhoff plates 0.2–0.4 %).
 - **Local refinement (P2.5)**: 2:1-balanced octree meshes refined per face / body, automatically at small features, or adaptively from a Zienkiewicz–Zhu error estimate; hanging nodes are condensed inside the linear solver so every FE analysis supports them (plate with a hole: same Kt with 7× fewer elements).
 - **Electronics-cooling components (P2.7)**: fans with datasheet curves (intake or internal, operating point solved), vent grilles from open area, porous filters (Darcy–Forchheimer), JEDEC two-resistor package models with junction temperature, and a KiCad net's copper loss as a heat source.
 - **Transient CFD and k-ω SST (P2.8)**: implicit (BDF2) time stepping for flow and conjugate heat transfer with instantaneous frames, time-averaged fields, force history and shedding frequency (cylinder at Re 100: St 0.163); the k-ω SST turbulence model with wall functions next to LVEL.
@@ -110,6 +111,13 @@ density, permanent magnet, velocity inlet, pressure outlet.
 | Eddy loss, 4 × 24 mm slab, δ = 1.5 mm | +2.5 % | exact Fourier series |
 | Coil A_L, eddy (50 Hz) vs magnetostatic | 48.34 / 48.03 nH | Wheeler 50.39 nH |
 | Induction heating, adiabatic mean ΔT | 17.91 K | 17.97 K (E / ρcV) |
+| Shell plate 100 × 100 × 1 mm, simply supported, 0.01 MPa: centre w / σ | 0.22215 mm / 28.77 MPa | 0.22180 mm / 28.74 MPa (Navier) |
+| Shell plate, clamped edges: centre w | 0.06909 mm | 0.06880 mm (0.00126 qa⁴/D) |
+| Shell plate 200 × 200 × 2 mm, simply supported: first frequency | 239.29 Hz | 239.93 Hz (Kirchhoff) |
+| Scordelis–Lo roof: free-edge mid-span deflection | 0.3006 | 0.3024 (MacNeal & Harder) |
+| Pinched cylinder with diaphragms: deflection under the load | 18.242 mm | 18.248 mm (1.8248e-5 P/E) |
+| L-bracket as an open STEP surface vs two plates: tip deflection | 3.0165 mm | 3.0147 mm |
+| Sheet strip embedded 10 mm in a block, tip load | 0.8983 mm | 0.9113 mm (cantilever, free length) |
 | Laminar channel peak velocity | 1.47 mm/s | 1.50 mm/s |
 | Channel pressure drop (incl. entrance) | 7.8 mPa | 7.2 mPa fully developed |
 | Compression-only reaction / lift-off | 1000 N / detected | 1000 N |
@@ -149,9 +157,9 @@ density, permanent magnet, velocity inlet, pressure outlet.
 | Cantilever Richardson extrapolation (3 coarse meshes, 4 → 2 mm) | 2.6617 mm | 2.6719 mm (Timoshenko, 0.38 %) |
 
 ### Benchmarks (`simcraft bench`)
-52 reference cases (NAFEMS LE1 and T4, closed forms, Hertz & Coulomb contact, RBE3 remote moment, large-deflection elastica and rubber, eddy currents and induction heating, Ghia, de Vahl Davis, Dean, waveguide and dipole
+55 reference cases (NAFEMS LE1 and T4, closed forms, Hertz & Coulomb contact, RBE3 remote moment, large-deflection elastica and rubber, eddy currents and induction heating, shells (Kirchhoff plate, Scordelis–Lo, pinched cylinder), Ghia, de Vahl Davis, Dean, waveguide and dipole
 fields, KiCad copper, cylindrical paths and Richardson convergence), each at several mesh sizes → `bench-out/bench.html` with error-vs-unknowns
-plots and convergence order. `--quick` (37 cases) gates every CI run; `--template` /
+plots and convergence order. `--quick` (39 cases) gates every CI run; `--template` /
 `--compare FILE` put another solver's results (e.g. Ansys) next to SimCraft's in the same report.
 
 ### Limitations

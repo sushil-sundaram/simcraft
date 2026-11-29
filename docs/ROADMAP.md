@@ -51,7 +51,7 @@ Sizes: **S** ≈ one session, **M** ≈ 2–3, **L** ≈ 4–6, **XL** > 6.
 | P2.8 | Transient CFD + k-ω SST turbulence | L | unsteady flows, better separated-flow accuracy | done |
 | P2.9 | Large deformation + hyperelastic materials | L | seals, snap fits, rubber, soft robotics | done |
 | P2.10 | Eddy currents and induction heating | L | nodal A,v–A (edge elements not needed) | done |
-| P2.11 | Shell elements for sheet bodies | L | depends on P2.3 (STEP sheet bodies) | planned |
+| P2.11 | Shell elements for sheet bodies | L | depends on P2.3 (STEP sheet bodies) | done |
 
 See also the **Platform, Security, UX & Architecture track** below (`P2.S`, `P2.A1`, `P2.A2`, `P2.U`, `P2.W`; checklist in `todo.md`) — `P2.S` and `P2.A1` are prerequisites before `P2.3` (STEP) and `P2.5` (octree).
 
@@ -276,11 +276,27 @@ Trilinear hex-mesh point locator and straight-line path sampling (`Mesh::locate_
   induction-heating mean temperature rise vs E/(ρcV) 0.4 %. Not yet: B–H saturation, voltage-driven
   coils / circuits, σ(T) coupling during heating, faster solves for very large models.
 
-### P2.11 Shells (L)
+### P2.11 Shells (L) — done
 
-- MITC4 shells for sheet bodies from STEP (P2.3) or a plate primitive, connected to solids by
-  bonded edges; thickness as a property.
-- **Validate**: Scordelis–Lo roof, pinched cylinder, plate bending vs Kirchhoff theory.
+- `src/shell.rs`: MITC4 (Dvorkin–Bathe) degenerated-continuum quads with nodal directors, 6 global
+  dofs per node (rotations on pseudo-nodes after the mesh nodes in `StructuralCouplings`), 2×2×2
+  Gauss, transverse shear tied at the edge mid-points, small drilling penalty, lumped mass with
+  rotary inertia. Shell nodes and quads are appended to `Mesh::nodes` / `Mesh::faces` (owner
+  `SHELL_ELEM`), so rendering, picking, selection, pressure, probes, paths and VTK work unchanged.
+- Sheet bodies: `Shape::Plate`, `Shape::CylShell` (GEOMETRY ▸ SHEET, `add_plate`,
+  `add_cylinder_shell`) and open STEP surfaces (`StepData::sheet`, thickness on the body; triangles
+  refined to the element size, three quads each, orientation made consistent, boundary loops split
+  at corners into `edge0..`). Solids are meshed without the sheets and the sheets added after.
+- Edges and corners are selectors (`.edgeN`, `.cornerN`): clamped (fixed), simply supported
+  (displacement), symmetry planes, edge / point forces; gravity on the shell mass; sheets sharing an
+  edge are joined; shell nodes on or in a solid are tied to it (translations to the trilinear field,
+  rotations to ½ curl u, penalty), which bonds edges to faces and carries moments.
+- Results: top / bottom surface stresses (worse one on the contour, both peaks listed).
+- **Validated** (`tests/shells.rs`, bench `shell_plate`, `scordelis_lo`, `pinched_cylinder`):
+  simply supported plate vs Navier 0.15 % (stress 0.11 %), clamped plate 0.4 %, plate frequency
+  0.3 %, Scordelis–Lo 0.6 %, pinched cylinder 0.03 %, STEP L-bracket vs plates 0.06 %, strip bonded
+  into a block 1.4 %. Not yet: shells in buckling / thermal stress / large deflection / plasticity /
+  contact, layered composites, offsets, triangular shell elements (STEP surfaces use split quads).
 
 ## Platform, Security, UX & Architecture (audit, 2026-11-26)
 

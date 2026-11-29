@@ -52,7 +52,7 @@ fn tutorials_follow_the_guide() {
     let s = help::sections();
     let tuts = help::tutorials();
     println!("{:?}", tuts.iter().map(|t| &t.1).collect::<Vec<_>>());
-    assert_eq!(tuts.len(), 7);
+    assert_eq!(tuts.len(), 8);
     assert!(tuts.iter().all(|(i, _)| help::is_tutorial(*i)));
     // asking for a tutorial finds it; reference topics still go to the guide
     assert!(s[help::find("Tutorial 4").unwrap()].title.contains("KiCad"));

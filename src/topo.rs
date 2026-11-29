@@ -32,6 +32,9 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
     if model.analysis.kind != crate::model::AnalysisType::StaticStructural {
         bail!("topology optimization works on a Static Structural setup (supports + loads)");
     }
+    if !crate::shell::sheet_bodies(&model.bodies).is_empty() {
+        bail!("topology optimization works on solid bodies only: remove the sheet bodies (shell elements) first");
+    }
     if !(s.volume_fraction > 0.02 && s.volume_fraction < 0.98) {
         bail!("volume fraction must be between 0.02 and 0.98");
     }
@@ -53,7 +56,9 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
     for it in &model.loads {
         if let Ok(fs) = mesh.resolve_faces(it.load.faces()) {
             for f in fs {
-                passive[mesh.faces[f as usize].elem as usize] = true;
+                if let Some(p) = passive.get_mut(mesh.faces[f as usize].elem as usize) {
+                    *p = true;
+                }
             }
         }
     }
