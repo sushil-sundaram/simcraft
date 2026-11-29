@@ -164,6 +164,17 @@ pub struct AnalysisSettings {
     /// Full-wave EM: maximum number of RF periods to reach steady state.
     #[serde(default = "max_periods")]
     pub max_periods: usize,
+    /// CFD: "steady" (default) or "transient" (implicit time stepping over `end_time` in
+    /// `time_steps` steps, with instantaneous frames and time-averaged fields).
+    #[serde(default = "steady")]
+    pub flow_time: String,
+    /// Transient CFD: SIMPLE iterations per time step (at most).
+    #[serde(default = "inner_its")]
+    pub inner_iterations: usize,
+    /// Transient CFD: time-averaging starts at this fraction of the end time.
+    #[serde(default = "half")]
+    pub average_from: f64,
+    /// CFD turbulence model also accepts "sst" (k-ω SST).
     /// Broadband EM emissions: a metal ground plane under the model (image theory) with a
     /// 1–4 m receive-antenna height scan, as on an open-area test site.
     #[serde(default)]
@@ -216,6 +227,15 @@ fn zmin() -> String {
 }
 fn max_periods() -> usize {
     400
+}
+fn steady() -> String {
+    "steady".into()
+}
+fn inner_its() -> usize {
+    25
+}
+fn half() -> f64 {
+    0.5
 }
 fn eut_h() -> f64 {
     0.8
@@ -270,6 +290,9 @@ impl Default for AnalysisSettings {
             em_boundary: "pec".into(),
             max_periods: 400,
             ground_plane: false,
+            flow_time: steady(),
+            inner_iterations: inner_its(),
+            average_from: half(),
             eut_height_m: 0.8,
         }
     }

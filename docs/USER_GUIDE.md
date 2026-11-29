@@ -590,6 +590,36 @@ number. Settings: maximum iterations and **Turbulence**:
   turbulent viscosity follows Spalding's law of the wall from the local speed and the distance to the
   nearest wall, and wall shear uses the law of the wall, so coarse meshes still give sensible
   friction and heat transfer (plane-channel friction within ~14 % of Dean's correlation at Re 20 000).
+- **k-ω SST** (`turbulence: sst`) — Menter's two-equation model (transport of turbulent kinetic
+  energy k and specific dissipation ω, blended k-ω near walls / k-ε away from them, with the shear-
+  stress limiter) for separated and external flows: wakes, steps, diffusers. Walls use wall functions
+  (Spalding's law for the shear, ω from the viscous / log-layer blend, wall-function production), so
+  the first cell can sit anywhere in y⁺ ≈ 1–300. Inlets carry 1 % turbulence intensity. Plane-channel
+  friction is within ~11 % of Dean at Re 20 000 with 20 cells across (LVEL +14 %). SST needs the
+  SIMPLE scheme and more resolution than LVEL: give a separating shear layer at least ~20 cells.
+
+**Transient flow** (SOLVE ▸ Time ▸ Transient, MCP `set_analysis flow_time: transient`) — implicit
+time stepping (second-order BDF2, SIMPLE iterations inside each step until it converges or reaches
+**Iterations / step**, default 25) over **End time** in **Time steps**. The time step is not limited by
+the cell size, but resolve what you want to see: ~20–30 steps per shedding period for a wake.
+- Results: the time slider shows **instantaneous** velocity, pressure (and temperature in conjugate
+  heat transfer) at up to 50 saved times; **Velocity / Pressure / Temperature (time-averaged)** are
+  averaged from **Average from** × end time (default 0.5) to the end; the chart plots the **force on
+  the solids** against time (X, Y, Z); quantities give the mean and rms forces and the **shedding
+  frequency** (from the most oscillating force component).
+- **Transient conjugate heat transfer**: the parts and the fluid heat up together (each cell's
+  heat capacity ρcV/Δt in the energy equation), e.g. warm-up of electronics after switch-on.
+- Fans keep their curve (re-solved for the operating point every step); works with laminar, LVEL
+  and SST.
+- Validation (`tests/transient_cfd.rs`, bench `cylinder_re100`, `block_heat_up`): circular cylinder at
+  Re 100 (quasi-2D) sheds at **St = 0.163** with mean Cd 1.54 at D/h = 10 and **St 0.167, Cd 1.34**
+  at D/h = 20 (Williamson / Henderson: 0.164, 1.33); an aluminium block heating in a duct follows the
+  lumped model to 0.7 % after one time constant; a backward-facing step (Driver & Seegmiller,
+  Re_H 37 500, SST) reattaches at x_r/H = 5.36 with 20 cells per step height (6.26 measured; 4.62
+  at 10 cells — refine separating shear layers).
+- Advection in momentum is bounded second-order (van Leer-limited linear upwind as a deferred
+  correction on top of upwind + full diffusion where cells do not resolve the flow) for steady and
+  transient runs alike.
 
 **Scheme** (SOLVE ▸ settings, MCP `set_analysis cfd_scheme`):
 - **Auto** (default) — the implicit **SIMPLE** method: each iteration solves the momentum equations
@@ -602,7 +632,7 @@ number. Settings: maximum iterations and **Turbulence**:
   unsteady flows and time-averages them when they never settle.
 
 Both give the same steady answer. Advection is second-order (central) where cells resolve the flow
-and switches to upwind where they do not; pressure solves use a direct factor or multigrid-
+and bounded second-order (limited linear upwind) where they do not; pressure solves use a direct factor or multigrid-
 preconditioned CG on large meshes. **Max iterations** caps the SIMPLE iterations (at most 2500 in
 Auto before switching) and the projection steps.
 
@@ -1002,7 +1032,9 @@ mesh too, and check its licence terms before publishing comparisons.
 - Voxel meshes stair-step curved surfaces in buckling, plasticity, EM, CFD and topology optimisation;
   structural, thermal, modal and vibration analyses fit them (see §6).
 - Magnetostatics uses nodal elements: very high permeability contrasts are approximate.
-- CFD is steady and incompressible; turbulence is the algebraic LVEL model (no k-ε / k-ω); in
+- CFD is incompressible; turbulence models are LVEL (algebraic) and k-ω SST with wall functions (no
+  LES); separated flows need fine meshes with SST (a backward-facing step at 10 cells per step height
+  reattaches too early); in
   conjugate heat transfer, radiation goes to the surroundings only (no surface-to-surface across the
   fluid). Thermal analyses without flow support both.
 - KiCad boards: copper is homogenised per cell for heat conduction; `pcb_dc` solves DC current per

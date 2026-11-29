@@ -93,10 +93,14 @@ pub enum Field {
     VelocityY,
     VelocityZ,
     ContactPressure,
+    /// Time-averaged flow (transient CFD).
+    VelocityMean,
+    FluidPressureMean,
+    TemperatureMean,
 }
 
 impl Field {
-    pub fn all() -> [Field; 32] {
+    pub fn all() -> [Field; 35] {
         use Field::*;
         [
             TotalDeformation,
@@ -131,6 +135,9 @@ impl Field {
             VelocityX,
             VelocityY,
             VelocityZ,
+            VelocityMean,
+            FluidPressureMean,
+            TemperatureMean,
         ]
     }
     pub fn label(self) -> &'static str {
@@ -168,6 +175,9 @@ impl Field {
             VelocityX => "Velocity X",
             VelocityY => "Velocity Y",
             VelocityZ => "Velocity Z",
+            VelocityMean => "Velocity (time-averaged)",
+            FluidPressureMean => "Pressure (time-averaged)",
+            TemperatureMean => "Temperature (time-averaged)",
         }
     }
     pub fn unit(self) -> &'static str {
@@ -193,7 +203,9 @@ impl Field {
             FatigueSafety => "",
             AbsorbedPower => "W/m³",
             Sar => "W/kg",
-            VelocityX | VelocityY | VelocityZ => "m/s",
+            VelocityX | VelocityY | VelocityZ | VelocityMean => "m/s",
+            FluidPressureMean => "Pa",
+            TemperatureMean => "°C",
         }
     }
     pub fn key(self) -> String {
@@ -234,6 +246,8 @@ pub struct TimeFrame {
     pub time: f64,
     pub disp: Option<Vec<V3>>,
     pub temp: Option<Vec<f64>>,
+    /// Further nodal fields at this time (transient CFD: velocity, pressure).
+    pub fields: BTreeMap<Field, Vec<f64>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -392,6 +406,10 @@ impl Results {
     }
     pub fn scalar(&self, f: Field, step: usize) -> Option<Vec<f64>> {
         use Field::*;
+        if !self.frames.is_empty()
+            && let Some(v) = self.frames[step.min(self.frames.len() - 1)].fields.get(&f) {
+                return Some(v.clone());
+            }
         if let Some(v) = self.extra.get(&f) {
             return Some(v.clone());
         }

@@ -111,7 +111,7 @@ pub fn transient_thermal_sel(model: &Model, mesh: &crate::mesh::Mesh, elem_q: Op
     let mut t: Vec<f64> = sys.fixed.iter().map(|g| g.unwrap_or(st.initial_temperature)).collect();
     let stride = frame_stride(steps);
     let tmax = |t: &[f64]| t.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    res.frames.push(TimeFrame { time: 0.0, disp: None, temp: Some(t.clone()) });
+    res.frames.push(TimeFrame { time: 0.0, disp: None, temp: Some(t.clone()), fields: Default::default() });
     res.history.push((0.0, tmax(&t)));
     let check_fn = prog.check_scalar();
     for s in 1..=steps {
@@ -124,7 +124,7 @@ pub fn transient_thermal_sel(model: &Model, mesh: &crate::mesh::Mesh, elem_q: Op
         let time = s as f64 * dt;
         res.history.push((time, tmax(&t)));
         if s % stride == 0 || s == steps {
-            res.frames.push(TimeFrame { time, disp: None, temp: Some(t.clone()) });
+            res.frames.push(TimeFrame { time, disp: None, temp: Some(t.clone()), fields: Default::default() });
         }
         if s % 5 == 0 {
             prog.report(0.05 + 0.9 * s as f64 / steps as f64, &format!("time step {s}/{steps}"))?;
@@ -172,7 +172,7 @@ fn transient_thermal_nl(model: &Model, mesh: &crate::mesh::Mesh, elem_q: Option<
     let mut t: Vec<f64> = base.fixed.iter().map(|g| g.unwrap_or(st.initial_temperature)).collect();
     let stride = frame_stride(steps);
     let tmax = |t: &[f64]| t.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    res.frames.push(TimeFrame { time: 0.0, disp: None, temp: Some(t.clone()) });
+    res.frames.push(TimeFrame { time: 0.0, disp: None, temp: Some(t.clone()), fields: Default::default() });
     res.history.push((0.0, tmax(&t)));
     res.info.dofs = nn;
     let mut worst = 0.0f64;
@@ -219,7 +219,7 @@ fn transient_thermal_nl(model: &Model, mesh: &crate::mesh::Mesh, elem_q: Option<
         let time = step as f64 * dt;
         res.history.push((time, tmax(&t)));
         if step % stride == 0 || step == steps {
-            res.frames.push(TimeFrame { time, disp: None, temp: Some(t.clone()) });
+            res.frames.push(TimeFrame { time, disp: None, temp: Some(t.clone()), fields: Default::default() });
         }
         if step % 5 == 0 {
             prog.report(0.05 + 0.9 * step as f64 / steps as f64, &format!("time step {step}/{steps}"))?;
@@ -342,7 +342,7 @@ pub fn transient_structural(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog,
     let stride = frame_stride(steps);
     let to_mm = |u: &[f64]| -> Vec<V3> { (0..nn).map(|q| [u[q * 3] * 1e3, u[q * 3 + 1] * 1e3, u[q * 3 + 2] * 1e3]).collect() };
     let umax = |u: &[f64]| (0..nn).map(|q| (u[q * 3].powi(2) + u[q * 3 + 1].powi(2) + u[q * 3 + 2].powi(2)).sqrt()).fold(0.0, f64::max) * 1e3;
-    res.frames.push(TimeFrame { time: 0.0, disp: Some(to_mm(&u)), temp: None });
+    res.frames.push(TimeFrame { time: 0.0, disp: Some(to_mm(&u)), temp: None, fields: Default::default() });
     res.history.push((0.0, 0.0));
     let mut peak = (0.0, 0.0);
     let mut tmp = vec![0.0; n];
@@ -374,7 +374,7 @@ pub fn transient_structural(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog,
         }
         res.history.push((time, um));
         if s % stride == 0 || s == steps {
-            res.frames.push(TimeFrame { time, disp: Some(to_mm(&u)), temp: None });
+            res.frames.push(TimeFrame { time, disp: Some(to_mm(&u)), temp: None, fields: Default::default() });
         }
         if s % 5 == 0 {
             prog.report(0.1 + 0.8 * s as f64 / steps as f64, &format!("time step {s}/{steps}"))?;
