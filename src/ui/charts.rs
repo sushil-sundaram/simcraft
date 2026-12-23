@@ -433,9 +433,26 @@ impl SimApp {
                 }
             }
         } else if st.kind == "topology" {
+            if !st.limits.is_empty() {
+                ui.label(RichText::new("Limits, checked on the finished shape").strong());
+                egui::Grid::new("topolimits").striped(true).num_columns(4).show(ui, |ui| {
+                    for h in ["Limit", "Value", "Allowed", "Met"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    for l in &st.limits {
+                        ui.label(&l.name);
+                        ui.label(l.value.map_or("not found".into(), |v| format!("{} {}", render::fmt_val(v), l.unit)));
+                        ui.label(format!("{} {} {}", if l.at_least { "≥" } else { "≤" }, render::fmt_val(l.limit), l.unit));
+                        ui.label(if l.met { RichText::new("yes").color(p.ok) } else { RichText::new("NO").strong().color(p.err) });
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(6.0);
+            }
             egui::Grid::new("topohist").striped(true).num_columns(3).show(ui, |ui| {
                 ui.label(RichText::new("Iteration").strong());
-                ui.label(RichText::new("Compliance (J)").strong());
+                ui.label(RichText::new(if st.history_label.is_empty() { "Compliance [J]" } else { &st.history_label }).strong());
                 ui.label(RichText::new("Volume").strong());
                 ui.end_row();
                 let stride = (st.history.len() / 10).max(1);

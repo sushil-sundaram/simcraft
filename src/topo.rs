@@ -1,5 +1,9 @@
 //! Topology optimization (SIMP): find where material is needed for a stiff part.
 //!
+//! With load cases the weighted sum of their compliances counts. With limits (stress, displacement,
+//! vibration, temperature) the goal turns round: the lightest shape that meets them; with heat alone it is
+//! the best heat path. Both are solved by `optimize_general` with the gradients of `limits`.
+//!
 //! Minimum compliance subject to a volume fraction, element densities ρ ∈ [ρmin, 1] with
 //! E(ρ) = Emin + ρᵖ (E − Emin), a distance-weighted sensitivity filter, and the classic
 //! optimality-criteria update. Elements under supports and loads are kept solid; `design` adds keep and
@@ -7,9 +11,11 @@
 //! (ρ ≥ 0.5) is exported as a closed STL made of the kept voxels' outer faces.
 
 use crate::design::Space;
-use crate::fem::{self, Assembled};
+use crate::fem;
+use crate::limits::{self, Case, CaseSpec, Finished, LimitCheck, Limits, Physics, Warm};
 use crate::mesh::{CORNER, Mesh};
-use crate::model::Model;
+use crate::mma::Mma;
+use crate::model::{AnalysisType, Model};
 use crate::results::Field;
 use crate::sparse::{NodeSparse, Solver};
 use anyhow::{Result, bail};
@@ -17,45 +23,71 @@ use rayon::prelude::*;
 use std::io::Write;
 
 pub struct TopoSettings {
-    pub volume_fraction: f64,
+    /// Share to keep (None: 0.4, or with limits as little as they allow).
+    pub volume_fraction: Option<f64>,
     pub iterations: usize,
     pub filter_radius_mm: Option<f64>,
     pub penal: f64,
     pub rules: crate::design::Rules,
+    pub cases: Vec<CaseSpec>,
+    pub limits: Limits,
 }
 
 pub struct TopoResult {
     pub density: Vec<f64>,
+    /// (iteration, `history_label`, volume fraction)
     pub history: Vec<(usize, f64, f64)>,
+    pub history_label: String,
+    pub limits: Vec<LimitCheck>,
     pub kept_elements: usize,
     pub regions: Vec<crate::design::Region>,
     pub warnings: Vec<String>,
     pub results: crate::results::Results,
 }
 
+const RHO_MIN: f64 = 1e-3;
+/// Elements at or above this density are part of the finished shape.
+const SOLID: f64 = 0.5;
+
 pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Result<TopoResult> {
-    if model.analysis.kind != crate::model::AnalysisType::StaticStructural {
-        bail!("topology optimization works on a Static Structural setup (supports + loads)");
+    let kind = model.analysis.kind;
+    if !matches!(kind, AnalysisType::StaticStructural | AnalysisType::SteadyThermal | AnalysisType::ThermalStress) {
+        bail!("topology optimization works on a Static Structural, Steady Thermal or Thermal Stress setup");
     }
     if !crate::shell::sheet_bodies(&model.bodies).is_empty() {
         bail!("topology optimization works on solid bodies only: remove the sheet bodies (shell elements) first");
     }
-    if !(s.volume_fraction > 0.02 && s.volume_fraction < 0.98) {
+    if s.volume_fraction.is_some_and(|v| !(v > 0.02 && v < 0.98)) {
         bail!("volume fraction must be between 0.02 and 0.98");
+    }
+    if s.limits.any() && s.volume_fraction.is_some() {
+        bail!("give either volume_fraction (the stiffest shape of that size) or limits (the lightest shape that meets them), not both");
+    }
+    let cases = limits::cases(model, &s.cases)?;
+    let mut rules = s.rules.clone();
+    rules.watch_faces = s.limits.displacement.iter().flat_map(|d| d.faces.clone()).collect();
+    if s.limits.any() || kind != AnalysisType::StaticStructural || cases.iter().any(|c| c.temperature_c.is_some()) {
+        return optimize_general(model, mesh, s, &rules, &cases, prog);
+    }
+    let vf = s.volume_fraction.unwrap_or(0.4);
+    if cases.len() > 1 {
+        limits::supported(model, mesh)?;
     }
     let h = mesh.h * 1e-3;
     let ne = mesh.elems.len();
     let nn = mesh.nodes.len();
-    let (asm, units) = fem::assemble_structural(model, mesh, fem::Progress::cancel_only(prog.cancel))?;
-    let Assembled { fixed, support_nodes, .. } = asm;
+    let (couplings, mut fixed, support_nodes, _) = fem::StructuralCouplings::build(model, mesh)?;
+    mesh.release_hanging(&mut fixed, 3);
+    let units: Vec<fem::ElemUnit> = mesh.materials.iter().map(|m| fem::hex_elastic_unit(m.poisson_ratio)).collect();
+    let n = couplings.total_nodes * 3;
     if support_nodes.is_empty() {
         bail!("add a support before optimizing");
     }
     // passive solid: elements owning supported or loaded faces, and keep regions
-    let space = Space::new(model, mesh, &s.rules)?;
+    let space = Space::new(model, mesh, &rules)?;
     let passive = &space.keep;
-    let f_ext = if space.void.contains(&true) {
-        // emptied space weighs nothing
+    // emptied space weighs nothing
+    let emptied = space.void.contains(&true).then(|| {
         let mut m = mesh.clone();
         let n = m.materials.len();
         let empty: Vec<_> = m.materials.iter().map(|x| crate::material::Material { density: 0.0, ..x.clone() }).collect();
@@ -63,28 +95,464 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
         for (e, _) in space.void.iter().enumerate().filter(|(_, v)| **v) {
             m.elem_mat[e] += n as u16;
         }
-        fem::external_forces(model, &m, None)?
-    } else {
-        fem::external_forces(model, mesh, None)?
-    };
-    if f_ext.iter().all(|v| *v == 0.0) {
-        bail!("add a load (force, pressure or gravity) before optimizing");
+        m
+    });
+    let mut f_ext = Vec::new();
+    for c in &cases {
+        let mut f = fem::external_forces(&c.model, emptied.as_ref().unwrap_or(mesh), None)?;
+        if f.iter().all(|v| *v == 0.0) {
+            match c.name.as_str() {
+                "" => bail!("add a load (force, pressure or gravity) before optimizing"),
+                n => bail!("load case '{n}' has nothing acting on the part: add a load (force, pressure or gravity)"),
+            }
+        }
+        f.resize(n, 0.0);
+        f_ext.push(f);
     }
-    let design: Vec<usize> = (0..ne).filter(|&e| !passive[e] && !space.void[e]).collect();
-    if design.is_empty() {
-        bail!("every element is under a load or support, or in a keep or keep-out region; nothing left to optimize");
+    let design = designable(&space)?;
+
+    let neigh = neighbours(mesh, s.filter_radius_mm);
+
+    let e0: Vec<f64> = mesh.elem_mat.iter().map(|&m| mesh.materials[m as usize].youngs_modulus_gpa * 1e9).collect();
+    let emin_ratio = 1e-9;
+    let rho_min = RHO_MIN;
+    let (inside, outside) = start_density(&space, &design, vf, rho_min);
+    let mut rho: Vec<f64> = (0..ne)
+        .map(|e| match &space.start {
+            _ if passive[e] => 1.0,
+            _ if space.void[e] => rho_min,
+            Some(m) if !m[e] => outside,
+            _ => inside,
+        })
+        .collect();
+    let free = free_groups(&space);
+    even_out(&mut rho, &free);
+    let mut history = Vec::new();
+    let mut last_u = vec![vec![0.0; n]; cases.len()];
+    let iters = s.iterations.clamp(5, 300);
+    for it in 1..=iters {
+        // stiffness for current densities
+        let mut k = NodeSparse::new_with_edges(couplings.total_nodes, &mesh.elems, &couplings.extra_edges, 3);
+        k.hang = mesh.hang_ctx();
+        for (e, en) in mesh.elems.iter().enumerate() {
+            let ee = e0[e] * (emin_ratio + rho[e].powf(s.penal) * (1.0 - emin_ratio));
+            k.add_element(en, &units[mesh.elem_mat[e] as usize].k, ee * h);
+        }
+        couplings.apply_elastic_couplings(&mut k);
+        // prescribed movements push on the free nodes; the same factorisation serves every case
+        let mut held = vec![0.0; n];
+        if fixed.iter().flatten().any(|g| *g != 0.0) {
+            k.matvec(&fixed.iter().map(|g| g.unwrap_or(0.0)).collect::<Vec<_>>(), &mut held);
+        }
+        k.apply_dirichlet(&fixed, &mut vec![0.0; n]);
+        let solver = Solver::new(&k)?;
+        let mut ce = vec![0.0; ne];
+        for ((c, f), u) in cases.iter().zip(&f_ext).zip(&mut last_u) {
+            let f: Vec<f64> = f.iter().zip(&held).zip(&fixed).map(|((f, h), g)| g.unwrap_or(f - h)).collect();
+            for (u, g) in u.iter_mut().zip(&fixed) {
+                *u = g.unwrap_or(*u);
+            }
+            solver.solve(&k, &f, u, 1e-8, &prog.check_scalar())?;
+            // element strain energy for the unit modulus
+            let own: Vec<f64> = mesh
+                .elems
+                .par_iter()
+                .enumerate()
+                .map(|(e, en)| {
+                    let ku = &units[mesh.elem_mat[e] as usize].k;
+                    let ue: Vec<f64> = (0..24).map(|i| u[en[i / 3] as usize * 3 + i % 3]).collect();
+                    let mut s2 = 0.0;
+                    for i in 0..24 {
+                        let mut row = 0.0;
+                        for j in 0..24 {
+                            row += ku[i * 24 + j] * ue[j];
+                        }
+                        s2 += ue[i] * row;
+                    }
+                    s2 * h
+                })
+                .collect();
+            for (a, b) in ce.iter_mut().zip(own) {
+                *a += c.weight * b;
+            }
+        }
+        let compliance: f64 = (0..ne).map(|e| e0[e] * (emin_ratio + rho[e].powf(s.penal) * (1.0 - emin_ratio)) * ce[e]).sum();
+        let dc: Vec<f64> = (0..ne).map(|e| -s.penal * rho[e].powf(s.penal - 1.0) * (1.0 - emin_ratio) * e0[e] * ce[e]).collect();
+        // sensitivity filter
+        let mut dcf: Vec<f64> = (0..ne)
+            .into_par_iter()
+            .map(|e| {
+                let (mut num, mut den) = (0.0, 0.0);
+                for &(o, w) in &neigh[e] {
+                    num += w * rho[o as usize] * dc[o as usize];
+                    den += w;
+                }
+                num / (rho[e].max(rho_min) * den.max(1e-30))
+            })
+            .collect();
+        even_out(&mut dcf, &free);
+        // optimality criteria with bisection on the volume multiplier
+        let target = vf * design.len() as f64;
+        let (mut l1, mut l2) = (1e-30f64, 1e30f64);
+        let mv = 0.2;
+        let mut new = rho.clone();
+        while (l2 - l1) / (l1 + l2) > 1e-6 {
+            let lm = (l1 * l2).sqrt();
+            for &e in &design {
+                let b = (-dcf[e] / lm).max(0.0).sqrt();
+                new[e] = (rho[e] * b).clamp((rho[e] - mv).max(rho_min), (rho[e] + mv).min(1.0));
+            }
+            let vol: f64 = design.iter().map(|&e| new[e]).sum();
+            if vol > target {
+                l1 = lm;
+            } else {
+                l2 = lm;
+            }
+        }
+        let change = design.iter().map(|&e| (new[e] - rho[e]).abs()).fold(0.0, f64::max);
+        rho = new;
+        let vf = design.iter().map(|&e| rho[e]).sum::<f64>() / design.len() as f64;
+        history.push((it, compliance, vf));
+        prog.report(it as f64 / iters as f64, &format!("topology iteration {it}/{iters}: compliance {compliance:.4e} J, change {change:.3}"))?;
+        if it > 10 && change < 0.01 {
+            break;
+        }
     }
 
-    // filter neighbourhoods on the voxel grid
-    let r = s.filter_radius_mm.unwrap_or(1.6 * mesh.h).max(mesh.h * 1.01);
+    let finished = if cases.len() > 1 { Some(finish(model, mesh, &space, &rho, &cases, &s.limits, prog)?) } else { None };
+    let mut r = summarize(model, mesh, &space, rho, history, finished);
+    r.history_label = "Compliance [J]".into();
+    let (c0, cf) = (r.history.first().map(|h| h.1).unwrap_or(0.0), r.history.last().map(|h| h.1).unwrap_or(0.0));
+    r.results.quantity("Compliance, first iteration", c0, "J");
+    r.results.quantity("Compliance, final", cf, "J");
+    r.results.disp = Some((0..nn).map(|q| [last_u[0][q * 3] * 1e3, last_u[0][q * 3 + 1] * 1e3, last_u[0][q * 3 + 2] * 1e3]).collect());
+    Ok(r)
+}
+
+/// Mass of the elements in the finished shape [kg].
+fn mass_of(mesh: &Mesh, rho: &[f64]) -> f64 {
+    let vol = (mesh.h * 1e-3).powi(3);
+    (0..rho.len()).filter(|&e| rho[e] >= SOLID).map(|e| mesh.materials[mesh.elem_mat[e] as usize].density * vol).sum()
+}
+
+/// Solve and judge the finished shape: the solid elements that are joined to a support.
+fn finish(model: &Model, mesh: &Mesh, space: &Space, rho: &[f64], cases: &[Case], l: &Limits, prog: fem::Prog) -> Result<Finished> {
+    let part = limits::finished_mesh(mesh, &space.held(mesh, rho, SOLID));
+    if part.elems.is_empty() {
+        return Ok(Finished { error: Some("nothing is joined to a support".into()), ..limits::check(model, &part, cases, l, prog)? });
+    }
+    limits::check(model, &part, cases, l, prog)
+}
+
+/// Density field, mass, regions and the finished shape's own numbers.
+fn summarize(model: &Model, mesh: &Mesh, space: &Space, rho: Vec<f64>, history: Vec<(usize, f64, f64)>, finished: Option<Finished>) -> TopoResult {
+    let (ne, nn) = (mesh.elems.len(), mesh.nodes.len());
+    let mut acc = vec![0.0; nn];
+    let mut cnt = vec![0u32; nn];
+    for (e, en) in mesh.elems.iter().enumerate() {
+        for &n in en {
+            acc[n as usize] += rho[e];
+            cnt[n as usize] += 1;
+        }
+    }
+    let mut results = crate::results::Results::new(model.analysis.kind);
+    results.extra.insert(Field::Density, acc.iter().zip(&cnt).map(|(a, &c)| a / c.max(1) as f64).collect());
+    let kept = rho.iter().filter(|r| **r >= SOLID).count();
+    results.quantity("Kept material (ρ ≥ 0.5)", kept as f64 / ne as f64 * 100.0, "% of elements");
+    let (regions, mut warnings, pieces, held) = space.judge(mesh, &rho, SOLID);
+    results.quantity("Mass of the kept shape", mass_of(mesh, &rho), "kg");
+    results.quantity("Connected pieces", pieces as f64, "");
+    results.quantity("Loads joined to a support", held as f64, "");
+    results.quantity("Regions not respected", regions.iter().filter(|r| !r.respected).count() as f64, "");
+    let mut checks = vec![];
+    if let Some(f) = finished {
+        for (name, v, unit) in &f.numbers {
+            results.quantity(name, *v, unit);
+        }
+        for c in &f.checks {
+            if let Some(v) = c.value {
+                results.quantity(&c.name, v, &c.unit);
+            }
+            let word = if c.at_least { "at least" } else { "at most" };
+            match c.value {
+                Some(v) if !c.met => warnings.push(format!("Limit not met: {} is {} {} and must be {word} {}.", c.name, crate::render::fmt_val(v), c.unit, crate::render::fmt_val(c.limit))),
+                None => warnings.push(format!("Limit not met: {} could not be found.", c.name)),
+                _ => {}
+            }
+        }
+        if !f.checks.is_empty() {
+            results.quantity("Limits not met", f.checks.iter().filter(|c| !c.met).count() as f64, "");
+        }
+        if let Some(e) = &f.error {
+            warnings.push(format!("The finished shape could not be solved: {e}"));
+        }
+        warnings.extend(f.notes);
+        checks = f.checks;
+    }
+    results.info.nodes = nn;
+    results.info.elements = ne;
+    results.info.element_size_mm = mesh.h;
+    results.info.iterations = history.len();
+    results.info.solver = "SIMP topology optimization".into();
+    TopoResult { density: rho, history, history_label: String::new(), limits: checks, kept_elements: kept, regions, warnings, results }
+}
+
+/// Design variables → densities: a weighted mean over the filter radius (nothing thinner than it
+/// survives), then a smooth step at one half that grows sharper with `beta`.
+struct Shape<'a> {
+    space: &'a Space,
+    neigh: Vec<Vec<(u32, f64)>>,
+    total: Vec<f64>,
+    free: Vec<Vec<u32>>,
+}
+
+impl<'a> Shape<'a> {
+    fn new(mesh: &Mesh, space: &'a Space, radius: Option<f64>) -> Shape<'a> {
+        let mut neigh = neighbours(mesh, radius);
+        // emptied space is outside the part: it does not thin material that lies against it
+        neigh.iter_mut().for_each(|v| v.retain(|(o, _)| !space.void[*o as usize]));
+        let total = neigh.iter().map(|v| v.iter().map(|n| n.1).sum::<f64>().max(1e-30)).collect();
+        Shape { space, neigh, total, free: free_groups(space) }
+    }
+    fn step(t: f64, beta: f64) -> (f64, f64) {
+        let (a, den) = ((beta * 0.5).tanh(), 2.0 * (beta * 0.5).tanh());
+        let th = (beta * (t - 0.5)).tanh();
+        ((a + th) / den, beta * (1.0 - th * th) / den)
+    }
+    fn filtered(&self, x: &[f64]) -> Vec<f64> {
+        let mut t: Vec<f64> = (0..x.len()).into_par_iter().map(|e| self.neigh[e].iter().map(|&(o, w)| w * x[o as usize]).sum::<f64>() / self.total[e]).collect();
+        even_out(&mut t, &self.free);
+        t
+    }
+    /// Densities and the slope of each with its filtered value.
+    fn density(&self, x: &[f64], beta: f64) -> (Vec<f64>, Vec<f64>) {
+        let t = self.filtered(x);
+        (0..x.len())
+            .map(|e| {
+                if self.space.void[e] {
+                    return (RHO_MIN, 0.0);
+                }
+                if self.space.keep[e] {
+                    return (1.0, 0.0);
+                }
+                let (v, d) = Self::step(t[e], beta);
+                (RHO_MIN + (1.0 - RHO_MIN) * v, (1.0 - RHO_MIN) * d)
+            })
+            .unzip()
+    }
+    /// Gradient by the design variables from one by the densities.
+    fn back(&self, grad: &[f64], slope: &[f64]) -> Vec<f64> {
+        let mut g: Vec<f64> = grad.iter().zip(slope).map(|(a, b)| a * b).collect();
+        even_out(&mut g, &self.free);
+        for (g, t) in g.iter_mut().zip(&self.total) {
+            *g /= t;
+        }
+        let mut out: Vec<f64> = self.neigh.par_iter().map(|v| v.iter().map(|&(o, w)| w * g[o as usize]).sum()).collect();
+        even_out(&mut out, &self.free);
+        out
+    }
+}
+
+fn free_groups(space: &Space) -> Vec<Vec<u32>> {
+    space.groups.iter().map(|g| g.iter().copied().filter(|&e| !space.keep[e as usize] && !space.void[e as usize]).collect::<Vec<u32>>()).filter(|g| !g.is_empty()).collect()
+}
+
+/// Rounds of "solve the finished shape, correct the optimiser's estimates, go on" and their length.
+const ROUNDS: usize = 3;
+const ROUND: usize = 15;
+/// Finished shapes tried per round to find the lightest that passes.
+const CUTS: usize = 6;
+
+/// Lightest shape within limits, or (without limits) the stiffest or best conducting one of a given size.
+fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate::design::Rules, cases: &[Case], prog: fem::Prog) -> Result<TopoResult> {
+    crate::gpu::set_mode(model.analysis.compute);
+    let ne = mesh.elems.len();
+    let space = Space::new(model, mesh, rules)?;
+    let design = designable(&space)?;
+    let mut phys = Physics::new(model, mesh, cases, &s.limits, &space.void)?;
+    let shape = Shape::new(mesh, &space, s.filter_radius_mm);
+    let lightest = s.limits.any();
+    phys.want_energy = !lightest;
+    let vf = s.volume_fraction.unwrap_or(if lightest { 0.5 } else { 0.4 });
+    let heat_only = model.analysis.kind == AnalysisType::SteadyThermal;
+
+    let (inside, outside) = start_density(&space, &design, vf, 0.0);
+    let mut x: Vec<f64> = (0..ne)
+        .map(|e| match &space.start {
+            _ if space.keep[e] => 1.0,
+            _ if space.void[e] => 0.0,
+            Some(m) if !m[e] => outside,
+            _ => inside,
+        })
+        .collect();
+    even_out(&mut x, &shape.free);
+    let elem_mass: Vec<f64> = (0..ne).map(|e| mesh.materials[mesh.elem_mat[e] as usize].density * (mesh.h * 1e-3).powi(3)).collect();
+    let full: f64 = design.iter().map(|&e| elem_mass[e]).sum::<f64>().max(1e-30);
+    let mut can_move = vec![false; ne];
+    design.iter().for_each(|&e| can_move[e] = true);
+
+    let n_checks = phys.items.iter().map(|i| i.check + 1).max().unwrap_or(0);
+    // what turns the optimiser's smooth estimate into the value that will be judged, per check
+    let mut fit = vec![1.0f64; n_checks];
+    let mut calibrated = false;
+    let iters = s.iterations.clamp(10, 300);
+    let total = iters + if lightest { ROUNDS * ROUND } else { 0 };
+    let (mut warm, mut history, mut first) = (Warm::default(), Vec::new(), None);
+    let mut mma = Mma::new(design.len(), 0.15);
+    let mut beta = 1.0;
+    let mut best: Option<(Vec<f64>, Finished, f64)> = None;
+    let mut it = 0;
+    'rounds: for round in 0..=if lightest { ROUNDS } else { 0 } {
+        let mut worst_used = vec![0.0f64; n_checks];
+        for k in 0..if round == 0 { iters } else { ROUND } {
+            // sharpen in steps; each one gets a fresh start of the asymptotes
+            let share = k as f64 / iters as f64;
+            let want = if round > 0 || share >= 0.85 { 16.0 } else if share >= 0.7 { 8.0 } else if share >= 0.55 { 4.0 } else if share >= 0.4 { 2.0 } else { 1.0 };
+            if want != beta {
+                beta = want;
+                mma = Mma::new(design.len(), if beta > 4.0 { 0.08 } else { 0.12 });
+            }
+            it += 1;
+            let (rho, slope) = shape.density(&x, beta);
+            let ev = phys.eval(&rho, &mut warm, prog)?;
+            let take = |v: &[f64]| -> Vec<f64> { design.iter().map(|&e| v[e]).collect() };
+            let volume = design.iter().map(|&e| rho[e]).sum::<f64>() / design.len() as f64;
+            let mass = (0..ne).filter(|&e| !space.void[e]).map(|e| elem_mass[e] * rho[e]).sum::<f64>();
+            let (df, g, dg, shown): (Vec<f64>, Vec<f64>, Vec<Vec<f64>>, f64) = if lightest {
+                if !calibrated {
+                    for c in 0..n_checks {
+                        let of = |f: &dyn Fn(&limits::Use) -> f64| phys.items.iter().zip(&ev.uses).filter(|(i, _)| i.check == c).map(|(_, u)| f(u)).fold(0.0, f64::max);
+                        let r = of(&|u| u.plain) / of(&|u| u.smooth).max(1e-300);
+                        fit[c] = if it == 1 { r } else { 0.5 * (fit[c] + r) };
+                    }
+                }
+                worst_used.iter_mut().for_each(|w| *w = 0.0);
+                for (i, u) in phys.items.iter().zip(&ev.uses) {
+                    worst_used[i.check] = worst_used[i.check].max(u.smooth);
+                }
+                let dm: Vec<f64> = elem_mass.iter().map(|m| 10.0 * m / full).collect();
+                let g = phys.items.iter().zip(&ev.uses).map(|(i, u)| fit[i.check] * u.smooth - 1.0).collect();
+                let dg = phys.items.iter().zip(&ev.uses).map(|(i, u)| take(&shape.back(&u.grad, &slope)).into_iter().map(|v| v * fit[i.check]).collect()).collect();
+                (take(&shape.back(&dm, &slope)), g, dg, mass)
+            } else {
+                let e0 = *first.get_or_insert(ev.energy.abs().max(1e-300));
+                let one = vec![1.0 / (design.len() as f64 * vf); ne];
+                let df = take(&shape.back(&ev.denergy, &slope)).into_iter().map(|v| 10.0 * v / e0).collect();
+                (df, vec![volume / vf - 1.0], vec![take(&shape.back(&one, &slope))], ev.energy)
+            };
+            history.push((it, shown, volume));
+            let xd = take(&x);
+            let new = mma.next(&xd, &vec![0.0; xd.len()], &vec![1.0; xd.len()], &df, &g, &dg);
+            let change = new.iter().zip(&xd).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            let over = g.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v));
+            prog.report(it as f64 / total as f64, &if lightest { format!("topology iteration {it}: {mass:.4} kg, limits used {:.0}%", (over + 1.0) * 100.0) } else { format!("topology iteration {it}/{iters}: {shown:.4e}, change {change:.3}") })?;
+            for (&e, v) in design.iter().zip(new) {
+                x[e] = v;
+            }
+            even_out(&mut x, &shape.free);
+            if beta >= 16.0 && round == 0 && change < 0.01 && over < 1e-3 {
+                break;
+            }
+        }
+        // The finished shape: elements above a cut, without loose bits. At one half it is the shape the
+        // optimiser meant; with limits, the highest cut (the lightest shape) that passes is looked for,
+        // so what is returned has been solved and judged as it is.
+        let (rho, _) = shape.density(&x, beta);
+        let t = shape.filtered(&x);
+        let mut cut_at = |cut: f64| -> Result<(bool, Finished, f64)> {
+            let mut r: Vec<f64> = (0..ne)
+                .map(|e| match (space.keep[e], space.void[e]) {
+                    (true, _) => 1.0,
+                    (_, true) => RHO_MIN,
+                    _ if t[e] >= cut => rho[e].max(SOLID),
+                    _ => rho[e].min(SOLID - 0.01),
+                })
+                .collect();
+            let held = space.held(mesh, &r, SOLID);
+            for e in 0..ne {
+                if r[e] >= SOLID && !held[e] && !space.keep[e] {
+                    r[e] = RHO_MIN;
+                }
+            }
+            let f = finish(model, mesh, &space, &r, cases, &s.limits, prog)?;
+            let mass = mass_of(mesh, &r);
+            let better = best.as_ref().is_none_or(|(_, b, m)| match (f.ok(), b.ok()) {
+                (true, true) => mass < *m,
+                (false, false) => f.worst() < b.worst(),
+                (ok, _) => ok,
+            });
+            let ok = f.ok();
+            if better {
+                best = Some((r, f.clone(), mass));
+            }
+            Ok((ok, f, mass))
+        };
+        prog.report(it as f64 / total as f64, "checking the finished shape")?;
+        let (ok, meant, _) = cut_at(0.5)?;
+        if !lightest {
+            break 'rounds;
+        }
+        let (mut pass, mut fail) = if ok { (0.5, 0.98) } else { (0.02, 0.5) };
+        let mut found = ok;
+        if !ok {
+            // more material than meant: does any of it help?
+            found = cut_at(pass)?.0;
+        }
+        if found {
+            for _ in 0..CUTS {
+                let c = 0.5 * (pass + fail);
+                if cut_at(c)?.0 { pass = c } else { fail = c }
+            }
+        }
+        if round == ROUNDS || meant.ok() && meant.worst() > 0.97 {
+            break 'rounds;
+        }
+        calibrated = true;
+        for c in 0..n_checks {
+            // half-way on a log scale: the two do not depend on each other smoothly
+            fit[c] *= match meant.used.get(c) {
+                Some(u) if u.is_finite() && worst_used[c] > 0.0 => (u / (worst_used[c] * fit[c])).clamp(0.25, 4.0).sqrt(),
+                // not solvable (fallen apart): ask for more material
+                _ => 1.2,
+            };
+        }
+    }
+    let Some((rho, f, _)) = best else { bail!("the optimiser returned no shape") };
+    let mut r = summarize(model, mesh, &space, rho, history, Some(f));
+    r.history_label = if lightest { "Mass [kg]" } else if heat_only { "Power × temperature rise [W·K]" } else { "Compliance [J]" }.into();
+    if !lightest {
+        let (a, b) = (r.history.first().map_or(0.0, |h| h.1), r.history.last().map_or(0.0, |h| h.1));
+        let (what, unit) = if heat_only { ("Power × temperature rise", "W·K") } else { ("Compliance", "J") };
+        r.results.quantity(&format!("{what}, first iteration"), a, unit);
+        r.results.quantity(&format!("{what}, final"), b, unit);
+    }
+    if model.loads.iter().any(|l| matches!(l.load, crate::model::Load::Convection { .. }) && l.load.applies_to(model.analysis.kind)) {
+        r.warnings.push("Only the original surfaces are cooled: new surfaces inside the shape are taken as uncooled, so the real part runs cooler.".into());
+    }
+    Ok(r)
+}
+
+/// Elements the optimiser may change.
+fn designable(space: &Space) -> Result<Vec<usize>> {
+    let v: Vec<usize> = (0..space.keep.len()).filter(|&e| !space.keep[e] && !space.void[e]).collect();
+    if v.is_empty() {
+        bail!("every element is under a load or support, makes heat, or is in a keep or keep-out region; nothing left to optimize");
+    }
+    Ok(v)
+}
+
+/// Per element, the elements within the filter radius and their weights.
+fn neighbours(mesh: &Mesh, radius_mm: Option<f64>) -> Vec<Vec<(u32, f64)>> {
+    let r = radius_mm.unwrap_or(1.6 * mesh.h).max(mesh.h * 1.01);
     let reach = (r / mesh.h).floor() as i64;
+    let ne = mesh.elems.len();
     let [nx, ny, _nz] = mesh.dims;
     let cid = |c: [i64; 3]| -> usize { (c[0] as usize) + nx * ((c[1] as usize) + ny * (c[2] as usize)) };
     let mut elem_of = vec![u32::MAX; mesh.dims.iter().product()];
     for (e, c) in mesh.elem_cell.iter().enumerate() {
         elem_of[cid([c[0] as i64, c[1] as i64, c[2] as i64])] = e as u32;
     }
-    let neigh: Vec<Vec<(u32, f64)>> = (0..ne)
+    (0..ne)
         .into_par_iter()
         .map(|e| {
             let c = mesh.elem_cell[e];
@@ -109,136 +577,7 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
             }
             v
         })
-        .collect();
-
-    let e0: Vec<f64> = mesh.elem_mat.iter().map(|&m| mesh.materials[m as usize].youngs_modulus_gpa * 1e9).collect();
-    let emin_ratio = 1e-9;
-    let rho_min = 1e-3;
-    let (inside, outside) = start_density(&space, &design, s.volume_fraction, rho_min);
-    let mut rho: Vec<f64> = (0..ne)
-        .map(|e| match &space.start {
-            _ if passive[e] => 1.0,
-            _ if space.void[e] => rho_min,
-            Some(m) if !m[e] => outside,
-            _ => inside,
-        })
-        .collect();
-    let free: Vec<Vec<u32>> = space.groups.iter().map(|g| g.iter().copied().filter(|&e| !passive[e as usize] && !space.void[e as usize]).collect::<Vec<u32>>()).filter(|g| !g.is_empty()).collect();
-    even_out(&mut rho, &free);
-    let mut history = Vec::new();
-    let mut last_u = vec![0.0; nn * 3];
-    let iters = s.iterations.clamp(5, 300);
-    for it in 1..=iters {
-        // stiffness for current densities
-        let mut k = NodeSparse::new(nn, &mesh.elems, 3);
-        k.hang = mesh.hang_ctx();
-        for (e, en) in mesh.elems.iter().enumerate() {
-            let ee = e0[e] * (emin_ratio + rho[e].powf(s.penal) * (1.0 - emin_ratio));
-            k.add_element(en, &units[mesh.elem_mat[e] as usize].k, ee * h);
-        }
-        let mut f = f_ext.clone();
-        k.apply_dirichlet(&fixed, &mut f);
-        let mut u: Vec<f64> = last_u.clone();
-        for (i, g) in fixed.iter().enumerate() {
-            if let Some(v) = g {
-                u[i] = *v;
-            }
-        }
-        let solver = Solver::new(&k)?;
-        solver.solve(&k, &f, &mut u, 1e-8, &prog.check_scalar())?;
-        // element strain energy for the unit modulus
-        let ce: Vec<f64> = mesh
-            .elems
-            .par_iter()
-            .enumerate()
-            .map(|(e, en)| {
-                let ku = &units[mesh.elem_mat[e] as usize].k;
-                let ue: Vec<f64> = (0..24).map(|i| u[en[i / 3] as usize * 3 + i % 3]).collect();
-                let mut s2 = 0.0;
-                for i in 0..24 {
-                    let mut row = 0.0;
-                    for j in 0..24 {
-                        row += ku[i * 24 + j] * ue[j];
-                    }
-                    s2 += ue[i] * row;
-                }
-                s2 * h
-            })
-            .collect();
-        let compliance: f64 = (0..ne).map(|e| e0[e] * (emin_ratio + rho[e].powf(s.penal) * (1.0 - emin_ratio)) * ce[e]).sum();
-        let dc: Vec<f64> = (0..ne).map(|e| -s.penal * rho[e].powf(s.penal - 1.0) * (1.0 - emin_ratio) * e0[e] * ce[e]).collect();
-        // sensitivity filter
-        let mut dcf: Vec<f64> = (0..ne)
-            .into_par_iter()
-            .map(|e| {
-                let (mut num, mut den) = (0.0, 0.0);
-                for &(o, w) in &neigh[e] {
-                    num += w * rho[o as usize] * dc[o as usize];
-                    den += w;
-                }
-                num / (rho[e].max(rho_min) * den.max(1e-30))
-            })
-            .collect();
-        even_out(&mut dcf, &free);
-        // optimality criteria with bisection on the volume multiplier
-        let target = s.volume_fraction * design.len() as f64;
-        let (mut l1, mut l2) = (1e-30f64, 1e30f64);
-        let mv = 0.2;
-        let mut new = rho.clone();
-        while (l2 - l1) / (l1 + l2) > 1e-6 {
-            let lm = (l1 * l2).sqrt();
-            for &e in &design {
-                let b = (-dcf[e] / lm).max(0.0).sqrt();
-                new[e] = (rho[e] * b).clamp((rho[e] - mv).max(rho_min), (rho[e] + mv).min(1.0));
-            }
-            let vol: f64 = design.iter().map(|&e| new[e]).sum();
-            if vol > target {
-                l1 = lm;
-            } else {
-                l2 = lm;
-            }
-        }
-        let change = design.iter().map(|&e| (new[e] - rho[e]).abs()).fold(0.0, f64::max);
-        rho = new;
-        last_u = u;
-        let vf = design.iter().map(|&e| rho[e]).sum::<f64>() / design.len() as f64;
-        history.push((it, compliance, vf));
-        prog.report(it as f64 / iters as f64, &format!("topology iteration {it}/{iters}: compliance {compliance:.4e} J, change {change:.3}"))?;
-        if it > 10 && change < 0.01 {
-            break;
-        }
-    }
-
-    // nodal density field + deformation of the final design for display
-    let mut acc = vec![0.0; nn];
-    let mut cnt = vec![0u32; nn];
-    for (e, en) in mesh.elems.iter().enumerate() {
-        for &n in en {
-            acc[n as usize] += rho[e];
-            cnt[n as usize] += 1;
-        }
-    }
-    let mut results = crate::results::Results::new(model.analysis.kind);
-    results.extra.insert(Field::Density, acc.iter().zip(&cnt).map(|(a, &c)| a / c.max(1) as f64).collect());
-    results.disp = Some((0..nn).map(|q| [last_u[q * 3] * 1e3, last_u[q * 3 + 1] * 1e3, last_u[q * 3 + 2] * 1e3]).collect());
-    let kept = rho.iter().filter(|r| **r >= 0.5).count();
-    let (c0, cf) = (history.first().map(|h| h.1).unwrap_or(0.0), history.last().map(|h| h.1).unwrap_or(0.0));
-    results.quantity("Kept material (ρ ≥ 0.5)", kept as f64 / ne as f64 * 100.0, "% of elements");
-    let vol = (mesh.h * 1e-3).powi(3);
-    let mass: f64 = (0..ne).filter(|&e| rho[e] >= 0.5).map(|e| mesh.materials[mesh.elem_mat[e] as usize].density * vol).sum();
-    let (regions, warnings, pieces, held) = space.judge(mesh, &rho, 0.5);
-    results.quantity("Mass of the kept shape", mass, "kg");
-    results.quantity("Connected pieces", pieces as f64, "");
-    results.quantity("Loads joined to a support", held as f64, "");
-    results.quantity("Regions not respected", regions.iter().filter(|r| !r.respected).count() as f64, "");
-    results.quantity("Compliance, first iteration", c0, "J");
-    results.quantity("Compliance, final", cf, "J");
-    results.info.nodes = nn;
-    results.info.elements = ne;
-    results.info.element_size_mm = mesh.h;
-    results.info.iterations = history.len();
-    results.info.solver = "SIMP topology optimization".into();
-    Ok(TopoResult { density: rho, history, kept_elements: kept, regions, warnings, results })
+        .collect()
 }
 
 /// Starting densities inside and outside the starting shape, averaging the volume fraction.

@@ -557,6 +557,17 @@ pub(super) struct OptUi {
     pub mirror: [(bool, f64); 3],
     /// Topology: faces with a solid layer behind them, and its depth [mm].
     pub keep_faces: Vec<String>,
+    /// Topology: weight and (on, °C) temperature of each load case that was changed.
+    pub cases: std::collections::BTreeMap<String, (f64, bool, f64)>,
+    /// Topology: look for the lightest shape within limits.
+    pub lightest: bool,
+    pub lim_stress: (bool, f64),
+    pub lim_safety: (bool, f64),
+    pub lim_away: Vec<String>,
+    pub lim_freq: (bool, f64),
+    pub lim_temp: (bool, f64),
+    /// Faces and largest movement [mm].
+    pub lim_move: Vec<(Vec<String>, f64)>,
     pub keep_depth: f64,
     pub conv_custom_h: bool,
     pub conv_base_h: f64,
@@ -588,6 +599,7 @@ pub(super) struct BodyDraft {
 #[derive(Clone, Debug)]
 pub(super) struct LoadDraft {
     pub id: u32,
+    pub case: String,
     pub kind: LoadKind,
     pub f: Forms,
     pub faces: Vec<String>,
@@ -755,7 +767,7 @@ impl SimApp {
             gizmo_drag: None,
             highlight_point: None,
             show_mcp: std::env::var_os("SIMCRAFT_OPEN_CONNECT").is_some(),
-            opt: OptUi { max_evals: 12, bayes: true, vf: 0.4, iters: 40, keep_depth: 3.0, conv_base_h: 4.0, conv_target_err: 1.0, objective: "mass".into(), ..Default::default() },
+            opt: OptUi { max_evals: 12, bayes: true, vf: 0.4, iters: 40, keep_depth: 3.0, lim_stress: (false, 100.0), lim_safety: (true, 2.0), lim_freq: (false, 100.0), lim_temp: (false, 80.0), conv_base_h: 4.0, conv_target_err: 1.0, objective: "mass".into(), ..Default::default() },
             path: PathUi { samples: 50, to: [100.0, 0.0, 0.0], ..Default::default() },
             planner: Planner { open: open_planner, ..Default::default() },
             drawer,
@@ -1213,6 +1225,7 @@ impl eframe::App for SimApp {
                 self.sel_load = None;
                 self.form = Form::Topology;
                 self.props_open = true;
+                self.opt.lightest = q["lightest"] == json!(true);
             }
             if let Some(t) = q["help"].as_str() {
                 self.open_help(t);

@@ -337,7 +337,14 @@ pub fn build_html(inp: &ReportInput) -> Result<String> {
         let _ = write!(h, "<h2>Study — {}</h2><p>{}</p>", esc(&st.kind.replace('_', " ")), esc(&st.message));
         if st.kind == "topology" {
             let comp: Vec<(f64, f64)> = st.history.iter().map(|(i, c, _)| (*i as f64, *c)).collect();
-            h += &svg_chart(&comp, "iteration", "compliance [J]", true);
+            h += &svg_chart(&comp, "iteration", if st.history_label.is_empty() { "Compliance [J]" } else { &st.history_label }, true);
+            if !st.limits.is_empty() {
+                h += "<h3>Limits (finished shape)</h3><table><tr><th>Limit</th><th>Value</th><th></th><th>Allowed</th><th>Met</th></tr>";
+                for l in &st.limits {
+                    let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td>{}</td><td class=\"n\">{} {}</td><td>{}</td></tr>", esc(&l.name), l.value.map(num).unwrap_or_else(|| "—".into()), if l.at_least { "≥" } else { "≤" }, num(l.limit), esc(&l.unit), if l.met { "yes" } else { "<span class=\"warn\">NO</span>" });
+                }
+                h += "</table>";
+            }
         } else if !st.runs.is_empty() {
             h += "<table><tr><th>#</th>";
             for p in &st.parameters {

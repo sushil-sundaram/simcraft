@@ -688,6 +688,14 @@ impl Load {
             _ => None,
         }
     }
+    /// Whether the load can belong to one load case. Supports, springs and masses are part of the
+    /// structure and act in every case.
+    pub fn can_have_case(&self) -> bool {
+        matches!(
+            self,
+            Load::Force { .. } | Load::Pressure { .. } | Load::Gravity { .. } | Load::RemoteForce { .. } | Load::Temperature { .. } | Load::HeatFlux { .. } | Load::Convection { .. } | Load::HeatGeneration { .. }
+        )
+    }
     pub fn is_structural(&self) -> bool {
         matches!(
             self,
@@ -829,6 +837,9 @@ impl Load {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LoadItem {
     pub id: u32,
+    /// Load case for topology optimisation (None: acts in every case). Ordinary solves apply all loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case: Option<String>,
     #[serde(flatten)]
     pub load: Load,
 }
@@ -1004,6 +1015,13 @@ pub fn preflight_check(model: &Model, mesh: Option<&crate::mesh::Mesh>, elem_siz
     let marks: Vec<&str> = model.bodies.iter().filter(|b| b.role.is_marker()).map(|b| b.name.as_str()).collect();
     if !marks.is_empty() {
         out.push(item("design_space", "Design space", format!("{} only shape a topology optimisation: an ordinary solve ignores them.", marks.join(", ")), PreflightStatus::Pass, "geometry"));
+    }
+
+    let mut cases: Vec<&str> = model.loads.iter().filter(|l| l.load.applies_to(model.analysis.kind)).filter_map(|l| l.case.as_deref()).collect();
+    cases.sort_unstable();
+    cases.dedup();
+    if cases.len() > 1 {
+        out.push(item("load_cases", "Load cases", format!("{} only separate loads for a topology optimisation: an ordinary solve applies all loads together.", cases.join(", ")), PreflightStatus::Warn, "setup"));
     }
 
     let mats = model.materials();

@@ -59,8 +59,8 @@ fn rayon_solvers_cancel_without_poison() {
         role: Role::Solid,
         clearance_mm: 0.0,
     });
-    m.loads.push(LoadItem { id: 1, load: Load::Temperature { faces: vec!["Plate.zmin".into()], value: 80.0 } });
-    m.loads.push(LoadItem { id: 2, load: Load::Radiation { faces: vec!["Plate.zmax".into()], emissivity: 0.9, ambient: 25.0, enclosure: true } });
+    m.loads.push(LoadItem { id: 1, case: None, load: Load::Temperature { faces: vec!["Plate.zmin".into()], value: 80.0 } });
+    m.loads.push(LoadItem { id: 2, case: None, load: Load::Radiation { faces: vec!["Plate.zmax".into()], emissivity: 0.9, ambient: 25.0, enclosure: true } });
     let me = mesh::build_for(&m, 2.0, 100_000).unwrap();
 
     // Cancel inside Radiation::new's rayon::par_iter loop without unwinding/panicking.

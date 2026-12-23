@@ -658,9 +658,39 @@ pub struct Factor {
     l: Vec<f64>,
 }
 
+/// Dot product in eight interleaved sums, which the compiler can vectorise. The AVX path does the same
+/// additions in the same order, so the result does not depend on the processor.
+#[inline]
+fn dot_fast(a: &[f64], b: &[f64]) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: the processor has AVX; the function uses no other requirement
+        return unsafe { dot_avx(a, b) };
+    }
+    dot_plain(a, b)
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn dot_avx(a: &[f64], b: &[f64]) -> f64 {
+    dot_plain(a, b)
+}
+#[inline(always)]
+fn dot_plain(a: &[f64], b: &[f64]) -> f64 {
+    let mut s = [0.0; 8];
+    let ((ca, ta), (cb, tb)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let tail: f64 = ta.iter().zip(tb).map(|(a, b)| a * b).sum();
+    for (x, y) in ca.iter().zip(cb) {
+        for k in 0..8 {
+            s[k] += x[k] * y[k];
+        }
+    }
+    s.iter().sum::<f64>() + tail
+}
+
 impl Factor {
     /// Number of stored entries the factor would need (None if over budget).
-    pub fn new(a: &NodeSparse, max_entries: usize) -> Option<Result<Factor>> {
+    /// `max_flops`: largest work Σ rowlen² worth doing.
+    pub fn new(a: &NodeSparse, max_entries: usize, max_flops: f64) -> Option<Result<Factor>> {
         let bs = a.bs;
         let nn = a.ptr.len() - 1;
         let nperm = rcm(&a.ptr, &a.adj);
@@ -687,7 +717,7 @@ impl Factor {
         }
         // estimated factorisation work Σ rowlen²; beyond the budget PCG is faster
         let flops: f64 = (0..n).map(|i| ((i - first[i] + 1) as f64).powi(2)).sum();
-        if flops > DIRECT_MAX_FLOPS {
+        if flops > max_flops {
             return None;
         }
         let mut l = vec![0.0; start[n]];
@@ -708,28 +738,64 @@ impl Factor {
                 }
             }
         }
-        // row-oriented envelope Cholesky
-        for i in 0..n {
-            let fi = first[i];
-            for j in fi..i {
-                let fj = first[j];
-                let k0 = fi.max(fj);
-                let ri = &l[start[i] + k0 - fi..start[i] + j - fi];
-                let rj = &l[start[j] + k0 - fj..start[j] + j - fj];
-                let s: f64 = ri.iter().zip(rj).map(|(a, b)| a * b).sum();
-                let ljj = l[start[j + 1] - 1];
-                let idx = start[i] + j - fi;
-                l[idx] = (l[idx] - s) / ljj;
+        // row-oriented envelope Cholesky, a block of rows at a time: up to the block every row depends
+        // on finished rows only, so the rows of a block run in parallel (same result on any number of cores)
+        const BLOCK: usize = 64;
+        const GROUP: usize = 4;
+        let mut b0 = 0;
+        while b0 < n {
+            let b1 = (b0 + BLOCK).min(n);
+            let (done, rest) = l.split_at_mut(start[b0]);
+            let mut rows: Vec<&mut [f64]> = Vec::with_capacity(b1 - b0);
+            let mut rest = &mut rest[..start[b1] - start[b0]];
+            for i in b0..b1 {
+                let (row, r) = rest.split_at_mut(start[i + 1] - start[i]);
+                rows.push(row);
+                rest = r;
             }
-            let row = &l[start[i]..start[i + 1] - 1];
-            let s: f64 = row.iter().map(|v| v * v).sum();
-            let d = l[start[i + 1] - 1] - s;
-            if d <= 0.0 || !d.is_finite() {
-                return Some(Err(anyhow::anyhow!(
-                    "stiffness matrix is singular: the model is under-constrained (add supports so it cannot move or rotate freely)"
-                )));
+            // a few rows at a time share each finished row while it is in the cache
+            let before = |(g, group): (usize, &mut [&mut [f64]])| {
+                let i0 = b0 + g * GROUP;
+                let lo = (0..group.len()).map(|q| first[i0 + q]).min().unwrap_or(b0);
+                for j in lo..b0 {
+                    let fj = first[j];
+                    let rj = &done[start[j]..start[j + 1]];
+                    for (q, row) in group.iter_mut().enumerate() {
+                        let fi = first[i0 + q];
+                        if j < fi {
+                            continue;
+                        }
+                        let k0 = fi.max(fj);
+                        let s = dot_fast(&row[k0 - fi..j - fi], &rj[k0 - fj..j - fj]);
+                        row[j - fi] = (row[j - fi] - s) / rj[j - fj];
+                    }
+                }
+            };
+            if start[b1] - start[b0] > 40 * BLOCK {
+                rows.par_chunks_mut(GROUP).enumerate().for_each(before);
+            } else {
+                rows.chunks_mut(GROUP).enumerate().for_each(before);
             }
-            l[start[i + 1] - 1] = d.sqrt();
+            for i in b0..b1 {
+                let fi = first[i];
+                let (above, row) = rows.split_at_mut(i - b0);
+                let row = &mut *row[0];
+                for j in fi.max(b0)..i {
+                    let fj = first[j];
+                    let k0 = fi.max(fj);
+                    let rj = &above[j - b0];
+                    let s = dot_fast(&row[k0 - fi..j - fi], &rj[k0 - fj..j - fj]);
+                    row[j - fi] = (row[j - fi] - s) / rj[j - fj];
+                }
+                let d = row[i - fi] - dot_fast(&row[..i - fi], &row[..i - fi]);
+                if d <= 0.0 || !d.is_finite() {
+                    return Some(Err(anyhow::anyhow!(
+                        "stiffness matrix is singular: the model is under-constrained (add supports so it cannot move or rotate freely)"
+                    )));
+                }
+                row[i - fi] = d.sqrt();
+            }
+            b0 = b1;
         }
         let perm: Vec<usize> = (0..n).map(|i| nperm[i / bs] * bs + i % bs).collect();
         Some(Ok(Factor { bs, perm, first, start, l }))
@@ -742,7 +808,7 @@ impl Factor {
         for i in 0..n {
             let fi = self.first[i];
             let row = &self.l[self.start[i]..self.start[i + 1] - 1];
-            let s: f64 = row.iter().zip(&y[fi..i]).map(|(a, b)| a * b).sum();
+            let s = dot_fast(row, &y[fi..i]);
             y[i] = (y[i] - s) / self.l[self.start[i + 1] - 1];
         }
         for i in (0..n).rev() {
@@ -781,7 +847,22 @@ pub enum Solver {
 /// Smallest system (unknowns) sent to the GPU in Auto mode; below this the CPU is faster.
 pub const GPU_AUTO_MIN: usize = 50_000;
 
+/// Factorisation work that still pays off when one matrix serves many right-hand sides and has parts
+/// of next to no stiffness, on which the iterative solvers converge slowly.
+pub const DIRECT_MAX_FLOPS_MANY: f64 = 6.0e11;
+
 impl Solver {
+    /// For a matrix with many right-hand sides: factorise if at all reasonable.
+    pub fn for_many(a: &NodeSparse) -> Result<Solver> {
+        if a.hang.is_none()
+            && crate::gpu::mode() != crate::gpu::ComputeMode::Gpu
+            && std::env::var("SIMCRAFT_ITERATIVE").is_err()
+            && let Some(f) = Factor::new(a, DIRECT_MAX, DIRECT_MAX_FLOPS_MANY)
+        {
+            return Ok(Solver::Direct(f?));
+        }
+        Solver::new(a)
+    }
     pub fn new(a: &NodeSparse) -> Result<Solver> {
         if let Some(h) = &a.hang {
             let mut ac = if a.condensed { a.clone() } else { h.condense(a) };
@@ -811,7 +892,7 @@ impl Solver {
         if std::env::var("SIMCRAFT_ITERATIVE").is_ok() {
             return Ok(Solver::Iterative);
         }
-        match Factor::new(a, DIRECT_MAX) {
+        match Factor::new(a, DIRECT_MAX, DIRECT_MAX_FLOPS) {
             Some(f) => Ok(Solver::Direct(f?)),
             None => {
                 if mode == ComputeMode::Auto && a.n() >= GPU_AUTO_MIN
@@ -867,6 +948,60 @@ impl Solver {
                     Ok(pcg(a, b, x, tol, 30_000, progress)?.iterations)
                 }
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bar of cubes with a stiffness-like matrix (diagonally dominant, 3 unknowns per node).
+    fn bar(nx: usize, ny: usize, nz: usize) -> NodeSparse {
+        let id = |i: usize, j: usize, k: usize| (i + (nx + 1) * (j + (ny + 1) * k)) as u32;
+        let mut elems = vec![];
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    elems.push(crate::mesh::CORNER.map(|c| id(i + c[0], j + c[1], k + c[2])));
+                }
+            }
+        }
+        let mut a = NodeSparse::new((nx + 1) * (ny + 1) * (nz + 1), &elems, 3);
+        let ke = crate::fem::hex_elastic_unit(0.3).k;
+        for (e, en) in elems.iter().enumerate() {
+            a.add_element(en, &ke, if e % 3 == 0 { 1e-9 } else { 1.0 });
+        }
+        for i in 0..a.n() {
+            a.add_diag(i, 1e-3);
+        }
+        a
+    }
+
+    #[test]
+    fn factorisation_solves_bars_of_any_shape() {
+        for (x, y, z) in [(1, 1, 1), (40, 1, 1), (12, 7, 5), (20, 9, 9)] {
+            let a = bar(x, y, z);
+            let b: Vec<f64> = (0..a.n()).map(|i| ((i * 37) % 11) as f64 - 5.0).collect();
+            let u = Factor::new(&a, usize::MAX, f64::INFINITY).unwrap().unwrap().solve(&b);
+            let mut r = vec![0.0; a.n()];
+            a.matvec(&u, &mut r);
+            let e = r.iter().zip(&b).map(|(r, b)| (r - b).abs()).fold(0.0, f64::max);
+            assert!(e < 1e-8, "{x}×{y}×{z}: residual {e}");
+        }
+    }
+
+    #[test]
+    #[ignore = "timing only"]
+    fn factorisation_speed() {
+        for (x, y, z) in [(30, 10, 20), (32, 16, 24)] {
+            let a = bar(x, y, z);
+            let t = std::time::Instant::now();
+            let f = Factor::new(&a, usize::MAX, f64::INFINITY).unwrap().unwrap();
+            eprintln!("{} unknowns, {} entries: factor {:?}", a.n(), f.l.len(), t.elapsed());
+            let t = std::time::Instant::now();
+            f.solve(&vec![1.0; a.n()]);
+            eprintln!("  solve {:?}", t.elapsed());
         }
     }
 }

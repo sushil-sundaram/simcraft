@@ -61,7 +61,7 @@ Turns "find the stiffest shape" into checked, buildable outcomes that a script c
 |---|---|---|
 | P3.1 | Batch runs without the GUI: `simcraft run`, face selectors, checks, exit codes, input fingerprints, seed, memory estimate (`tests/batch.rs`; design in `docs/superpowers/specs/2026-12-23-batch-run-design.md`) | done |
 | P3.2 | Design space: keep and keep-out bodies with clearance, solid layers behind faces, starting shape, symmetry, `examples/gen_design.yaml` (`tests/design_space.rs`; design in `docs/superpowers/specs/2026-12-23-design-space-design.md`). robot-studio does not write the case from its contract yet | done |
-| P3.3 | Several weighted load cases; stress, displacement and first-mode limits; heat | planned |
+| P3.3 | Several weighted load cases; lightest shape within stress, displacement, first-mode and temperature limits, judged on the finished shape; heat paths and thermal stress; `examples/gen_limits.yaml` (`tests/topology_limits.rs`; design in `docs/superpowers/specs/2026-12-23-load-cases-limits-design.md`). New inner surfaces are not cooled | done |
 | P3.4 | Manufacturing limits: member size, overhang, milling / extrusion direction, sheet | planned |
 | P3.5 | Smooth watertight result and STEP export; automatic re-check of each outcome | planned |
 | P3.6 | Optimise a FreeCAD part's own parameters through a rebuild callback | planned |

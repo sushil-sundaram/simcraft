@@ -1,0 +1,26 @@
+# Lightest bracket that survives two situations: an ordinary `simcraft run` case.
+#   simcraft run gen_limits.yaml --out out
+# No size is asked for. The limits are checked on the finished shape, and an unmet one fails the case.
+id: lever_bracket_limits
+title: Lightest lever bracket for pulling the lever and for a knock from the side
+solve: false                      # only the optimisation below is wanted
+steps:
+  - {op: add_box, name: Space, min: [0, 0, 0], size: [80, 40, 60], material: Aluminum 6061-T6, role: design}
+  - {op: add_cylinder, name: Boss, base: [68, 0, 48], axis: y, radius: 10, height: 40, role: keep}
+  - {op: add_cylinder, name: Pivot, base: [68, 0, 48], axis: y, radius: 5, height: 40, operation: subtract}
+  - {op: add_box, name: Thermoblock, min: [30, -10, -10], size: [60, 60, 34], role: keep_out, clearance_mm: 2}
+  - {op: set_mesh, element_size_mm: 3}
+  - {op: add_fixed_support, faces: [Space.xmin]}
+  # loads with the same case act together; a load without a case acts in every one
+  - {op: add_force, faces: [Pivot.side], vector: [0, 0, -1500], case: pull}
+  - {op: add_force, faces: [Pivot.side], vector: [0, 400, 0], case: knock}
+post:
+  - op: topology_optimize
+    limits:
+      safety_factor: 3
+      stress_away_from: [Space.xmin]   # the clamped edge is a modelling corner
+      displacement: [{faces: [Pivot.side], max_mm: 0.2}]
+      frequency_hz: 800
+checks:
+  - {name: one piece, quantity: Connected pieces, op: "<=", value: 1}
+render: [density]

@@ -252,6 +252,9 @@ impl SimApp {
                                 self.run("remove_load", json!({"id": l.id}));
                             }
                             ui.label(RichText::new(format!("#{}", l.id)).small().color(p.weak));
+                            if let Some(c) = &l.case {
+                                ui.label(RichText::new(c).small().color(p.accent)).on_hover_text("Load case");
+                            }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let picked = self.sel_load == Some(l.id);
                                 let txt = if picked { RichText::new(l.load.label()).strong().color(p.accent) } else { RichText::new(l.load.label()) };

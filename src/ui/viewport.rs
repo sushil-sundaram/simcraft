@@ -26,7 +26,7 @@ impl SimApp {
                 match res {
                     Ok(m) if !cancelled => {
                         let mut s = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if s.mesh_key() == finished.key {
+                        if s.mesh_key() == finished.key && !s.mesh_valid() {
                             let _ = s.install_mesh(m, finished.key.0, (finished.key.1, finished.key.2));
                             self.mesh_err = None;
                         }
@@ -72,7 +72,9 @@ impl SimApp {
                 }
             }
             let mesh = if s.model.bodies.is_empty() { None } else { s.mesh.clone() };
-            (mesh, s.model.clone(), s.results.clone(), s.display.clone(), s.revision, s.view_request.take(), s.results_stale)
+            // never draw results of another mesh
+            let results = s.results.clone().filter(|r| r.node_len().is_none_or(|n| mesh.as_ref().is_none_or(|m| m.nodes.len() == n)));
+            (mesh, s.model.clone(), results, s.display.clone(), s.revision, s.view_request.take(), s.results_stale)
         };
         if self.mesh_job.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));

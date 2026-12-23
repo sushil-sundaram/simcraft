@@ -285,7 +285,7 @@ impl VectorMg {
             ncell = nc2;
         }
         let last = levels.pop().unwrap();
-        let coarse = match Factor::new(&last.a, crate::sparse::DIRECT_MAX) {
+        let coarse = match Factor::new(&last.a, crate::sparse::DIRECT_MAX, crate::sparse::DIRECT_MAX_FLOPS) {
             Some(f) => f?,
             None => bail!("multigrid: coarsest level too large for the direct solver"),
         };
@@ -421,7 +421,7 @@ mod tests {
             let mg = VectorMg::new(&a, &nodes, [0.0; 3], 1.0, mask).unwrap();
             let mut x = vec![0.0; b.len()];
             let its = mg.pcg(&b, &mut x, 1e-10, 200).unwrap();
-            let exact = Factor::new(&a, usize::MAX).unwrap().unwrap().solve(&b);
+            let exact = Factor::new(&a, usize::MAX, crate::sparse::DIRECT_MAX_FLOPS).unwrap().unwrap().solve(&b);
             let err = x.iter().zip(&exact).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
             let scale = exact.iter().map(|v| v.abs()).fold(0.0, f64::max);
             println!("bs {bs}: {} levels, {its} iterations, max error {:.2e}", mg.num_levels(), err / scale);

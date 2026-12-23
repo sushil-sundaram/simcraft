@@ -834,7 +834,7 @@ impl<'a> ElasticMg<'a> {
                 last.vals[base + c * stride + c] += 1e-8 * d.abs();
             }
         }
-        let coarse = match Factor::new(&last, usize::MAX) {
+        let coarse = match Factor::new(&last, usize::MAX, crate::sparse::DIRECT_MAX_FLOPS) {
             Some(f) => f?,
             None => bail!("multigrid: coarsest level too large"),
         };

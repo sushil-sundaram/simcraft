@@ -11,7 +11,7 @@ use eframe::egui::{self, RichText};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-fn load_to_draft(id: u32, load: &Load) -> LoadDraft {
+fn load_to_draft(id: u32, case: &str, load: &Load) -> LoadDraft {
     let mut f = Forms::default();
     let mut faces = load.faces().to_vec();
     let mut body = String::new();
@@ -183,7 +183,7 @@ fn load_to_draft(id: u32, load: &Load) -> LoadDraft {
         }
     };
     faces.shrink_to_fit();
-    LoadDraft { id, kind, f, faces, body }
+    LoadDraft { id, case: case.into(), kind, f, faces, body }
 }
 
 fn load_from_draft(k: LoadKind, f: &Forms, faces: Vec<String>, body: &str, is_cht: bool) -> Load {
@@ -723,7 +723,7 @@ impl SimApp {
                 self.sel_load = None;
                 return;
             };
-            (format!("l:{id}"), EditTarget::Load(Box::new(load_to_draft(id, &l.load))))
+            (format!("l:{id}"), EditTarget::Load(Box::new(load_to_draft(id, l.case.as_deref().unwrap_or(""), &l.load))))
         };
 
         if !matches!(&self.edit_target, Some((k, _)) if *k == key) {
@@ -1000,7 +1000,14 @@ impl SimApp {
                     }
                     ui.separator();
                     load_definition_ui(ui, &p, units, &self.core, ld.kind, &mut ld.f, "el");
-                    let differs = ld.faces != orig.faces || ld.body != orig.body || ld.f != orig.f;
+                    if model.loads.iter().any(|l| l.id == ld.id && l.load.can_have_case()) {
+                        ui.horizontal(|ui| {
+                            ui.label("Load case");
+                            ui.add(egui::TextEdit::singleline(&mut ld.case).desired_width(140.0).hint_text("every case"))
+                                .on_hover_text("For topology optimization: loads with the same case act together, loads without one act in every case. An ordinary solve applies all loads.");
+                        });
+                    }
+                    let differs = ld.case.trim() != orig.case || ld.faces != orig.faces || ld.body != orig.body || ld.f != orig.f;
                     let valid = (!ld.kind.needs_faces() || !ld.faces.is_empty()) && (!ld.kind.needs_body() || !ld.body.is_empty());
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -1110,6 +1117,10 @@ impl SimApp {
                 if k != "kind" && old_v.get(k) != Some(val) {
                     a[k] = val.clone();
                 }
+            }
+            let old_case = model.loads.iter().find(|l| l.id == ld.id).and_then(|l| l.case.clone()).unwrap_or_default();
+            if ld.case.trim() != old_case {
+                a["case"] = json!(ld.case.trim());
             }
             if self.run("edit_load", a) {
                 self.edit_target = None;

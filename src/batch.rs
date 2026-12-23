@@ -367,6 +367,27 @@ impl Runner<'_> {
                 args.insert(k.into(), json!(names));
             }
         }
+        // faces inside the limits of an optimisation
+        if let Some(limits) = args.get_mut("limits") {
+            let mut lists: Vec<&mut Value> = vec![];
+            if let Some(l) = limits.as_object_mut() {
+                for (k, v) in l.iter_mut() {
+                    match (k.as_str(), v) {
+                        ("stress_away_from", v) => lists.push(v),
+                        ("displacement", Value::Array(d)) => lists.extend(d.iter_mut().filter_map(|x| x.get_mut("faces"))),
+                        _ => {}
+                    }
+                }
+            }
+            for v in lists {
+                if let Value::Array(list) = v
+                    && list.iter().any(|f| !f.is_string())
+                {
+                    let mesh = lock(&self.core).ensure_mesh()?;
+                    *v = json!(resolve_faces(list, &mesh.patches)?);
+                }
+            }
+        }
         let out = self.core.call(op, &Value::Object(args))?;
         // project files may ask for the GPU
         self.set_compute();
@@ -610,6 +631,10 @@ fn execute(case: &Case, r: &mut Runner, result: &mut Value) -> Result<bool> {
         r.warnings.push(w.to_string());
     }
     for (s, v) in case.post.iter().zip(&post).filter(|(s, _)| s.op == "topology_optimize") {
+        // limits of the optimisation are checks as well: an unmet one fails the case
+        for l in v["limits"].as_array().into_iter().flatten() {
+            checks.push(json!({"name": format!("limit: {}", l["name"].as_str().unwrap_or("")), "op": if l["at_least"] == json!(true) { ">=" } else { "<=" }, "limit": l["limit"], "limit_source": "topology_optimize", "at_mm": null, "field": l["name"], "stat": "value", "value": l["value"], "pass": l["met"]}));
+        }
         r.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).map(|w| format!("{}: {w}", s.op)));
     }
     for v in post.iter_mut().chain([&mut solved]) {
@@ -746,7 +771,7 @@ pub fn estimate(opts: &Options) -> Result<Value> {
     }
     let (mut ram, vram) = memory_need(&s.model, &mesh, opts.gpu, refine);
     if has("topology_optimize") {
-        ram = ram.max(5.5e3 * mesh.nodes.len() as f64 / 1e9 + 0.1); // always assembles the matrix
+        ram = ram.max(9e3 * mesh.nodes.len() as f64 / 1e9 + 0.1); // always assembles the matrix
     }
     // meshing has just happened in this process: never report less
     ram = ram.max(peak_memory_gb().unwrap_or(0.0));
