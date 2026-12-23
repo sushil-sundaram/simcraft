@@ -560,12 +560,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
     }
     // a non-finite field means a degenerate model (zero stiffness, extreme properties, unstable
     // explicit run): report it instead of showing garbage
-    let bad = |v: &[f64]| v.iter().any(|x| !x.is_finite());
-    let nonfinite = res.disp.as_ref().is_some_and(|d| d.iter().any(|p| !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite())))
-        || res.temp.as_ref().is_some_and(|t| bad(t))
-        || res.vm.as_ref().is_some_and(|t| bad(t))
-        || res.extra.values().any(|v| bad(v));
-    if nonfinite {
+    if !res.is_finite() {
         bail!("the solution is not finite (NaN or infinity): check for parts without material stiffness or conductivity, extreme property values, or loads on a part that is not connected to any support");
     }
     if let Some(w) = crate::gpu::take_fallback() {
@@ -2161,7 +2156,7 @@ pub fn structural_post_ex(model: &Model, mesh: &Mesh, u: &[f64], temps: Option<&
             (mx, mn)
         })
         .collect();
-    let safety: Vec<f64> = vm.iter().zip(&yld).map(|(v, y)| if *v > 1e-12 { (y / v).min(15.0) } else { 15.0 }).collect();
+    let safety: Vec<f64> = vm.iter().zip(&yld).map(|(v, y)| crate::results::safety_factor(*v, *y)).collect();
 
     // reactions per support: each constrained dof belongs to the support that fixed it
     for (id, label, _) in support_nodes {

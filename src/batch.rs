@@ -351,6 +351,9 @@ impl Runner<'_> {
             let name = text(&args, key).unwrap_or_else(|| format!("{}{default}", self.id));
             let p = self.output(&name)?;
             args.insert(key.to_string(), json!(p.to_string_lossy()));
+            if op == "topology_optimize" && args.get("step").and_then(|v| v.as_bool()) == Some(true) {
+                self.output(&std::path::Path::new(&name).with_extension("step").to_string_lossy())?;
+            }
         }
         if SEEDED.contains(&op) && !args.contains_key("seed") {
             args.insert("seed".into(), json!(self.seed));
@@ -596,6 +599,8 @@ fn run_inner(opts: &Options, result: &mut Value) -> Result<bool> {
     // on an error too: what was read and warned about so far
     result["inputs"] = json!(r.inputs);
     result["warnings"] = json!(r.warnings);
+    // a STEP solid that could not be written is reported, not listed
+    r.files.retain(|f| !f.ends_with("-topology.step") || r.opts.out.join(f).exists());
     result["files"] = json!(r.files);
     done
 }

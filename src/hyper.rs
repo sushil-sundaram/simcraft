@@ -681,7 +681,7 @@ pub fn solve(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog, res: &mut Resu
             lim[nd as usize] = lim[nd as usize].min(ys);
         }
     }
-    res.safety = Some(vm.iter().zip(&lim).map(|(v, y)| if *v > 1e-12 { (y / v).min(15.0) } else { 15.0 }).collect());
+    res.safety = Some(vm.iter().zip(&lim).map(|(v, y)| crate::results::safety_factor(*v, *y)).collect());
     res.s1 = Some(pr.iter().map(|p| p.0).collect());
     res.s3 = Some(pr.iter().map(|p| p.1).collect());
     res.vm = Some(vm);

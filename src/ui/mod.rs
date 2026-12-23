@@ -579,6 +579,8 @@ pub(super) struct OptUi {
     pub line_axis: usize,
     pub sheet_t: f64,
     pub keep_depth: f64,
+    /// Topology: also write a STEP solid.
+    pub step: bool,
     pub conv_custom_h: bool,
     pub conv_base_h: f64,
     pub conv_target_err: f64,

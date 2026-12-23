@@ -318,6 +318,17 @@ pub struct Results {
     pub frame_label: String,
 }
 
+/// Strength over stress, at most 15. A stress that is not a number stays one: it must never read as safe.
+pub fn safety_factor(stress: f64, strength: f64) -> f64 {
+    if stress.is_nan() || strength.is_nan() {
+        f64::NAN
+    } else if stress > 1e-12 {
+        (strength / stress).min(15.0)
+    } else {
+        15.0
+    }
+}
+
 pub fn mag(v: &V3) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
@@ -354,6 +365,18 @@ impl Results {
 
     pub fn quantity(&mut self, name: &str, value: f64, unit: &str) {
         self.quantities.push(Quantity { name: name.into(), value: float(value), unit: unit.into() });
+    }
+
+    /// Whether every field, mode and time step holds finite numbers only.
+    pub fn is_finite(&self) -> bool {
+        let ok = |v: &[f64]| v.iter().all(|x| x.is_finite());
+        let ok3 = |v: &[V3]| v.iter().flatten().all(|x| x.is_finite());
+        [&self.vm, &self.s1, &self.s3, &self.safety, &self.temp].into_iter().flatten().all(|v| ok(v))
+            && [&self.disp, &self.flux].into_iter().flatten().all(|v| ok3(v))
+            && self.stress.iter().flatten().flatten().all(|x| x.is_finite())
+            && self.extra.values().all(|v| ok(v))
+            && self.modes.iter().all(|m| m.frequency_hz.is_finite() && ok3(&m.shape))
+            && self.frames.iter().all(|f| f.disp.iter().all(|v| ok3(v)) && f.temp.iter().all(|v| ok(v)) && f.fields.values().all(|v| ok(v)))
     }
 
     /// Number of selectable "steps": modes, time frames, or 1.
@@ -645,4 +668,22 @@ pub fn float(x: f64) -> f64 {
     let d = 6 - x.abs().log10().ceil() as i32;
     let p = 10f64.powi(d);
     (x * p).round() / p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_stress_is_never_safe() {
+        assert_eq!(safety_factor(0.0, 200.0), 15.0);
+        assert_eq!(safety_factor(100.0, 200.0), 2.0);
+        assert_eq!(safety_factor(f64::INFINITY, 200.0), 0.0);
+        assert!(safety_factor(f64::NAN, 200.0).is_nan());
+        let mut r = Results::new(AnalysisType::TransientStructural);
+        r.vm = Some(vec![1.0]);
+        assert!(r.is_finite());
+        r.frames.push(TimeFrame { time: 0.0, temp: None, disp: None, fields: [(Field::VonMises, vec![f64::NAN])].into_iter().collect() });
+        assert!(!r.is_finite());
+    }
 }

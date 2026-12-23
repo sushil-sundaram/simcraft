@@ -102,6 +102,9 @@ pub struct Study {
     /// Topology optimization: exported shape.
     #[serde(default)]
     pub stl_path: Option<String>,
+    /// The finished shape as a CAD solid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_path: Option<String>,
     /// Topology optimization: (iteration, `history_label`, volume fraction).
     #[serde(default)]
     pub history: Vec<(usize, f64, f64)>,

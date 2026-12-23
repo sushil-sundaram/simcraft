@@ -1266,6 +1266,7 @@ impl SimApp {
                 if !ready {
                     ui.label(RichText::new("Set at least one limit.").small().color(p.warn));
                 }
+                ui.checkbox(&mut self.opt.step, "Also write a CAD solid (STEP)").on_hover_text("A solid for FreeCAD and other CAD programs, next to the STL. Original flat faces and whole holes stay exact; extruded and sheet shapes get outlines of lines and arcs. The file is read back and solved again.");
                 if ui.add_enabled(!busy && ready, primary(&p, "Run topology")).clicked() {
                     let mirror: Vec<_> = (0..3).filter(|&k| self.opt.mirror[k].0).map(|k| json!({"axis": (["x", "y", "z"][k]), "at": self.opt.mirror[k].1})).collect();
                     let cases: Vec<Value> = self
@@ -1288,6 +1289,9 @@ impl SimApp {
                     }
                     if making.as_object().is_some_and(|m| !m.is_empty()) {
                         args["manufacturing"] = making;
+                    }
+                    if self.opt.step {
+                        args["step"] = json!(true);
                     }
                     if !self.opt.keep_faces.is_empty() {
                         args["keep_faces"] = json!(self.opt.keep_faces);
