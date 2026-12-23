@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 const C0: f64 = 299_792_458.0;
 const EPS0: f64 = 8.854_187_817e-12;
 const MU0: f64 = 1.256_637_062_12e-6;
-const NPML: usize = 10;
+pub(crate) const NPML: usize = 10;
 const RAMP_PERIODS: usize = 8;
 const BLOCK_PERIODS: usize = 4;
 const TOL: f64 = 0.005;
@@ -1116,7 +1116,7 @@ pub fn microwave_heating(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Resul
             spread = spread.max(hi - lo);
         }
         res.quantity("Temperature spread", spread, "K");
-        let watery = mesh.materials.iter().any(|m| m.relative_permittivity > 20.0 && m.loss_tangent > 0.0);
+        let watery = mesh.used_materials().any(|m| m.relative_permittivity > 20.0 && m.loss_tangent > 0.0);
         let tmax = t.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         if watery && tmax > 100.0 {
             res.warnings.push(format!(

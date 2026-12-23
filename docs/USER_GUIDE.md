@@ -50,6 +50,7 @@ Command-line options:
 | `simcraft model.simcraft` | Open the app with a project |
 | `simcraft mcp [--workspace DIR]` | Run the MCP server for AI agents (see §13) |
 | `simcraft serve [--port N] [--workspace DIR]` | Headless server for Python scripts (no window) |
+| `simcraft run CASE --out DIR` | Solve a case file without a window, with pass/fail checks (§13) |
 | `simcraft schema` | Print every tool with its JSON schema |
 | `SIMCRAFT_GPU=discrete simcraft` | Let the window itself render on the discrete GPU (normally it stays on the integrated GPU) |
 | `SIMCRAFT_PORT=…` | Change the local port used between the app and the MCP server (default 47800) |
@@ -1052,6 +1053,58 @@ with pysimcraft.connect() as sim:      # the open window, or a headless `simcraf
 Every tool is a method (`help(sim.add_force)` lists its arguments); errors raise `SimCraftError`. See
 `python/examples/`. `simcraft schema` prints all tool definitions.
 
+### Batch runs (`simcraft run`)
+
+`simcraft run case.json --out results` solves one case file without a window or a server and writes
+`results/result.json`. Use it in scripts and in checks that must be repeatable.
+
+```json
+{
+  "id": "bracket_pull",
+  "title": "Bracket: 50 N pull",
+  "steps": [
+    {"op": "import_step", "path": "cad/bracket.step", "name": "Bracket", "material": "Aluminum 6061-T6"},
+    {"op": "set_mesh", "element_size_mm": 1.5},
+    {"op": "add_fixed_support", "faces": [{"body": "Bracket", "normal": [0, 0, -1]}]},
+    {"op": "add_force", "faces": [{"body": "Bracket", "facing": [80, 0, 30]}], "vector": [0, 0, -50]}
+  ],
+  "checks": [
+    {"name": "safety factor", "field": "safety_factor", "stat": "min", "op": ">=", "value": 2},
+    {"name": "tip deflection", "field": "total_deformation", "stat": "max", "op": "<=", "value": 0.5}
+  ],
+  "render": ["von_mises"]
+}
+```
+
+The same case can be written in YAML (`.yaml`, `.yml`).
+
+- **steps** are SimCraft tools in order (`op` = the tool's name, `simcraft schema` lists them with
+  their arguments). The model is solved after the last step unless `"solve": false`. **post** holds
+  steps to run after the solve, e.g. `fatigue_life`, `mesh_convergence`, `topology_optimize`.
+- **Face selectors** can replace face names in `faces` and `to_faces`, so a case survives a CAD rebuild
+  that renumbers faces: `body`, `normal` and `centroid` (`null` = any; `tol` in mm, default 0.5),
+  `min_area` (mm²), `facing` / `away_from` (a point the outward normal points to / away from) and
+  `exclude` (a list of selectors). A selector that matches nothing stops the run.
+- **checks** compare a result with a number: `field` + `stat` (`min` / `max`, optionally only in one
+  `material`), a `quantity` by name, or `convergence` (error % of a `mesh_convergence` response).
+  `excitation_hz` checks that natural frequencies stay 20 % away from the given frequencies. A check
+  that cannot be evaluated fails.
+- **Exit code**: 0 = every check passes, 1 = a check fails, 2 = the run could not complete (bad case,
+  missing file, no convergence). `result.json` is then marked `"status": "error"`; a result of an earlier
+  run is never left behind.
+- **Files**: paths a case reads are relative to `--root` (default: the current directory), files it
+  writes go to `--out`.
+- **Is a result out of date?** `inputs` lists the SHA-256 of the case and every file it read, and
+  `simcraft` the version and git commit of the solver. `run` holds what changes from run to run (time,
+  duration, peak memory).
+- **seed** (default 0) picks the sampled designs of parameter studies and optimisations.
+- **CPU only** unless you add `--gpu`.
+- **Memory**: `simcraft run case.json --estimate` builds the mesh and prints an upper estimate of the
+  RAM and GPU memory without solving; with `--gpu`, `gpu_need` is a size like `"2G"`.
+
+The case format is the one robot-studio's `run_fea.py` uses. Its `value_from`, `excitation_from` and
+physics tags must be replaced by numbers first.
+
 Example prompts:
 
 - *"In SimCraft, model a 150 × 30 × 8 mm aluminium bracket with two 6 mm holes, fix the left end, load
@@ -1159,8 +1212,9 @@ mesh too, and check its licence terms before publishing comparisons.
 - KiCad boards: copper is homogenised per cell for heat conduction; `pcb_dc` solves DC current per
   net separately (no AC / skin effect). Warpage from copper/FR-4 expansion mismatch and component 3D
   models are not imported (components are boxes).
-- Full-wave EM: one frequency at a time; far fields are free-space (no ground plane); no
-  S-parameters, sub-cell thin wires or PCB traces in the FDTD grid; μr = 1.
+- Full-wave EM solves one frequency per run with free-space far fields; use Broadband EM for a whole
+  band, S-parameters and a ground plane. Neither has sub-cell thin wires or the traces of an imported
+  KiCad board in the FDTD grid; μr = 1.
 - Radiation is grey and diffuse (no wavelength-dependent or specular surfaces, no participating
   media); temperature tables cover conductivity and specific heat (not density, expansion or E).
 - Large deflection: no arc-length method yet (load control stops at a limit point or snap-through),

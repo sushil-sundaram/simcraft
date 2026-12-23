@@ -26,6 +26,8 @@ the local-AI Planner and MCP setup.
 - **MCP server**: Claude Code, Antigravity and other agents can build, solve and inspect models live
   (token-protected local bridge).
 - **Python**: `pysimcraft` (stdlib only) and `simcraft serve` for headless batch scripting.
+- **Batch runs**: `simcraft run case.json --out DIR` solves a case file (JSON or YAML) without a window,
+  checks limits, and records the solver commit and the SHA-256 of every input; exit code 0 / 1 / 2.
 - **HTML reports** with rendered views, pass/fail checks, study tables and charts.
 
 ## PCB thermal (KiCad)
@@ -169,7 +171,8 @@ plots and convergence order. `--quick` (39 cases) gates every CI run; `--templat
 - Magnetostatics uses nodal elements: very high permeability contrasts (iron cores) are approximate.
 - CFD is steady and incompressible with laminar or LVEL turbulence (the solver reports when the flow
   does not settle, e.g. vortex shedding); conjugate heat transfer radiates to the surroundings only.
-- Full-wave EM is single-frequency; far fields are free-space estimates.
+- Full-wave EM is single-frequency with free-space far fields (Broadband EM covers a band, S-parameters
+  and a ground plane); traces of imported KiCad boards are not in the FDTD grid.
 - Thermal radiation is grey and diffuse.
 - Assembly contact uses small-sliding Augmented-Lagrange pairing (large-sliding finite-deformation contact is not yet supported).
 

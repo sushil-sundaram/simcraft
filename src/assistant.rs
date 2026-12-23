@@ -161,7 +161,7 @@ pub fn known_gaps(goal: &str) -> Vec<String> {
     let has = |ws: &[&str]| ws.iter().any(|w| if w.len() <= 3 { words.contains(w) } else { g.contains(w) });
     let mut out = Vec::new();
     if has(&["emi", "emc", "antenna", "radiated", "far field", "far-field", "s-parameter", "radar", "cispr"]) {
-        out.push("S-parameters / broadband sweeps and sub-cell PCB trace models — full_wave_em runs one frequency (its far field and FCC / CISPR margins are free-space estimates).".into());
+        out.push("PCB traces of an imported board in the EM grid (sub-cell trace models): model the important traces as bodies. broadband_em gives S-parameters and the emissions spectrum over a band.".into());
     }
     if has(&["turntable", "rotating plate"]) {
         out.push("Microwave turntable rotation (approximate by averaging several food positions).".into());

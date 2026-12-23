@@ -47,7 +47,7 @@ fn num(v: f64) -> String {
 }
 
 /// UTC date "YYYY-MM-DD HH:MM" from the system clock (no date crate needed).
-fn now_utc() -> String {
+pub(crate) fn now_utc() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // civil-from-days (Howard Hinnant)
