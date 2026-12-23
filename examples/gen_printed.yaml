@@ -15,6 +15,7 @@ post:
     volume_fraction: 0.3
     mirror: [{axis: y, at: 12}]
     manufacturing: {process: fdm, direction: +z, max_overhang_deg: 45, min_member_mm: 6}
+    step: true                    # also a CAD solid, printed_bracket-topology.step, solved again
     # milled instead:  {process: milling, directions: [+y, -y], tool_diameter_mm: 6}
     # cut from plate:  {process: sheet, axis: y, thickness_mm: 24}
 checks:

@@ -902,7 +902,7 @@ pub fn plasticity(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog, res: &mut
     let stress: Vec<[f64; 6]> = acc.iter().zip(&cnt).map(|(s, &c)| s.map(|v| v / c.max(1) as f64)).collect();
     let vm: Vec<f64> = stress.iter().map(von_mises).collect();
     let pr: Vec<(f64, f64)> = stress.par_iter().map(principal).collect();
-    res.safety = Some(vm.iter().zip(&yld).map(|(v, y)| if *v > 1e-12 { (y / v).min(15.0) } else { 15.0 }).collect());
+    res.safety = Some(vm.iter().zip(&yld).map(|(v, y)| crate::results::safety_factor(*v, *y)).collect());
     res.s1 = Some(pr.iter().map(|p| p.0).collect());
     res.s3 = Some(pr.iter().map(|p| p.1).collect());
     res.vm = Some(vm);

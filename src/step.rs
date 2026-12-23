@@ -1000,7 +1000,6 @@ fn build_step_part(
     let mut all_normals = Vec::<V3>::new();
     let mut all_seg = Vec::<u32>::new();
     let mut faces = Vec::<StepFace>::new();
-    let mut total_vol = 0.0;
 
     for (sh_idx, sh) in ext.solid.boundaries.iter().enumerate() {
         check_cancel(cancel)?;
@@ -1039,16 +1038,14 @@ fn build_step_part(
         if sh_tris.is_empty() {
             continue;
         }
-        let mut sv = signed_shell_volume(&sh_tris);
+        let sv = signed_shell_volume(&sh_tris);
         // Shell 0 is the outer boundary (positive signed volume); subsequent shells are voids (negative).
         let want_positive = sh_idx == 0;
         if (want_positive && sv < 0.0) || (!want_positive && sv > 0.0) {
             for (tri, _) in &mut sh_tris {
                 tri.swap(1, 2);
             }
-            sv = -sv;
         }
-        total_vol += sv;
 
         let mut face_nsum: HashMap<usize, (V3, V3)> = HashMap::new();
         for (tri, fidx) in sh_tris {
@@ -1175,6 +1172,9 @@ fn build_step_part(
         }
     }
 
+    // once every face points outwards: before that, inverted ones count the wrong way
+    let mid = scale(add(mesh.min, mesh.max), 0.5);
+    let volume: f64 = mesh.tris.iter().map(|t| dot(sub(t[0], mid), crate::geometry::cross(sub(t[1], mid), sub(t[2], mid))) / 6.0).sum();
     Ok(StepData {
         mesh,
         faces,
@@ -1182,7 +1182,7 @@ fn build_step_part(
         part_index,
         unit_name: unit_name.to_string(),
         unit_scale_mm,
-        volume_mm3: total_vol.abs(),
+        volume_mm3: volume.abs(),
         sheet: false,
     })
 }

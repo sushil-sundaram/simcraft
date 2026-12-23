@@ -23,7 +23,7 @@ the local-AI Planner and MCP setup.
   stress/safety limits) and SIMP topology optimization: stiffest shape or best heat path, or the
   lightest shape within stress, movement, frequency and temperature limits, for several load cases,
   with keep and keep-out regions, clearances, symmetry, manufacturing limits (3D printing, milling,
-  extrusion, flat sheet, member sizes) and STL export.
+  extrusion, flat sheet, member sizes), exported as STL and as a STEP solid for CAD.
 - **✨ Simulation Planner**: describe a goal ("simulate EMI on my PCB") and a local model (Ollama)
   drafts a SimCraft to-do list, flagging steps SimCraft can do, workarounds and missing physics.
 - **MCP server**: Claude Code, Antigravity and other agents can build, solve and inspect models live
@@ -230,6 +230,7 @@ end, put 800 N down on the right end, solve, and show me the von Mises stress. I
 src/geometry.rs  CSG primitives, STL loading + face segmentation
 src/step.rs      STEP AP203/AP214/AP242 B-rep importer, units & analytic faces
 src/mesh.rs      voxel hex mesher, named CAD faces
+src/outcome.rs   optimised shape → CAD solid (profile.rs: outlines, skin.rs: free-form, brep.rs: STEP writer)
 src/fem.rs       element matrices, structural / thermal / modal solvers
 src/sparse.rs    sparse matrices, direct Cholesky, PCG, dense helpers
 src/session.rs   model state + the tool API shared by GUI and MCP

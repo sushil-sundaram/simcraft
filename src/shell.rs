@@ -1189,7 +1189,7 @@ pub fn post(mesh: &Mesh, cp: &ShellCoupling, u: &[f64], res: &mut crate::results
             s3[n] = ev.iter().cloned().fold(f64::INFINITY, f64::min);
         }
         if let Some(sf) = res.safety.as_mut() {
-            sf[n] = if v > 1e-12 { (yld[i] / v).min(15.0) } else { 15.0 };
+            sf[n] = crate::results::safety_factor(v, yld[i]);
         }
         let d = [u[n * 3], u[n * 3 + 1], u[n * 3 + 2]];
         max_w = max_w.max(norm(d) * 1e3);

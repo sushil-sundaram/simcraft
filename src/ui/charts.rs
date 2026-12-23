@@ -495,6 +495,9 @@ impl SimApp {
                     ui.label(RichText::new(path).small().color(p.weak));
                 }
             });
+            if let Some(path) = &st.step_path {
+                ui.label(RichText::new(format!("CAD solid: {path}")).small().color(p.weak));
+            }
         } else {
             if st.runs.iter().filter(|r| r.error.is_none()).count() >= 3 {
                 egui::CollapsingHeader::new(RichText::new("🔮 What-if (surrogate estimate)").strong()).default_open(true).show(ui, |ui| {

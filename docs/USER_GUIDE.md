@@ -921,8 +921,8 @@ poorly — the quality report says so.
 It works for **Static Structural**, **Steady Thermal** and **Thermal Stress** setups. Regions under supports and loads stay solid. Afterwards the
 viewport shows the **Topology Density** field (red = keep, blue = remove; use the cut plane), and the
 shape is exported as an STL (next to your project, or in `~/SimCraft/`). **Open optimized shape**
-starts a new model from it so you can re-apply loads and verify the stresses, or import the STL into
-your CAD as a starting point.
+starts a new model from it so you can re-apply loads and verify the stresses. For CAD, ask for a
+[solid](#cad-solid-step) as well.
 
 #### Design space: what may be removed and what may not
 Click a body in the Browser and choose its **Role** (`role` in the tools):
@@ -998,6 +998,28 @@ are, with any process or none.
   its thickness.
 - If the rules need clearly more material than the percentage you asked for, the result says so.
 - Bent sheet metal, draft angles, tool length and holder, and lattice infill are not covered.
+
+#### CAD solid (STEP)
+Tick **Also write a CAD solid (STEP)**, or pass `step: true` to `topology_optimize`. Next to the
+blocky STL you get a `.step` file with one closed solid (or one per piece) in mm, which FreeCAD and
+other CAD programs open as a normal part that you can cut, drill and measure.
+
+- **Extruded, flat-sheet and one-direction milled shapes** get clean outlines of straight lines and
+  arcs that stay within half an element of the result, so the file has some tens of faces.
+- **Printed and free-form shapes** are smoothed and written with many small flat faces.
+- **Original faces stay exact** where the shape still reaches them: flat faces of the design space
+  and of keep regions, and holes that are left whole, which stay true cylinders. In a free-form shape
+  a round face that is only partly left is made of small flat strips.
+
+The file is read back, cut into elements of the same size and solved again with the same loads and
+limits. Its answers are listed as `STEP: …`, and its limits count like the others: smoothing can thin
+a member or raise a stress, and then the run says so. If no valid solid can be written there is no
+file, a warning says why, and the limit "STEP file holds the shape" is not met.
+
+Good to know: elements that touch only along an edge or at a corner are joined first, and reported.
+Where the shape is too fine to be smoothed, the file follows the elements. Above 5000 faces CAD
+programs get slow, so use larger elements or a larger smallest member. The file has no borders
+between materials.
 
 #### Heat
 Bodies that make heat always stay. Only the surfaces of the original space are cooled: surfaces that
