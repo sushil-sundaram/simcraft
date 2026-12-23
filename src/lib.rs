@@ -22,6 +22,7 @@ pub mod gui;
 pub mod help;
 pub mod hyper;
 pub mod limits;
+pub mod manufacture;
 pub mod material;
 pub mod mcp;
 pub mod mesh;

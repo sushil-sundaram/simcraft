@@ -1147,6 +1147,105 @@ impl SimApp {
                         ui.label(RichText::new(self.opt.keep_faces.join(", ")).small().color(p.weak));
                     }
                 });
+                const SIDES: [&str; 6] = ["+x", "-x", "+y", "-y", "+z", "-z"];
+                const PROCESSES: [(&str, &str); 6] = [("", "Any"), ("fdm", "3D print, layers (FDM)"), ("sls", "3D print, powder (SLS)"), ("milling", "Milling"), ("extrusion", "Extrusion"), ("sheet", "Flat sheet")];
+                let ls = self.units.len_scale();
+                let suffix = self.units.len_suffix();
+                card(ui, &p, |ui| {
+                    ui.label(RichText::new("Manufacturing").strong());
+                    let len = |ui: &mut egui::Ui, on: bool, v: &mut f64, prefix: &str| {
+                        let mut x = *v * ls;
+                        if ui.add_enabled(on, egui::DragValue::new(&mut x).speed(0.1).range(0.0..=1e6).prefix(prefix).suffix(suffix)).changed() {
+                            *v = x / ls;
+                        }
+                    };
+                    let o = &mut self.opt;
+                    ui.horizontal(|ui| {
+                        ui.label("Made by");
+                        egui::ComboBox::from_id_salt("topo-process").width(190.0).selected_text(PROCESSES.iter().find(|x| x.0 == o.process).map_or("Any", |x| x.1)).show_ui(ui, |ui| {
+                            for (k, n) in PROCESSES {
+                                if ui.selectable_value(&mut o.process, k.to_string(), n).clicked() && !k.is_empty() && o.iters == 40 {
+                                    o.iters = 80;
+                                }
+                            }
+                        });
+                    });
+                    match o.process.as_str() {
+                        "fdm" => {
+                            ui.horizontal(|ui| {
+                                ui.label("Up is");
+                                egui::ComboBox::from_id_salt("topo-up").width(50.0).selected_text(SIDES[o.build_dir]).show_ui(ui, |ui| {
+                                    for (i, n) in SIDES.iter().enumerate() {
+                                        ui.selectable_value(&mut o.build_dir, i, *n);
+                                    }
+                                });
+                                ui.label("overhang up to");
+                                ui.add(egui::DragValue::new(&mut o.overhang).speed(1.0).range(26.0..=80.0).suffix("°")).on_hover_text("Measured from the vertical. Held to the next lower of 27, 35, 45, 55 and 63°.");
+                            });
+                        }
+                        "sls" => {
+                            ui.label(RichText::new("No enclosed cavities, so that powder can get out.").small().color(p.weak));
+                        }
+                        "milling" => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Tool from");
+                                for (on, n) in o.tool_dirs.iter_mut().zip(SIDES) {
+                                    ui.checkbox(on, n);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Smallest tool");
+                                len(ui, true, &mut o.tool_d, "⌀ ");
+                            });
+                        }
+                        "extrusion" | "sheet" => {
+                            ui.horizontal(|ui| {
+                                ui.label(if o.process == "sheet" { "Thickness across" } else { "Profile along" });
+                                for (i, n) in ["x", "y", "z"].into_iter().enumerate() {
+                                    ui.selectable_value(&mut o.line_axis, i, n);
+                                }
+                                if o.process == "sheet" {
+                                    len(ui, true, &mut o.sheet_t, "");
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                    for (v, n) in [(&mut o.min_member, "Members at least"), (&mut o.max_member, "Members at most")] {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut v.0, n);
+                            len(ui, v.0, &mut v.1, "");
+                        });
+                    }
+                });
+                let making = {
+                    let o = &self.opt;
+                    let mut m = json!({});
+                    if !o.process.is_empty() {
+                        m["process"] = json!(o.process);
+                    }
+                    match o.process.as_str() {
+                        "fdm" => {
+                            m["direction"] = json!(SIDES[o.build_dir]);
+                            m["max_overhang_deg"] = json!(o.overhang);
+                        }
+                        "milling" => {
+                            m["directions"] = json!(SIDES.iter().zip(o.tool_dirs).filter(|(_, on)| *on).map(|(n, _)| *n).collect::<Vec<_>>());
+                            m["tool_diameter_mm"] = json!(o.tool_d);
+                        }
+                        "extrusion" | "sheet" => m["axis"] = json!(["x", "y", "z"][o.line_axis]),
+                        _ => {}
+                    }
+                    if o.process == "sheet" {
+                        m["thickness_mm"] = json!(o.sheet_t);
+                    }
+                    for (v, k) in [(o.min_member, "min_member_mm"), (o.max_member, "max_member_mm")] {
+                        if v.0 {
+                            m[k] = json!(v.1);
+                        }
+                    }
+                    m
+                };
                 let limits = {
                     let mut l = json!({});
                     let mut put = |on: bool, k: &str, v: Value| {
@@ -1186,6 +1285,9 @@ impl SimApp {
                         args["limits"] = limits;
                     } else {
                         args["volume_fraction"] = json!(self.opt.vf);
+                    }
+                    if making.as_object().is_some_and(|m| !m.is_empty()) {
+                        args["manufacturing"] = making;
                     }
                     if !self.opt.keep_faces.is_empty() {
                         args["keep_faces"] = json!(self.opt.keep_faces);

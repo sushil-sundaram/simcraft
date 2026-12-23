@@ -1,0 +1,22 @@
+# Bracket that prints without supports under the optimised material: an ordinary `simcraft run` case.
+#   simcraft run gen_printed.yaml --out out
+# Each manufacturing rule is measured on the finished shape, and a broken one fails the case.
+id: printed_bracket
+title: Printed bracket, no steep overhangs and no thin walls
+solve: false                      # only the optimisation below is wanted
+steps:
+  - {op: add_box, name: Space, size: [72, 24, 48], material: Aluminum 6061-T6, role: design}
+  - {op: add_box, name: Seat, min: [72, 0, 0], size: [6, 24, 12], role: keep}
+  - {op: set_mesh, element_size_mm: 3}
+  - {op: add_fixed_support, faces: [Space.xmin]}
+  - {op: add_force, faces: [Seat.xmax], vector: [0, 0, -800]}
+post:
+  - op: topology_optimize
+    volume_fraction: 0.3
+    mirror: [{axis: y, at: 12}]
+    manufacturing: {process: fdm, direction: +z, max_overhang_deg: 45, min_member_mm: 6}
+    # milled instead:  {process: milling, directions: [+y, -y], tool_diameter_mm: 6}
+    # cut from plate:  {process: sheet, axis: y, thickness_mm: 24}
+checks:
+  - {name: one piece, quantity: Connected pieces, op: "<=", value: 1}
+render: [density]

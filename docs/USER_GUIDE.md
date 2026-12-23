@@ -971,6 +971,34 @@ An ordinary **Solve** still applies all loads together, and the pre-solve check 
 - Expect roughly 5 to 20 times the time of a stiffest-shape run: minutes for ten thousand elements.
 - Like every topology result, the shape is one good answer, not a proven best one.
 
+#### Manufacturing: a shape that can be made
+Choose under **Made by** how the part will be made (`manufacturing` in the tools). The optimiser then only
+looks for shapes that can be made that way.
+
+| Made by (`process`) | Rule | Settings |
+|---|---|---|
+| **3D print, layers** (`fdm`) | every layer rests on the one below | build `direction` (from the bed upwards), `max_overhang_deg` from the vertical, default 45 |
+| **3D print, powder** (`sls`) | no enclosed cavities, so powder can get out | |
+| **Milling** (`milling`) | a tool reaches all empty space | `directions` (the sides it comes from), `tool_diameter_mm` |
+| **Extrusion** (`extrusion`) | one profile along an `axis` | |
+| **Flat sheet** (`sheet`) | one flat cut sheet | `axis` across the sheet, `thickness_mm`, `at_mm` (default: where the loads are) |
+
+**Members at least / at most** (`min_member_mm`, `max_member_mm`) limit how thin or thick walls and struts
+are, with any process or none.
+
+- These work together with load cases, limits and the design space. The finished shape is measured against
+  each rule in the **Limits** table, along with whether every load still reaches a support. In a batch run a
+  broken rule fails the case.
+- The rules bind the material that is removed. Holes and hollows of the original part count as made
+  afterwards, and keep regions may be as thick or thin as you drew them.
+- A keep region, or a loaded or supported face, that hangs in the air of a print is reported with its area:
+  print supports there, or turn the part.
+- Cubic elements can only follow some overhang angles: 27, 35, 45, 55 and 63°. The next lower one is used.
+- A smallest member needs elements of half its size (a third works better), and a sheet needs a whole number of elements through
+  its thickness.
+- If the rules need clearly more material than the percentage you asked for, the result says so.
+- Bent sheet metal, draft angles, tool length and holder, and lattice infill are not covered.
+
 #### Heat
 Bodies that make heat always stay. Only the surfaces of the original space are cooled: surfaces that
 appear inside the shape count as uncooled, so the real part runs cooler than reported. Radiation,
@@ -1191,6 +1219,9 @@ post:
   - op: topology_optimize
     limits: {safety_factor: 3, stress_away_from: [Space.xmin], displacement: [{faces: [Pivot.side], max_mm: 0.2}], frequency_hz: 800}
 ```
+
+[`examples/gen_printed.yaml`](../examples/gen_printed.yaml) asks for a bracket that prints without supports
+under the optimised material, with no wall thinner than 6 mm.
 
 The case format is the one robot-studio's `run_fea.py` uses. Its `value_from`, `excitation_from` and
 physics tags must be replaced by numbers first.

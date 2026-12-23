@@ -12,6 +12,7 @@
 
 use crate::design::Space;
 use crate::fem;
+use crate::manufacture::Mend;
 use crate::limits::{self, Case, CaseSpec, Finished, LimitCheck, Limits, Physics, Warm};
 use crate::mesh::{CORNER, Mesh};
 use crate::mma::Mma;
@@ -66,7 +67,7 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
     let cases = limits::cases(model, &s.cases)?;
     let mut rules = s.rules.clone();
     rules.watch_faces = s.limits.displacement.iter().flat_map(|d| d.faces.clone()).collect();
-    if s.limits.any() || kind != AnalysisType::StaticStructural || cases.iter().any(|c| c.temperature_c.is_some()) {
+    if s.limits.any() || s.rules.making.any() || kind != AnalysisType::StaticStructural || cases.iter().any(|c| c.temperature_c.is_some()) {
         return optimize_general(model, mesh, s, &rules, &cases, prog);
     }
     let vf = s.volume_fraction.unwrap_or(0.4);
@@ -306,17 +307,37 @@ struct Shape<'a> {
     free: Vec<Vec<u32>>,
 }
 
+/// Densities and what it takes to carry a gradient back to the filtered values.
+struct Layout {
+    rho: Vec<f64>,
+    slope: Vec<f64>,
+    tape: crate::manufacture::Tape,
+}
+
+/// Filtered value above which material is solid: as meant, and in the pessimistic layout that the physics
+/// sees when members have a smallest size (whatever is thinner than that vanishes there).
+const MEANT: f64 = 0.5;
+const THINNED: f64 = 0.6;
+
 impl<'a> Shape<'a> {
     fn new(mesh: &Mesh, space: &'a Space, radius: Option<f64>) -> Shape<'a> {
+        let mut need = 0.0f64;
+        if let Some(r) = &space.rule {
+            need = r.spec.min_member_mm.unwrap_or(0.0);
+            if let Some(crate::manufacture::Process::Milling { tool_diameter_mm: d, .. }) = &r.spec.process {
+                need = need.max(0.5 * d);
+            }
+        }
+        let radius = Some(radius.unwrap_or(1.6 * mesh.h).max(need));
         let mut neigh = neighbours(mesh, radius);
         // emptied space is outside the part: it does not thin material that lies against it
         neigh.iter_mut().for_each(|v| v.retain(|(o, _)| !space.void[*o as usize]));
         let total = neigh.iter().map(|v| v.iter().map(|n| n.1).sum::<f64>().max(1e-30)).collect();
         Shape { space, neigh, total, free: free_groups(space) }
     }
-    fn step(t: f64, beta: f64) -> (f64, f64) {
-        let (a, den) = ((beta * 0.5).tanh(), 2.0 * (beta * 0.5).tanh());
-        let th = (beta * (t - 0.5)).tanh();
+    fn step(t: f64, beta: f64, eta: f64) -> (f64, f64) {
+        let (a, den) = ((beta * eta).tanh(), (beta * eta).tanh() + (beta * (1.0 - eta)).tanh());
+        let th = (beta * (t - eta)).tanh();
         ((a + th) / den, beta * (1.0 - th * th) / den)
     }
     fn filtered(&self, x: &[f64]) -> Vec<f64> {
@@ -324,25 +345,29 @@ impl<'a> Shape<'a> {
         even_out(&mut t, &self.free);
         t
     }
-    /// Densities and the slope of each with its filtered value.
-    fn density(&self, x: &[f64], beta: f64) -> (Vec<f64>, Vec<f64>) {
+    fn density(&self, x: &[f64], beta: f64, eta: f64) -> Layout {
         let t = self.filtered(x);
-        (0..x.len())
-            .map(|e| {
-                if self.space.void[e] {
-                    return (RHO_MIN, 0.0);
-                }
-                if self.space.keep[e] {
-                    return (1.0, 0.0);
-                }
-                let (v, d) = Self::step(t[e], beta);
-                (RHO_MIN + (1.0 - RHO_MIN) * v, (1.0 - RHO_MIN) * d)
+        let (keep, void) = (&self.space.keep, &self.space.void);
+        let (v, slope): (Vec<f64>, Vec<f64>) = (0..x.len())
+            .map(|e| match (void[e], keep[e]) {
+                (true, _) => (0.0, 0.0),
+                (_, true) => (1.0, 0.0),
+                _ => Self::step(t[e], beta, eta),
             })
-            .unzip()
+            .unzip();
+        let (v, tape) = match &self.space.rule {
+            Some(r) => r.forward(v, keep, void),
+            None => (v, crate::manufacture::Tape::Same),
+        };
+        Layout { rho: v.into_iter().map(|v| RHO_MIN + (1.0 - RHO_MIN) * v).collect(), slope, tape }
     }
     /// Gradient by the design variables from one by the densities.
-    fn back(&self, grad: &[f64], slope: &[f64]) -> Vec<f64> {
-        let mut g: Vec<f64> = grad.iter().zip(slope).map(|(a, b)| a * b).collect();
+    fn back(&self, grad: &[f64], l: &Layout) -> Vec<f64> {
+        let mut g: Vec<f64> = grad.iter().map(|a| a * (1.0 - RHO_MIN)).collect();
+        if let Some(r) = &self.space.rule {
+            g = r.back(&l.tape, g, &self.space.keep, &self.space.void);
+        }
+        g.iter_mut().zip(&l.slope).for_each(|(a, b)| *a *= b);
         even_out(&mut g, &self.free);
         for (g, t) in g.iter_mut().zip(&self.total) {
             *g /= t;
@@ -355,6 +380,13 @@ impl<'a> Shape<'a> {
 
 fn free_groups(space: &Space) -> Vec<Vec<u32>> {
     space.groups.iter().map(|g| g.iter().copied().filter(|&e| !space.keep[e as usize] && !space.void[e as usize]).collect::<Vec<u32>>()).filter(|g| !g.is_empty()).collect()
+}
+
+/// How far the finished shape gives way (or how hot it gets) in its worst case.
+fn give(f: &Finished) -> f64 {
+    let of = |what: &str| f.numbers.iter().filter(|(n, ..)| n.starts_with(what)).map(|n| n.1).fold(0.0, f64::max);
+    let moved = of("Largest movement");
+    if moved > 0.0 { moved } else { of("Highest temperature") }
 }
 
 /// Rounds of "solve the finished shape, correct the optimiser's estimates, go on" and their length.
@@ -373,6 +405,7 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
     let shape = Shape::new(mesh, &space, s.filter_radius_mm);
     let lightest = s.limits.any();
     phys.want_energy = !lightest;
+    let min_size = s.rules.making.min_member_mm.is_some();
     let vf = s.volume_fraction.unwrap_or(if lightest { 0.5 } else { 0.4 });
     let heat_only = model.analysis.kind == AnalysisType::SteadyThermal;
 
@@ -413,12 +446,17 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
                 mma = Mma::new(design.len(), if beta > 4.0 { 0.08 } else { 0.12 });
             }
             it += 1;
-            let (rho, slope) = shape.density(&x, beta);
-            let ev = phys.eval(&rho, &mut warm, prog)?;
+            let meant = shape.density(&x, beta, MEANT);
+            // the pessimism comes in along with the sharpness: at once, it would cut the first soft links
+            let eta = if round > 0 { THINNED } else { MEANT + (THINNED - MEANT) * ((share - 0.2) / 0.5).clamp(0.0, 1.0) };
+            let thinned = min_size.then(|| shape.density(&x, beta, eta));
+            let seen = thinned.as_ref().unwrap_or(&meant);
+            let rho = &meant.rho;
+            let ev = phys.eval(&seen.rho, &mut warm, prog)?;
             let take = |v: &[f64]| -> Vec<f64> { design.iter().map(|&e| v[e]).collect() };
             let volume = design.iter().map(|&e| rho[e]).sum::<f64>() / design.len() as f64;
             let mass = (0..ne).filter(|&e| !space.void[e]).map(|e| elem_mass[e] * rho[e]).sum::<f64>();
-            let (df, g, dg, shown): (Vec<f64>, Vec<f64>, Vec<Vec<f64>>, f64) = if lightest {
+            let (df, mut g, mut dg, shown): (Vec<f64>, Vec<f64>, Vec<Vec<f64>>, f64) = if lightest {
                 if !calibrated {
                     for c in 0..n_checks {
                         let of = |f: &dyn Fn(&limits::Use) -> f64| phys.items.iter().zip(&ev.uses).filter(|(i, _)| i.check == c).map(|(_, u)| f(u)).fold(0.0, f64::max);
@@ -432,14 +470,18 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
                 }
                 let dm: Vec<f64> = elem_mass.iter().map(|m| 10.0 * m / full).collect();
                 let g = phys.items.iter().zip(&ev.uses).map(|(i, u)| fit[i.check] * u.smooth - 1.0).collect();
-                let dg = phys.items.iter().zip(&ev.uses).map(|(i, u)| take(&shape.back(&u.grad, &slope)).into_iter().map(|v| v * fit[i.check]).collect()).collect();
-                (take(&shape.back(&dm, &slope)), g, dg, mass)
+                let dg = phys.items.iter().zip(&ev.uses).map(|(i, u)| take(&shape.back(&u.grad, seen)).into_iter().map(|v| v * fit[i.check]).collect()).collect();
+                (take(&shape.back(&dm, &meant)), g, dg, mass)
             } else {
                 let e0 = *first.get_or_insert(ev.energy.abs().max(1e-300));
                 let one = vec![1.0 / (design.len() as f64 * vf); ne];
-                let df = take(&shape.back(&ev.denergy, &slope)).into_iter().map(|v| 10.0 * v / e0).collect();
-                (df, vec![volume / vf - 1.0], vec![take(&shape.back(&one, &slope))], ev.energy)
+                let df = take(&shape.back(&ev.denergy, seen)).into_iter().map(|v| 10.0 * v / e0).collect();
+                (df, vec![volume / vf - 1.0], vec![take(&shape.back(&one, &meant))], ev.energy)
             };
+            if let Some((v, d)) = space.rule.as_ref().and_then(|r| r.crowding(rho, &space.keep, &space.void)) {
+                g.push(v);
+                dg.push(take(&shape.back(&d, &meant)));
+            }
             history.push((it, shown, volume));
             let xd = take(&x);
             let new = mma.next(&xd, &vec![0.0; xd.len()], &vec![1.0; xd.len()], &df, &g, &dg);
@@ -457,27 +499,60 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
         // The finished shape: elements above a cut, without loose bits. At one half it is the shape the
         // optimiser meant; with limits, the highest cut (the lightest shape) that passes is looked for,
         // so what is returned has been solved and judged as it is.
-        let (rho, _) = shape.density(&x, beta);
+        let rho = shape.density(&x, beta, MEANT).rho;
         let t = shape.filtered(&x);
-        let mut cut_at = |cut: f64| -> Result<(bool, Finished, f64)> {
-            let mut r: Vec<f64> = (0..ne)
-                .map(|e| match (space.keep[e], space.void[e]) {
-                    (true, _) => 1.0,
-                    (_, true) => RHO_MIN,
-                    _ if t[e] >= cut => rho[e].max(SOLID),
+        let mut cut_as = |cut: f64, mend: Mend| -> Result<(bool, bool, Finished)> {
+            let mut solid: Vec<bool> = (0..ne).map(|e| space.keep[e] || !space.void[e] && t[e] >= cut).collect();
+            let mut had_thin = false;
+            // making it possible may leave loose bits, and dropping those may take away what others rest on
+            for turn in 0..20 {
+                let before = solid.clone();
+                if let Some(r) = &space.rule {
+                    r.repair(&mut solid, &space.keep, &space.void);
+                    if mend == Mend::Drop || turn == 0 {
+                        had_thin |= r.mend_thin(&mut solid, &space.keep, &space.void, &space.groups, mend);
+                    }
+                }
+                let held = space.held(mesh, &solid.iter().map(|s| *s as u8 as f64).collect::<Vec<_>>(), SOLID);
+                (0..ne).for_each(|e| solid[e] &= held[e] || space.keep[e]);
+                if space.rule.is_none() || solid == before {
+                    break;
+                }
+            }
+            let r: Vec<f64> = (0..ne)
+                .map(|e| match (space.keep[e], space.void[e], solid[e]) {
+                    (true, ..) => 1.0,
+                    (_, true, _) => RHO_MIN,
+                    (.., true) => rho[e].clamp(SOLID, 1.0),
+                    _ if t[e] >= cut => RHO_MIN,
                     _ => rho[e].min(SOLID - 0.01),
                 })
                 .collect();
-            let held = space.held(mesh, &r, SOLID);
-            for e in 0..ne {
-                if r[e] >= SOLID && !held[e] && !space.keep[e] {
-                    r[e] = RHO_MIN;
+            let mut f = finish(model, mesh, &space, &r, cases, &s.limits, prog)?;
+            if let Some(rule) = &space.rule {
+                let (mut checks, notes) = rule.checks(&solid, &space.keep);
+                let (n, all) = space.loads_held(mesh, &solid);
+                checks.push(LimitCheck { name: "Loads that reach a support".into(), value: Some(n as f64), limit: all as f64, unit: String::new(), at_least: true, met: n == all });
+                for c in checks {
+                    let v = c.value.unwrap_or(0.0);
+                    // how far off, on the scale of the other limits; what is met does not steer the optimiser
+                    let used = match (c.met, c.at_least) {
+                        (true, _) => 0.0,
+                        (_, true) => (c.limit / v.max(1e-3 * c.limit)).max(1.001),
+                        _ if c.limit > 0.0 => v / c.limit,
+                        _ => 1.5,
+                    };
+                    if f.error.is_none() {
+                        f.used.push(used);
+                    }
+                    f.checks.push(c);
                 }
+                f.notes.extend(notes);
             }
-            let f = finish(model, mesh, &space, &r, cases, &s.limits, prog)?;
             let mass = mass_of(mesh, &r);
             let better = best.as_ref().is_none_or(|(_, b, m)| match (f.ok(), b.ok()) {
-                (true, true) => mass < *m,
+                (true, true) if lightest => mass < *m,
+                (true, true) => give(&f) * mass.powf(1.5) < give(b) * m.powf(1.5),
                 (false, false) => f.worst() < b.worst(),
                 (ok, _) => ok,
             });
@@ -485,11 +560,30 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
             if better {
                 best = Some((r, f.clone(), mass));
             }
-            Ok((ok, f, mass))
+            Ok((ok, had_thin, f))
+        };
+        // where members are too thin, dropping them and thickening them compete
+        let mut cut_at = |cut: f64| -> Result<(bool, Finished)> {
+            let (ok, thin, f) = cut_as(cut, Mend::Drop)?;
+            if !thin {
+                return Ok((ok, f));
+            }
+            let (ok2, _, f2) = cut_as(cut, Mend::Thicken)?;
+            if !ok && !ok2 {
+                cut_as(cut, Mend::Leave)?;
+            }
+            Ok(if ok || !ok2 { (ok, f) } else { (ok2, f2) })
         };
         prog.report(it as f64 / total as f64, "checking the finished shape")?;
-        let (ok, meant, _) = cut_at(0.5)?;
+        let (ok, meant) = cut_at(0.5)?;
         if !lightest {
+            // The rules can leave a joint that only touches at a corner. Nothing else would tell, so
+            // shapes at cuts close by compete: the one that gives least for its mass is taken.
+            if space.rule.is_some() {
+                for cut in [0.45, 0.55, 0.4, 0.6, 0.35, 0.65] {
+                    cut_at(cut)?;
+                }
+            }
             break 'rounds;
         }
         let (mut pass, mut fail) = if ok { (0.5, 0.98) } else { (0.02, 0.5) };
@@ -519,6 +613,12 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
     }
     let Some((rho, f, _)) = best else { bail!("the optimiser returned no shape") };
     let mut r = summarize(model, mesh, &space, rho, history, Some(f));
+    if space.rule.is_some() && !lightest {
+        let got = design.iter().filter(|&&e| r.density[e] >= SOLID).count() as f64 / design.len() as f64;
+        if got > 1.15 * vf + 0.02 {
+            r.warnings.push(format!("The manufacturing rules needed {:.0}% of the material that may be removed instead of the {:.0}% asked for. Smaller elements, more iterations or a thinner smallest member bring it down.", got * 100.0, vf * 100.0));
+        }
+    }
     r.history_label = if lightest { "Mass [kg]" } else if heat_only { "Power × temperature rise [W·K]" } else { "Compliance [J]" }.into();
     if !lightest {
         let (a, b) = (r.history.first().map_or(0.0, |h| h.1), r.history.last().map_or(0.0, |h| h.1));

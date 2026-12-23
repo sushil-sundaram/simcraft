@@ -771,7 +771,10 @@ pub fn estimate(opts: &Options) -> Result<Value> {
     }
     let (mut ram, vram) = memory_need(&s.model, &mesh, opts.gpu, refine);
     if has("topology_optimize") {
-        ram = ram.max(9e3 * mesh.nodes.len() as f64 / 1e9 + 0.1); // always assembles the matrix
+        // always assembles the matrix; member sizes add lists of the elements within reach
+        let size = |k: &str| case.post.iter().filter_map(|p| p.args.get("manufacturing")?.get(k)?.as_f64()).fold(0.0, f64::max) / mesh.h;
+        let near = 16.0 * 4.19 * size("min_member_mm").powi(3) + 4.0 * 4.19 * (0.5 * size("max_member_mm")).powi(3);
+        ram = ram.max((9e3 + near) * mesh.nodes.len() as f64 / 1e9 + 0.1);
     }
     // meshing has just happened in this process: never report less
     ram = ram.max(peak_memory_gb().unwrap_or(0.0));
