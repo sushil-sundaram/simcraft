@@ -20,6 +20,7 @@ pub struct Rules {
     pub repeat: Option<Repeat>,
     /// Faces whose movement is limited: like loaded faces, their elements stay.
     pub watch_faces: Vec<String>,
+    pub making: crate::manufacture::Manufacturing,
 }
 
 /// `count` equal copies around an axis through `center`.
@@ -59,6 +60,7 @@ pub struct Space {
     /// Elements that share one density (symmetry); empty without symmetry.
     pub groups: Vec<Vec<u32>>,
     pub warnings: Vec<String>,
+    pub rule: Option<crate::manufacture::Rule>,
     regions: Vec<(Region, Vec<u32>)>,
     /// Elements on supported faces, and per load on faces its label and elements.
     supports: Vec<u32>,
@@ -296,8 +298,35 @@ impl Space {
             Some(m)
         };
 
-        let groups = symmetry(mesh, &centers, rules, &mut keep, &mut void, &mut warnings)?;
-        let s = Space { keep, void, start, groups, warnings, regions, supports, loads };
+        let mut groups = symmetry(mesh, &centers, rules, &mut keep, &mut void, &mut warnings)?;
+        let mut rule = None;
+        if rules.making.any() {
+            // what may not move: loads and keep regions
+            let mut fixed = loads.clone();
+            fixed.extend(regions.iter().filter(|(r, _)| r.role != "keep_out").map(|(r, v)| (format!("keep region '{}'", r.name), v.clone())));
+            let mut r = crate::manufacture::Rule::new(mesh, &rules.making, rules, &mut keep, &mut void, &fixed, &mut warnings)?;
+            if !r.groups.is_empty() {
+                groups = unite(ne, &groups, &r.groups);
+                for g in &groups {
+                    let (k, v) = (g.iter().any(|&e| keep[e as usize]), g.iter().any(|&e| void[e as usize]));
+                    if k && v {
+                        let c = centers[g[0] as usize];
+                        bail!("material that must stay and a keep-out lie in the same line of the profile, near ({:.1}, {:.1}, {:.1}) mm: the shape is constant along that line, so move one of them", c[0], c[1], c[2]);
+                    }
+                    for &e in g {
+                        keep[e as usize] = k;
+                        void[e as usize] = v;
+                    }
+                }
+            }
+            supports.retain(|&e| !void[e as usize]);
+            if supports.is_empty() && !loads.is_empty() {
+                bail!("no support is left inside the material that can be made this way");
+            }
+            r.spec = rules.making.clone();
+            rule = Some(r);
+        }
+        let s = Space { keep, void, start, groups, warnings, rule, regions, supports, loads };
         let reach = s.reached(mesh, |e| !s.void[e]);
         if let Some((l, _)) = s.loads.iter().find(|(_, v)| !v.iter().any(|&e| reach[e as usize])) {
             bail!("{l} has no solid path to a support: the keep-outs cut the design space apart, or the bodies do not touch");
@@ -313,6 +342,12 @@ impl Space {
     /// Elements that are solid and joined to a support.
     pub fn held(&self, mesh: &Mesh, density: &[f64], threshold: f64) -> Vec<bool> {
         self.reached(mesh, |e| density[e] >= threshold)
+    }
+
+    /// How many loads reach a support through solid elements, and how many there are.
+    pub fn loads_held(&self, mesh: &Mesh, solid: &[bool]) -> (usize, usize) {
+        let reach = self.reached(mesh, |e| solid[e]);
+        (self.loads.iter().filter(|(_, v)| v.iter().any(|&e| reach[e as usize])).count(), self.loads.len())
     }
 
     /// Judge the finished design: regions, warnings, number of connected pieces, loads that reach a support.
@@ -359,6 +394,35 @@ impl Space {
         }
         (regions, warnings, pieces, held)
     }
+}
+
+/// Groups that hold together whatever either set of groups holds together.
+fn unite(n: usize, a: &[Vec<u32>], b: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    let mut up: Vec<u32> = (0..n as u32).collect();
+    fn root(up: &mut [u32], mut e: u32) -> u32 {
+        while up[e as usize] != e {
+            up[e as usize] = up[up[e as usize] as usize];
+            e = up[e as usize];
+        }
+        e
+    }
+    for g in a.iter().chain(b) {
+        for &e in &g[1..] {
+            let (p, q) = (root(&mut up, g[0]), root(&mut up, e));
+            up[p.max(q) as usize] = p.min(q);
+        }
+    }
+    let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &e in a.iter().chain(b).flatten() {
+        out.entry(root(&mut up, e)).or_default().push(e);
+    }
+    let mut v: Vec<Vec<u32>> = out.into_values().collect();
+    for g in &mut v {
+        g.sort_unstable();
+        g.dedup();
+    }
+    v.sort_unstable();
+    v
 }
 
 /// Element of every grid cell (`u32::MAX`: none).

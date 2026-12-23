@@ -22,7 +22,8 @@ the local-AI Planner and MCP setup.
 - **Optimization studies**: parameter sweeps, constrained design optimization (minimise mass subject to
   stress/safety limits) and SIMP topology optimization: stiffest shape or best heat path, or the
   lightest shape within stress, movement, frequency and temperature limits, for several load cases,
-  with keep and keep-out regions, clearances, symmetry and STL export.
+  with keep and keep-out regions, clearances, symmetry, manufacturing limits (3D printing, milling,
+  extrusion, flat sheet, member sizes) and STL export.
 - **✨ Simulation Planner**: describe a goal ("simulate EMI on my PCB") and a local model (Ollama)
   drafts a SimCraft to-do list, flagging steps SimCraft can do, workarounds and missing physics.
 - **MCP server**: Claude Code, Antigravity and other agents can build, solve and inspect models live
