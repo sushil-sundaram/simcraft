@@ -912,8 +912,13 @@ any design. Responses that jump (e.g. a maximum stress that moves from one place
 poorly — the quality report says so.
 
 ### Topology
-For a **Static Structural** setup, **Topology** finds the stiffest layout using only a chosen
-percentage of the material (SIMP method). Regions under supports and loads stay solid. Afterwards the
+**Topology** removes material that does little (SIMP method). It has two goals:
+
+- **Stiffest**: the stiffest layout using only a chosen percentage of the material. For a **Steady
+  Thermal** setup this is the **best heat path** instead.
+- **Lightest within limits**: the lightest layout that meets the limits you set (below).
+
+It works for **Static Structural**, **Steady Thermal** and **Thermal Stress** setups. Regions under supports and loads stay solid. Afterwards the
 viewport shows the **Topology Density** field (red = keep, blue = remove; use the cut plane), and the
 shape is exported as an STL (next to your project, or in `~/SimCraft/`). **Open optimized shape**
 starts a new model from it so you can re-apply loads and verify the stresses, or import the STL into
@@ -941,6 +946,36 @@ Click a body in the Browser and choose its **Role** (`role` in the tools):
   each region was respected, and warns about a keep region that nothing joins to the rest.
 - Where two bodies share a surface, its face has the name of the one added first.
 - With gravity, removed material still weighs its full amount; only keep-outs weigh nothing.
+
+#### Load cases: loads that do not act at the same time
+Give a load a **Load case** in its editor (`case` in the tools), e.g. `pull` and `knock`. Loads with the
+same case act together, loads without a case act in every one, and supports are always shared. The shape
+must then work in each case, not only in their sum. **Weight** says how much a case counts when looking
+for the stiffest shape, and in Static Structural a case can have its own part **temperature** (`load_cases`).
+An ordinary **Solve** still applies all loads together, and the pre-solve check says so.
+
+#### Limits: the lightest shape that holds
+| Limit (`limits` in the tools) | Meaning |
+|---|---|
+| `safety_factor` or `stress_mpa` | lowest yield strength / stress, or highest von Mises stress |
+| `stress_away_from`, `stress_away_mm` | faces near which stress is not judged (default: within 2 elements). Use it for the edge of a fixed support, where stress grows without end as elements shrink |
+| `displacement` | how far chosen faces may move, in total or along one `direction` |
+| `frequency_hz` | lowest first natural frequency |
+| `temperature_c` | highest temperature (Steady Thermal, Thermal Stress) |
+
+- Every limit holds in every load case. There is no material percentage to choose.
+- The finished shape, without half-dense elements, is solved again on its own mesh, and the **Limits**
+  table shows those values. If the first shape misses a limit or is heavier than needed, the optimiser
+  corrects itself up to three times.
+- If no shape that was tried meets every limit, you get the closest one, with the unmet limits marked **NO**.
+- Expect roughly 5 to 20 times the time of a stiffest-shape run: minutes for ten thousand elements.
+- Like every topology result, the shape is one good answer, not a proven best one.
+
+#### Heat
+Bodies that make heat always stay. Only the surfaces of the original space are cooled: surfaces that
+appear inside the shape count as uncooled, so the real part runs cooler than reported. Radiation,
+temperature-dependent conductivity, compact chip packages and circuit-board heating are refused in a
+topology run, and so are contacts and bolt pretension together with limits or temperatures.
 
 The result is a stair-stepped shape: treat it as a guide for CAD, or import it and solve it again.
 
@@ -1106,7 +1141,7 @@ The same case can be written in YAML (`.yaml`, `.yml`).
 - **steps** are SimCraft tools in order (`op` = the tool's name, `simcraft schema` lists them with
   their arguments). The model is solved after the last step unless `"solve": false`. **post** holds
   steps to run after the solve, e.g. `fatigue_life`, `mesh_convergence`, `topology_optimize`.
-- **Face selectors** can replace face names in `faces`, `to_faces` and `keep_faces`, so a case survives a CAD rebuild
+- **Face selectors** can replace face names in `faces`, `to_faces`, `keep_faces` and inside `limits`, so a case survives a CAD rebuild
   that renumbers faces: `body`, `normal` and `centroid` (`null` = any; `tol` in mm, default 0.5),
   `min_area` (mm²), `facing` / `away_from` (a point the outward normal points to / away from) and
   `exclude` (a list of selectors). A selector that matches nothing stops the run.
@@ -1142,6 +1177,19 @@ post:
 checks:
   - {name: one piece, quantity: Connected pieces, op: "<=", value: 1}
   - {name: regions respected, quantity: Regions not respected, op: "<=", value: 0}
+```
+
+[`examples/gen_limits.yaml`](../examples/gen_limits.yaml) asks for the lightest bracket that survives two
+load cases instead. Each limit becomes a check, so a limit that is not met fails the run with exit code 1.
+It takes a few minutes.
+
+```yaml
+steps:
+  - {op: add_force, faces: [Pivot.side], vector: [0, 0, -1500], case: pull}
+  - {op: add_force, faces: [Pivot.side], vector: [0, 400, 0], case: knock}
+post:
+  - op: topology_optimize
+    limits: {safety_factor: 3, stress_away_from: [Space.xmin], displacement: [{faces: [Pivot.side], max_mm: 0.2}], frequency_hz: 800}
 ```
 
 The case format is the one robot-studio's `run_fea.py` uses. Its `value_from`, `excitation_from` and
@@ -1239,6 +1287,9 @@ mesh too, and check its licence terms before publishing comparisons.
 
 - Voxel meshes stair-step curved surfaces in buckling, plasticity, EM, CFD and topology optimisation;
   structural, thermal, modal and vibration analyses fit them (see §6).
+- Topology limits are judged on that stair-stepped mesh: re-solve the smoothed part before relying on a
+  stress. Limits do not cover buckling, fatigue or plasticity, and surfaces that appear inside a heat
+  sink count as uncooled.
 - Magnetostatics and eddy currents use nodal elements (the A,v–A formulation): very high
   permeability contrasts and re-entrant iron corners are approximate. Eddy currents are linear and
   single-frequency (no B–H saturation, hysteresis loss or harmonics), coils are stranded windings

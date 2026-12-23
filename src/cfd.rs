@@ -1559,7 +1559,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             pc.iter_mut().for_each(|v| *v = 0.0);
             let tp = std::time::Instant::now();
             if last_pcg > 8 || matches!(pre, Pre::None) {
-                pre = match (nf <= 20_000).then(|| crate::sparse::Factor::new(&mm, crate::sparse::DIRECT_MAX)).flatten() {
+                pre = match (nf <= 20_000).then(|| crate::sparse::Factor::new(&mm, crate::sparse::DIRECT_MAX, crate::sparse::DIRECT_MAX_FLOPS)).flatten() {
                     Some(f) => Pre::Direct(f?),
                     None => Pre::Mg(crate::multigrid::Multigrid::new(&mm, &coords)?),
                 };

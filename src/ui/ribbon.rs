@@ -993,16 +993,117 @@ impl SimApp {
             }
             _ => {
                 card(ui, &p, |ui| {
-                    ui.label(RichText::new("Keeps the stiffest layout of material for your supports and loads. Regions under loads and supports stay solid.").color(p.weak));
+                    let heat = model.analysis.kind == AnalysisType::SteadyThermal;
                     ui.horizontal(|ui| {
-                        ui.label("Keep");
-                        ui.add(egui::Slider::new(&mut self.opt.vf, 0.1..=0.8).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
-                        ui.label("of the material");
+                        if ui.selectable_value(&mut self.opt.lightest, false, if heat { "Best heat path" } else { "Stiffest" }).clicked() && self.opt.iters == 80 {
+                            self.opt.iters = 40;
+                        }
+                        if ui.selectable_value(&mut self.opt.lightest, true, "Lightest within limits").clicked() && self.opt.iters == 40 {
+                            self.opt.iters = 80;
+                        }
                     });
+                    if self.opt.lightest {
+                        ui.label(RichText::new("Finds the lightest shape that meets the limits below, and checks them on the finished shape.").color(p.weak));
+                    } else {
+                        ui.label(RichText::new("Keeps the best layout of material for your supports and loads. Regions under loads and supports stay solid.").color(p.weak));
+                        ui.horizontal(|ui| {
+                            ui.label("Keep");
+                            ui.add(egui::Slider::new(&mut self.opt.vf, 0.1..=0.8).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                            ui.label("of the material");
+                        });
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Iterations");
                         ui.add(egui::DragValue::new(&mut self.opt.iters).range(5..=200));
                     });
+                });
+                let kind = model.analysis.kind;
+                let (has_heat, has_force) = (kind != AnalysisType::StaticStructural, kind != AnalysisType::SteadyThermal);
+                if self.opt.lightest {
+                    let selected = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).selection.clone();
+                    card(ui, &p, |ui| {
+                        ui.label(RichText::new("Limits").strong());
+                        let row = |ui: &mut egui::Ui, v: &mut (bool, f64), name: &str, unit: &str, lo: f64| {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut v.0, name);
+                                ui.add_enabled(v.0, egui::DragValue::new(&mut v.1).speed(0.1).range(lo..=1e9).suffix(unit));
+                            })
+                            .response
+                        };
+                        if has_force {
+                            row(ui, &mut self.opt.lim_safety, "Safety factor at least", "", 0.1);
+                            if self.opt.lim_safety.0 {
+                                self.opt.lim_stress.0 = false;
+                            }
+                            row(ui, &mut self.opt.lim_stress, "Stress at most", " MPa", 0.001);
+                            if self.opt.lim_stress.0 {
+                                self.opt.lim_safety.0 = false;
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(!selected.is_empty(), egui::Button::new("No stress limit near selected faces")).on_hover_text("Stress in the corner of a fixed support grows without end as elements shrink. Leaves out two elements around the faces selected in the view.").clicked() {
+                                    self.opt.lim_away = selected.clone();
+                                }
+                                if !self.opt.lim_away.is_empty() && ui.small_button("Clear").clicked() {
+                                    self.opt.lim_away.clear();
+                                }
+                            });
+                            if !self.opt.lim_away.is_empty() {
+                                ui.label(RichText::new(self.opt.lim_away.join(", ")).small().color(p.weak));
+                            }
+                            row(ui, &mut self.opt.lim_freq, "First natural frequency at least", " Hz", 0.001);
+                            let ls = self.units.len_scale();
+                            let mut remove = None;
+                            for (i, (faces, mx)) in self.opt.lim_move.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{} moves at most", faces.join(", ")));
+                                    let mut v = *mx * ls;
+                                    if ui.add(egui::DragValue::new(&mut v).speed(0.01).range(1e-6..=1e6).suffix(self.units.len_suffix())).changed() {
+                                        *mx = v / ls;
+                                    }
+                                    if ui.small_button("✖").clicked() {
+                                        remove = Some(i);
+                                    }
+                                });
+                            }
+                            if let Some(i) = remove {
+                                self.opt.lim_move.remove(i);
+                            }
+                            if ui.add_enabled(!selected.is_empty(), egui::Button::new("＋ Limit movement of selected faces")).clicked() {
+                                self.opt.lim_move.push((selected.clone(), 0.1));
+                            }
+                        }
+                        if has_heat {
+                            row(ui, &mut self.opt.lim_temp, "Temperature at most", " °C", -273.0);
+                        }
+                    });
+                }
+                let mut names: Vec<String> = vec![];
+                for l in model.loads.iter().filter(|l| l.load.applies_to(kind)) {
+                    if let Some(c) = &l.case
+                        && !names.iter().any(|n| n.eq_ignore_ascii_case(c))
+                    {
+                        names.push(c.clone());
+                    }
+                }
+                self.opt.cases.retain(|k, _| names.contains(k));
+                card(ui, &p, |ui| {
+                    ui.label(RichText::new("Load cases").strong());
+                    if names.is_empty() {
+                        ui.label(RichText::new("All loads act together. To separate them, give loads a case in their editor.").small().color(p.weak));
+                    }
+                    for n in &names {
+                        let c = self.opt.cases.entry(n.clone()).or_insert((1.0, false, 80.0));
+                        ui.horizontal(|ui| {
+                            ui.label(n);
+                            if !self.opt.lightest {
+                                ui.add(egui::DragValue::new(&mut c.0).speed(0.1).range(0.01..=1000.0).prefix("weight "));
+                            }
+                            if !has_heat {
+                                ui.checkbox(&mut c.1, "at").on_hover_text("Uniform temperature of the part in this case");
+                                ui.add_enabled(c.1, egui::DragValue::new(&mut c.2).speed(1.0).suffix(" °C"));
+                            }
+                        });
+                    }
                 });
                 card(ui, &p, |ui| {
                     ui.label(RichText::new("Design space").strong());
@@ -1046,9 +1147,46 @@ impl SimApp {
                         ui.label(RichText::new(self.opt.keep_faces.join(", ")).small().color(p.weak));
                     }
                 });
-                if ui.add_enabled(!busy, primary(&p, "Run topology")).clicked() {
+                let limits = {
+                    let mut l = json!({});
+                    let mut put = |on: bool, k: &str, v: Value| {
+                        if on {
+                            l[k] = v;
+                        }
+                    };
+                    let stress = has_force && (self.opt.lim_stress.0 || self.opt.lim_safety.0);
+                    put(has_force && self.opt.lim_stress.0, "stress_mpa", json!(self.opt.lim_stress.1));
+                    put(has_force && self.opt.lim_safety.0, "safety_factor", json!(self.opt.lim_safety.1));
+                    put(stress && !self.opt.lim_away.is_empty(), "stress_away_from", json!(self.opt.lim_away));
+                    put(has_force && self.opt.lim_freq.0, "frequency_hz", json!(self.opt.lim_freq.1));
+                    put(has_heat && self.opt.lim_temp.0, "temperature_c", json!(self.opt.lim_temp.1));
+                    put(has_force && !self.opt.lim_move.is_empty(), "displacement", json!(self.opt.lim_move.iter().map(|(f, m)| json!({"faces": f, "max_mm": m})).collect::<Vec<_>>()));
+                    l
+                };
+                let ready = !self.opt.lightest || limits.as_object().is_some_and(|l| !l.is_empty());
+                if !ready {
+                    ui.label(RichText::new("Set at least one limit.").small().color(p.warn));
+                }
+                if ui.add_enabled(!busy && ready, primary(&p, "Run topology")).clicked() {
                     let mirror: Vec<_> = (0..3).filter(|&k| self.opt.mirror[k].0).map(|k| json!({"axis": (["x", "y", "z"][k]), "at": self.opt.mirror[k].1})).collect();
-                    let mut args = json!({"volume_fraction": self.opt.vf, "iterations": self.opt.iters, "mirror": mirror});
+                    let cases: Vec<Value> = self
+                        .opt
+                        .cases
+                        .iter()
+                        .map(|(n, c)| {
+                            let mut v = json!({"name": n, "weight": c.0});
+                            if c.1 && !has_heat {
+                                v["temperature_c"] = json!(c.2);
+                            }
+                            v
+                        })
+                        .collect();
+                    let mut args = json!({"iterations": self.opt.iters, "mirror": mirror, "load_cases": cases});
+                    if self.opt.lightest {
+                        args["limits"] = limits;
+                    } else {
+                        args["volume_fraction"] = json!(self.opt.vf);
+                    }
                     if !self.opt.keep_faces.is_empty() {
                         args["keep_faces"] = json!(self.opt.keep_faces);
                         args["keep_depth_mm"] = json!(self.opt.keep_depth);

@@ -478,7 +478,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     };
     tick("assembled");
     prog.report(0.1, "building preconditioner")?;
-    let pre = match Factor::new(&p, DIRECT_MAX / 4) {
+    let pre = match Factor::new(&p, DIRECT_MAX / 4, crate::sparse::DIRECT_MAX_FLOPS) {
         Some(f) => {
             res.info.solver = "A,v–A nodal eddy currents: FGMRES preconditioned by direct sparse Cholesky".into();
             Pre::Direct(f?)
@@ -694,7 +694,7 @@ mod tests {
         for (pv, mv) in p.vals.iter_mut().zip(&m.vals) {
             *pv += omega * mv;
         }
-        let sys = System { k, m, omega, pre: Pre::Direct(Factor::new(&p, usize::MAX).unwrap().unwrap()) };
+        let sys = System { k, m, omega, pre: Pre::Direct(Factor::new(&p, usize::MAX, crate::sparse::DIRECT_MAX_FLOPS).unwrap().unwrap()) };
         let b = Cv { re: (0..16).map(|i| (i as f64).sin()).collect(), im: (0..16).map(|i| (i as f64 * 0.7).cos()).collect() };
         let mut x = Cv::zeros(16);
         fgmres(&sys, &b, &mut x, 1e-12, &|_| Ok(())).unwrap();

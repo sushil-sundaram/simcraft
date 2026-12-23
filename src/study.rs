@@ -102,9 +102,15 @@ pub struct Study {
     /// Topology optimization: exported shape.
     #[serde(default)]
     pub stl_path: Option<String>,
-    /// Topology optimization: (iteration, compliance [J], volume fraction).
+    /// Topology optimization: (iteration, `history_label`, volume fraction).
     #[serde(default)]
     pub history: Vec<(usize, f64, f64)>,
+    /// Topology optimization: what the second number of `history` is (empty: compliance).
+    #[serde(default)]
+    pub history_label: String,
+    /// Topology optimization: how the finished shape did against each limit.
+    #[serde(default)]
+    pub limits: Vec<crate::limits::LimitCheck>,
     /// Topology optimization: keep and keep-out regions, and what to know about the shape.
     #[serde(default)]
     pub regions: Vec<crate::design::Region>,

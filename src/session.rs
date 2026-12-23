@@ -171,7 +171,16 @@ impl Session {
             _ => None,
         })
     }
+    /// Whether the mesh belongs to the current geometry: the one a solve would use, or the plain voxel
+    /// mesh that the results on show live on (topology).
     pub fn mesh_valid(&self) -> bool {
+        self.solve_mesh_valid()
+            || self.mesh_rev == self.geom_rev
+                && self.mesh_mode == (self.model.mesh_with_enclosure(), false)
+                && self.mesh.as_ref().is_some_and(|m| m.fitted.is_empty() && self.results.as_ref().is_some_and(|r| r.has(Field::Density) && r.node_len() == Some(m.nodes.len())))
+    }
+    /// Whether the mesh is the one a solve of the current analysis would use.
+    fn solve_mesh_valid(&self) -> bool {
         self.mesh.as_ref().is_some_and(|m| m.elems.len() <= mesh::max_cells_for(&self.model)) && self.mesh_rev == self.geom_rev && self.mesh_mode == (self.model.mesh_with_enclosure(), self.model.mesh_fitted())
     }
     /// Error unless a body of that name (case-insensitive) exists.
@@ -277,7 +286,7 @@ impl Session {
         let label = load.label();
         let summary = load.summary();
         let needs_remesh = matches!(load, Load::BoltPretension { .. });
-        self.model.loads.push(LoadItem { id, load });
+        self.model.loads.push(LoadItem { id, case: None, load });
         if needs_remesh {
             self.touch_geometry();
         } else {
@@ -298,7 +307,7 @@ impl Session {
             .model
             .loads
             .iter()
-            .map(|l| json!({"id": l.id, "type": l.load.label(), "summary": l.load.summary(), "definition": l.load}))
+            .map(|l| json!({"id": l.id, "type": l.load.label(), "case": l.case, "summary": l.load.summary(), "definition": l.load}))
             .collect();
         let contacts: Vec<Value> = self
             .model
@@ -682,6 +691,98 @@ fn op(a: &Value) -> Result<Op> {
         o => bail!("operation must be 'add' or 'subtract', got '{o}'"),
     }
 }
+/// Tools whose load can belong to one load case.
+const CASE_TOOLS: [&str; 8] = ["add_force", "add_pressure", "add_gravity", "add_remote_force", "add_temperature", "add_heat_flux", "add_convection", "add_heat_generation"];
+
+/// The "case" argument: not given, or a load case (empty text: every case).
+fn case_arg(a: &Value) -> Result<Option<Option<String>>> {
+    match a.get("case") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.trim().to_string()).filter(|s| !s.is_empty()))),
+        _ => bail!("case must be the name of a load case"),
+    }
+}
+
+/// An argument that must be an object with known keys.
+fn known_keys<'a>(v: &'a Value, what: &str, keys: &[&str]) -> Result<&'a serde_json::Map<String, Value>> {
+    let o = v.as_object().ok_or_else(|| anyhow!("{what} must be an object with {}", keys.join(", ")))?;
+    if let Some(k) = o.keys().find(|k| !keys.contains(&k.as_str())) {
+        bail!("{what} has no '{k}' (it has: {})", keys.join(", "));
+    }
+    Ok(o)
+}
+
+/// A number that may be left out, but must be a number when given.
+fn number(v: &Value, k: &str, what: &str) -> Result<Option<f64>> {
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(x) => x.as_f64().map(Some).ok_or_else(|| anyhow!("{k} of {what} must be a number")),
+    }
+}
+
+fn face_list(v: &Value, k: &str, what: &str) -> Result<Vec<String>> {
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(l)) => l.iter().map(|f| f.as_str().map(String::from).ok_or_else(|| anyhow!("{k} of {what} must be face names"))).collect(),
+        _ => bail!("{k} of {what} must be a list of face names"),
+    }
+}
+
+fn load_cases(a: &Value) -> Result<Vec<crate::limits::CaseSpec>> {
+    match a.get("load_cases") {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(v)) => v
+            .iter()
+            .map(|c| {
+                known_keys(c, "a load case", &["name", "weight", "temperature_c"])?;
+                let name = c["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| anyhow!("a load case needs a \"name\""))?;
+                Ok(crate::limits::CaseSpec { name: name.into(), weight: number(c, "weight", "a load case")?, temperature_c: number(c, "temperature_c", "a load case")? })
+            })
+            .collect(),
+        _ => bail!("load_cases must be a list of {{\"name\", \"weight\", \"temperature_c\"}}"),
+    }
+}
+
+fn topology_limits(a: &Value) -> Result<crate::limits::Limits> {
+    let Some(l) = a.get("limits").filter(|v| !v.is_null()) else { return Ok(Default::default()) };
+    known_keys(l, "limits", &["stress_mpa", "safety_factor", "stress_away_from", "stress_away_mm", "displacement", "frequency_hz", "temperature_c"])?;
+    let mut displacement = vec![];
+    match l.get("displacement") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(v)) => {
+            for d in v {
+                let what = "a displacement limit";
+                known_keys(d, what, &["faces", "direction", "max_mm"])?;
+                displacement.push(crate::limits::DisplacementLimit {
+                    faces: face_list(d, "faces", what)?,
+                    direction: match d.get("direction") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => Some(match s.as_str() {
+                            "x" => [1.0, 0.0, 0.0],
+                            "y" => [0.0, 1.0, 0.0],
+                            "z" => [0.0, 0.0, 1.0],
+                            _ => bail!("direction of {what} must be \"x\", \"y\", \"z\" or a vector"),
+                        }),
+                        Some(_) => Some(v3(d, "direction")?),
+                    },
+                    max_mm: number(d, "max_mm", what)?.ok_or_else(|| anyhow!("{what} needs max_mm"))?,
+                });
+            }
+        }
+        _ => bail!("displacement must be a list of {{\"faces\", \"max_mm\", \"direction\"}}"),
+    }
+    Ok(crate::limits::Limits {
+        stress_mpa: number(l, "stress_mpa", "limits")?,
+        safety_factor: number(l, "safety_factor", "limits")?,
+        stress_away_from: face_list(l, "stress_away_from", "limits")?,
+        stress_away_mm: number(l, "stress_away_mm", "limits")?,
+        displacement,
+        frequency_hz: number(l, "frequency_hz", "limits")?,
+        temperature_c: number(l, "temperature_c", "limits")?,
+    })
+}
+
 /// Design-space arguments of topology_optimize that are not bodies.
 fn design_rules(a: &Value) -> Result<crate::design::Rules> {
     let ax = |v: &Value, what: &str| match v["axis"].as_str() {
@@ -876,6 +977,18 @@ impl Core {
         }
         if self.is_busy() && !matches!(tool, "get_model" | "get_help" | "get_results" | "list_faces" | "list_materials" | "list_tools" | "render_image" | "probe" | "plot_path" | "get_status" | "set_display" | "get_selection" | "get_plan" | "set_plan_step" | "get_study" | "list_parameter_targets" | "preflight") {
             bail!("a solve is running; wait for it to finish (use get_status)");
+        }
+        if CASE_TOOLS.contains(&tool)
+            && let Some(case) = case_arg(a)?
+        {
+            let mut plain = a.clone();
+            plain.as_object_mut().map(|o| o.remove("case"));
+            let out = self.call_inner(tool, &plain)?;
+            let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(l) = s.model.loads.last_mut() {
+                l.case = case;
+            }
+            return Ok(out);
         }
         let ws = self.workspace_dir();
         let ws_ref = ws.as_deref();
@@ -1865,6 +1978,10 @@ impl Core {
                     if k == "id" || k == "kind" {
                         continue;
                     }
+                    if k == "case" {
+                        n += 1;
+                        continue;
+                    }
                     if v.get(k).is_none()
                         && !matches!(
                             k.as_str(),
@@ -1882,6 +1999,10 @@ impl Core {
                     bail!("give the fields to change, e.g. {{\"id\": {id}, \"value\": 5}}");
                 }
                 let load: Load = serde_json::from_value(v).map_err(|e| anyhow!("bad load values: {e}"))?;
+                let case = case_arg(a)?;
+                if matches!(case, Some(Some(_))) && !load.can_have_case() {
+                    bail!("a {} acts in every load case", load.label());
+                }
                 if !load.faces().is_empty() {
                     let m = s.ensure_mesh()?;
                     m.resolve_faces(load.faces())?;
@@ -1893,6 +2014,9 @@ impl Core {
                 let was_bolt = matches!(s.model.loads[li].load, Load::BoltPretension { .. });
                 let is_bolt = matches!(load, Load::BoltPretension { .. });
                 s.model.loads[li].load = load.clone();
+                if let Some(c) = case {
+                    s.model.loads[li].case = c;
+                }
                 if was_bolt || is_bolt {
                     s.touch_geometry();
                 } else {
@@ -2460,8 +2584,10 @@ impl Core {
             self.changed();
         };
         let prog = fem::Progress::new(&self.cancel, &cb);
+        let mut plain_rev = 0;
         let (model, mesh, project) = if tool == "topology_optimize" {
-            let (m, mesh, _) = self.prepare_mesh(true, &cb)?;
+            let (m, mesh, rev) = self.prepare_mesh(true, &cb)?;
+            plain_rev = rev;
             let proj = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).project_path.clone();
             (m, Some(mesh), proj)
         } else {
@@ -2540,17 +2666,28 @@ impl Core {
                         dir.join(format!("optimized-{stamp}.stl")).to_string_lossy().to_string()
                     }
                 };
+                let limits = topology_limits(a)?;
                 let settings = crate::topo::TopoSettings {
-                    volume_fraction: opt_num(a, "volume_fraction").unwrap_or(0.4),
-                    iterations: opt_num(a, "iterations").unwrap_or(40.0) as usize,
+                    volume_fraction: opt_num(a, "volume_fraction"),
+                    iterations: opt_num(a, "iterations").map_or(if limits.any() { 80 } else { 40 }, |v| v as usize),
                     filter_radius_mm: opt_num(a, "filter_radius_mm"),
                     penal: 3.0,
                     rules: design_rules(a)?,
+                    cases: load_cases(a)?,
+                    limits,
                 };
-                let tr = crate::topo::run(&model, &mesh, &settings, prog)?;
+                let mut tr = crate::topo::run(&model, &mesh, &settings, prog)?;
                 let ntri = crate::topo::write_stl(&mesh, &tr.density, 0.5, &path)?;
                 let mass = tr.results.quantities.iter().find(|q| q.name == "Mass of the kept shape").map_or(0.0, |q| q.value);
+                tr.results.info.mass_kg = mass;
                 let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if s.geom_rev != plain_rev {
+                    bail!("geometry changed during the optimization; run it again (the shape found for the old geometry is in {path})");
+                }
+                // the window may have put its own mesh in place meanwhile: the result lives on this one
+                s.mesh_mode = (s.model.mesh_with_enclosure(), false);
+                s.mesh = Some(mesh.clone());
+                s.mesh_rev = plain_rev;
                 s.results = Some(Arc::new(tr.results));
                 s.results_stale = false;
                 s.display.field = Field::Density;
@@ -2559,19 +2696,22 @@ impl Core {
                 s.revision += 1;
                 s.log(format!("Topology optimization: kept {} of {} elements, shape saved to {path}", tr.kept_elements, mesh.elems.len()));
                 drop(s);
+                let (label, unit) = tr.history_label.trim_end_matches(']').split_once(" [").unwrap_or(("Compliance", "J"));
                 crate::study::Study {
                     kind: "topology".into(),
                     message: format!(
-                        "Kept {} of {} elements ({:.0}%). Compliance {:.4e} → {:.4e} J. Mass {mass:.4} kg. Shape exported ({ntri} triangles) to {path}{}",
+                        "Kept {} of {} elements ({:.0}%). {}Mass {mass:.4} kg. Shape exported ({ntri} triangles) to {path}{}",
                         tr.kept_elements,
                         mesh.elems.len(),
                         tr.kept_elements as f64 / mesh.elems.len() as f64 * 100.0,
-                        tr.history.first().map(|h| h.1).unwrap_or(0.0),
-                        tr.history.last().map(|h| h.1).unwrap_or(0.0),
+                        // with limits the history is the mass of the half-dense layout, not of the finished shape
+                        if tr.limits.is_empty() { format!("{label} {:.4e} → {:.4e} {unit}. ", tr.history.first().map_or(0.0, |h| h.1), tr.history.last().map_or(0.0, |h| h.1)) } else { format!("{} of {} limits met. ", tr.limits.iter().filter(|l| l.met).count(), tr.limits.len()) },
                         tr.warnings.iter().map(|w| format!("\nWarning: {w}")).collect::<String>()
                     ),
                     stl_path: Some(path),
                     regions: tr.regions,
+                    history_label: tr.history_label.clone(),
+                    limits: tr.limits,
                     warnings: tr.warnings,
                     history: tr.history,
                     seconds: t0.elapsed().as_secs_f64(),
@@ -2689,7 +2829,7 @@ impl Core {
     fn prepare_mesh(&self, plain: bool, cb: &(dyn Fn(f64, &str) + Sync)) -> Result<(Model, Arc<Mesh>, u64)> {
         let (model, h, limit, mode, rev) = {
             let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if s.mesh_valid() {
+            if s.solve_mesh_valid() || plain && s.mesh_valid() {
                 let m = s.mesh.clone().unwrap();
                 if !plain || m.fitted.is_empty() {
                     return Ok((s.model.clone(), m, s.geom_rev));
@@ -2927,7 +3067,12 @@ pub fn tool_defs() -> Vec<Value> {
     let clear = json!({"type": "number", "description": "keep_out only: extra empty space on every side, mm (default 0)"});
     let mat = json!({"type": "string", "description": "Material name (see list_materials). Default: previous body's material or Structural Steel."});
     let name = json!({"type": "string", "description": "Body name (used as prefix of its face names)."});
-    let t = |n: &str, d: &str, props: Value, req: &[&str]| json!({"name": n, "description": d, "inputSchema": {"type": "object", "properties": props, "required": req}});
+    let t = |n: &str, d: &str, mut props: Value, req: &[&str]| {
+        if CASE_TOOLS.contains(&n) {
+            props["case"] = json!({"type": "string", "description": "Load case for topology_optimize: loads with the same case act together, loads without one act in every case. An ordinary solve applies all loads."});
+        }
+        json!({"name": n, "description": d, "inputSchema": {"type": "object", "properties": props, "required": req}})
+    };
     vec![
         t("get_model", "Get the whole model: bodies, materials, analysis type, supports/loads, mesh status, display state and faces the user has selected in the GUI.", json!({}), &[]),
         t("cancel", "Stop the running solve or study (it stops at its next progress step; results of a cancelled solve are discarded).", json!({}), &[]),
@@ -3024,7 +3169,7 @@ pub fn tool_defs() -> Vec<Value> {
         t("fit_surrogate", "Fit Gaussian-process response surfaces to the current study's designs and report their quality (leave-one-out RMSE and Q²) and which parameters drive each response.", json!({}), &[]),
         t("predict_surrogate", "Instant what-if: estimate every study response at new parameter values from the surrogate (with ±2σ uncertainty), without solving. Labelled 'not verified'; confirm with apply_design {values} + solve.", json!({"values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "{parameter target: value}; missing parameters use the middle of their range"}}), &["values"]),
         t("optimize_design", "Find parameter values that minimise or maximise a response subject to constraints, e.g. minimise mass with min:safety_factor >= 2. Latin-hypercube exploration + bounded Nelder-Mead. Use apply_design to adopt the result.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}}, "required": ["target", "min", "max"]}}, "objective": {"type": "object", "properties": {"response": {"type": "string"}, "goal": {"type": "string", "enum": ["minimize", "maximize"]}}, "required": ["response"]}, "constraints": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}}, "max_evaluations": {"type": "integer", "description": "default 30"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "objective"]),
-        t("topology_optimize", "SIMP topology optimization of the current Static Structural setup: keeps the stiffest material layout at the given volume fraction; elements under loads/supports stay solid. The design space comes from the bodies' roles: design (may be removed), keep (always solid), keep_out (always empty, with clearance_mm), start (where the first material goes). Reports mass, connected pieces and whether each region was respected. Shows the density field and exports the shape as an STL.", json!({"volume_fraction": {"type": "number", "description": "fraction to keep of the material that may be removed; keep regions come on top (default 0.4)"}, "iterations": {"type": "integer", "description": "default 40"}, "filter_radius_mm": {"type": "number", "description": "default 1.6 × element size"}, "export_path": {"type": "string"}, "keep_faces": {"type": "array", "items": {"type": "string"}, "description": "Faces with a solid layer behind them (bearing seats, mating faces)"}, "keep_depth_mm": {"type": "number", "description": "Thickness of that layer (default 2 elements)"}, "mirror": {"type": "array", "items": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number"}}, "required": ["axis", "at"]}, "description": "Mirror planes, at most one per axis, e.g. [{\"axis\": \"y\", \"at\": 30}]"}, "repeat": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "center": v3s("A point on the axis, mm"), "count": {"type": "integer"}}, "required": ["axis", "center", "count"], "description": "Equal copies around an axis (not together with mirror). Exact for 2 and 4 when the elements line up, otherwise to within an element."}}), &[]),
+        t("topology_optimize", "SIMP topology optimization of the current Static Structural, Thermal Stress or Steady Thermal setup. Without limits: the stiffest material layout (Steady Thermal: the best heat path) at the given volume fraction. With limits: the lightest shape that meets them. Elements under loads/supports and bodies that make heat stay solid. Loads can be split into cases (the loads' 'case'): the shape must work in each. The finished shape is solved again on its own mesh and every limit is judged on that ('limits' in the answer, with 'met'). The design space comes from the bodies' roles: design (may be removed), keep (always solid), keep_out (always empty, with clearance_mm), start (where the first material goes). Reports mass, connected pieces and whether each region was respected. Shows the density field and exports the shape as an STL.", json!({"volume_fraction": {"type": "number", "description": "fraction to keep of the material that may be removed; keep regions come on top (default 0.4). Not together with limits"}, "iterations": {"type": "integer", "description": "default 40, with limits 80 (plus up to 60 to correct the shape after checking it)"}, "load_cases": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "weight": {"type": "number", "description": "importance when looking for the stiffest shape (default 1)"}, "temperature_c": {"type": "number", "description": "uniform part temperature in this case (Static Structural)"}}, "required": ["name"]}, "description": "Weights and temperatures of load cases; only needed to change a default"}, "limits": {"type": "object", "properties": {"stress_mpa": {"type": "number", "description": "highest von Mises stress"}, "safety_factor": {"type": "number", "description": "instead of stress_mpa: yield strength / stress, per material"}, "stress_away_from": {"type": "array", "items": {"type": "string"}, "description": "faces near which stress is not judged (corners of a fixed support, where stress grows without end as elements shrink)"}, "stress_away_mm": {"type": "number", "description": "how near (default 2 elements)"}, "displacement": {"type": "array", "items": {"type": "object", "properties": {"faces": {"type": "array", "items": {"type": "string"}}, "max_mm": {"type": "number"}, "direction": {"description": "x, y, z or a vector: only movement along it (default: total movement)"}}, "required": ["faces", "max_mm"]}, "description": "largest movement of faces; the elements at these faces stay"}, "frequency_hz": {"type": "number", "description": "lowest allowed first natural frequency"}, "temperature_c": {"type": "number", "description": "highest temperature (Steady Thermal, Thermal Stress)"}}, "description": "Every limit holds in every load case. Finds the lightest shape that meets them"}, "filter_radius_mm": {"type": "number", "description": "default 1.6 × element size"}, "export_path": {"type": "string"}, "keep_faces": {"type": "array", "items": {"type": "string"}, "description": "Faces with a solid layer behind them (bearing seats, mating faces)"}, "keep_depth_mm": {"type": "number", "description": "Thickness of that layer (default 2 elements)"}, "mirror": {"type": "array", "items": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number"}}, "required": ["axis", "at"]}, "description": "Mirror planes, at most one per axis, e.g. [{\"axis\": \"y\", \"at\": 30}]"}, "repeat": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "center": v3s("A point on the axis, mm"), "count": {"type": "integer"}}, "required": ["axis", "center", "count"], "description": "Equal copies around an axis (not together with mirror). Exact for 2 and 4 when the elements line up, otherwise to within an element."}}), &[]),
         t("fatigue_life", "Stress-life (S-N) fatigue of the current stress result: adds Fatigue Life [cycles], Fatigue Damage and Fatigue Safety Factor fields. Static results: the solved load is cycled (fully_reversed, zero_based or stress ratio R) with a mean-stress correction. Harmonic / response spectrum results are amplitudes (fully reversed). Random vibration uses Steinberg's 3-band method over exposure_time_s. S-N data comes from the material (σf', b, endurance limit) or is estimated from the ultimate strength.", json!({"loading": {"type": "string", "enum": ["fully_reversed", "zero_based", "ratio"]}, "ratio": {"type": "number", "description": "stress ratio σmin/σmax for loading=ratio (e.g. 0.1)"}, "correction": {"type": "string", "enum": ["goodman", "gerber", "soderberg", "none"], "description": "mean-stress correction (default goodman)"}, "scale": {"type": "number", "description": "multiplier on the solved stresses (default 1)"}, "design_life": {"type": "number", "description": "required cycles for the safety factor (default 1e6)"}, "exposure_time_s": {"type": "number", "description": "random vibration exposure time in seconds (default 3600)"}}), &[]),
         t("make_report", "Write a self-contained HTML report (model, materials, loads, mesh, rendered views, results, pass/fail checks, study tables and charts). Default check: yield safety factor >= 1.", json!({"path": {"type": "string", "description": "default: next to the project, or ~/SimCraft/report-<time>.html"}, "title": {"type": "string"}, "checks": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}, "description": "e.g. [{response: 'max:von_mises', op: '<=', value: 150}]"}}), &[]),
         t("get_study", "Results of the last parameter study / optimization / topology run.", json!({}), &[]),
@@ -3076,6 +3221,15 @@ fn apply_cylindrical(cyl: &mut crate::results::CylindricalAxis, a: &Value) -> Re
     Ok(())
 }
 
+/// JSON name of the second number of a topology history.
+fn history_key(label: &str) -> &'static str {
+    match label {
+        "Mass [kg]" => "mass_kg",
+        "" | "Compliance [J]" => "compliance_j",
+        _ => "power_times_rise_wk",
+    }
+}
+
 fn study_json(st: &crate::study::Study) -> Value {
     let rows: Vec<Value> = st
         .runs
@@ -3109,10 +3263,13 @@ fn study_json(st: &crate::study::Study) -> Value {
     if let Some(p) = &st.stl_path {
         v["stl_path"] = json!(p);
         let stride = (st.history.len() / 12).max(1);
-        v["history"] = json!(st.history.iter().step_by(stride).map(|(i, c, f)| json!({"iteration": i, "compliance_j": crate::results::float(*c), "volume_fraction": crate::results::float(*f)})).collect::<Vec<_>>());
+        v["history"] = json!(st.history.iter().step_by(stride).map(|(i, c, f)| json!({"iteration": i, (history_key(&st.history_label)): crate::results::float(*c), "volume_fraction": crate::results::float(*f)})).collect::<Vec<_>>());
     }
     if !st.regions.is_empty() {
         v["regions"] = json!(st.regions);
+    }
+    if !st.limits.is_empty() {
+        v["limits"] = json!(st.limits);
     }
     if !st.warnings.is_empty() {
         v["warnings"] = json!(st.warnings);

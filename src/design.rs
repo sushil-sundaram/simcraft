@@ -3,7 +3,7 @@
 
 use crate::geometry::{Body, Role, Shape, StlData, V3, cross, dot, sub};
 use crate::mesh::Mesh;
-use crate::model::{Load, Model};
+use crate::model::{AnalysisType, Load, Model};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ pub struct Rules {
     /// Mirror planes: axis and position [mm], at most one per axis.
     pub mirror: Vec<(usize, f64)>,
     pub repeat: Option<Repeat>,
+    /// Faces whose movement is limited: like loaded faces, their elements stay.
+    pub watch_faces: Vec<String>,
 }
 
 /// `count` equal copies around an axis through `center`.
@@ -233,11 +235,17 @@ impl Space {
 
         // loads and supports act on material
         let (mut supports, mut loads) = (Vec::new(), Vec::new());
-        for it in &model.loads {
-            if it.load.faces().is_empty() {
-                continue;
-            }
-            let mut v: Vec<u32> = mesh.resolve_faces(it.load.faces())?.into_iter().map(|f| mesh.faces[f as usize].elem).filter(|&e| (e as usize) < ne).collect();
+        let kind = model.analysis.kind;
+        // with heat alone, what holds the temperature takes the place of a support
+        let heat_only = kind == AnalysisType::SteadyThermal;
+        let is_support = |l: &Load| if heat_only { matches!(l, Load::Temperature { .. } | Load::Convection { .. }) } else { is_support(l) };
+        for it in model.loads.iter().filter(|it| it.load.applies_to(kind)) {
+            let mut v: Vec<u32> = match &it.load {
+                // a part that makes heat is not material to remove
+                Load::HeatGeneration { .. } => crate::fem::heat_source(model, mesh, &it.load)?.0.into_iter().map(|e| e as u32).collect(),
+                l if l.faces().is_empty() => continue,
+                l => mesh.resolve_faces(l.faces())?.into_iter().map(|f| mesh.faces[f as usize].elem).filter(|&e| (e as usize) < ne).collect(),
+            };
             v.sort_unstable();
             v.dedup();
             let label = format!("{} #{}", it.load.label(), it.id);
@@ -247,10 +255,29 @@ impl Space {
                 bail!("{label} acts on space that keep-out {} empties ({empty} of {} elements): move the load or the keep-out", names(&who), v.len());
             }
             v.retain(|&e| !void[e as usize]);
+            if matches!(it.load, Load::Convection { .. }) {
+                // cooled surfaces may go: their film goes with them
+                if heat_only {
+                    supports.extend(v);
+                }
+                continue;
+            }
             for &e in &v {
                 keep[e as usize] = true;
             }
             if is_support(&it.load) { supports.extend(v) } else { loads.push((label, v)) }
+        }
+
+        if !rules.watch_faces.is_empty() {
+            for f in mesh.resolve_faces(&rules.watch_faces)? {
+                let e = mesh.faces[f as usize].elem as usize;
+                if e < ne && void[e] {
+                    bail!("a displacement limit looks at {}, which a keep-out empties: choose another face", rules.watch_faces.join(", "));
+                }
+                if e < ne {
+                    keep[e] = true;
+                }
+            }
         }
 
         let starts: Vec<&Body> = bodies(Role::Start).collect();
@@ -281,6 +308,11 @@ impl Space {
     /// Elements joined face to face with a support through elements that satisfy `solid`.
     fn reached(&self, mesh: &Mesh, solid: impl Fn(usize) -> bool) -> Vec<bool> {
         flood(mesh, &self.supports, &solid)
+    }
+
+    /// Elements that are solid and joined to a support.
+    pub fn held(&self, mesh: &Mesh, density: &[f64], threshold: f64) -> Vec<bool> {
+        self.reached(mesh, |e| density[e] >= threshold)
     }
 
     /// Judge the finished design: regions, warnings, number of connected pieces, loads that reach a support.
