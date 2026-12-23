@@ -18,7 +18,7 @@ fn group_pcb_components(bodies: &[Body]) -> (HashMap<String, Vec<usize>>, HashSe
         let refs: HashSet<&str> = pcb.footprints.iter().map(|f| f.reference.as_str()).collect();
         let mut kids = Vec::new();
         for (idx, b) in bodies.iter().enumerate() {
-            if b.name == parent.name || b.role != Role::Solid {
+            if b.name == parent.name || !b.role.is_solid() {
                 continue;
             }
             if matches!(b.shape, Shape::Box { .. }) && (refs.contains(b.name.as_str()) || refs.iter().any(|r| b.name.starts_with(&format!("{r}_")))) {
@@ -62,6 +62,8 @@ impl SimApp {
             }
             let (icon, c) = if b.role == Role::Enclosure {
                 ("⬚", Color32::from_rgb(80, 175, 225))
+            } else if let Some(c) = super::overlays::region_color(b.role) {
+                (if b.role == Role::Keep { "■" } else { "⬚" }, c)
             } else if b.op == Op::Add {
                 ("■", p.accent)
             } else {
@@ -85,6 +87,9 @@ impl SimApp {
                 }
                 if b.op == Op::Subtract {
                     ui.label(RichText::new("cut").small().color(p.weak));
+                }
+                if let Some(c) = super::overlays::region_color(b.role) {
+                    ui.label(RichText::new(b.role.label().replace('_', "-")).small().color(c));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     if ui.add(egui::Label::new(lbl).truncate().sense(Sense::click())).on_hover_text(format!("{tip}\nClick to edit")).clicked() {

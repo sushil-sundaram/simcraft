@@ -2,7 +2,7 @@
 //! software rasterizer fallback), BVH face picking, probes/path overlay, legend, and view toolbar.
 
 use super::gl_viewport::{DrawParams, UploadKey};
-use super::overlays::{draw_context_menu, draw_ghost_and_gizmo, draw_hover_highlight, draw_load_glyphs, draw_view_cube};
+use super::overlays::{draw_context_menu, draw_ghost_and_gizmo, draw_hover_highlight, draw_load_glyphs, draw_regions, draw_view_cube};
 use super::{DrawerTab, Form, MeshJob, RenderKey, SelectMode, SimApp};
 use crate::geometry::{add, dot, scale};
 use crate::render;
@@ -386,6 +386,9 @@ impl SimApp {
         draw_hover_highlight(self, &cam_copy, rect, &painter, &mesh, hover_fid);
         if self.show_glyphs && !display.show_results {
             draw_load_glyphs(&cam_copy, rect, &painter, &model, &mesh, self.sel_load, &display.hidden_bodies);
+        }
+        if !display.show_results {
+            draw_regions(&cam_copy, rect, &painter, &model.bodies, &display.hidden_bodies);
         }
         draw_ghost_and_gizmo(self, ui, &cam_copy, rect, &painter, Some(&mesh));
         let text_col = if self.dark { Color32::from_gray(235) } else { Color32::from_gray(25) };

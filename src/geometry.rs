@@ -280,8 +280,37 @@ fn one() -> f64 {
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     #[default]
+    #[serde(alias = "design")]
     Solid,
     Enclosure,
+    /// Material that topology optimisation never removes.
+    Keep,
+    /// Space that topology optimisation leaves empty. Not meshed; ordinary solves ignore it.
+    #[serde(rename = "keep_out")]
+    KeepOut,
+    /// Where topology optimisation puts its first material. Not meshed; ordinary solves ignore it.
+    Start,
+}
+
+impl Role {
+    /// Meshed as solid material.
+    pub fn is_solid(self) -> bool {
+        matches!(self, Role::Solid | Role::Keep)
+    }
+    /// Only marks space for topology optimisation.
+    pub fn is_marker(self) -> bool {
+        matches!(self, Role::KeepOut | Role::Start)
+    }
+    /// Name used by the tools and the window.
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Solid => "design",
+            Role::Enclosure => "enclosure",
+            Role::Keep => "keep",
+            Role::KeepOut => "keep_out",
+            Role::Start => "start",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,6 +323,12 @@ pub struct Body {
     pub material: String,
     #[serde(default)]
     pub role: Role,
+    /// Keep-out bodies: extra empty space on every side [mm].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub clearance_mm: f64,
+}
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 pub fn default_material() -> String {
     "Structural Steel".to_string()

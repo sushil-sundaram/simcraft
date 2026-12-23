@@ -693,6 +693,7 @@ fn step_round_trip_project_save_open_edit_transform_and_undo() {
         op: Default::default(),
         material: simcraft::geometry::default_material(),
         role: Default::default(),
+        clearance_mm: 0.0,
     });
     let ext_proj = ws.join("untrusted.simcraft");
     s_ext.save(ext_proj.to_str().unwrap()).unwrap();

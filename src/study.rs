@@ -105,6 +105,11 @@ pub struct Study {
     /// Topology optimization: (iteration, compliance [J], volume fraction).
     #[serde(default)]
     pub history: Vec<(usize, f64, f64)>,
+    /// Topology optimization: keep and keep-out regions, and what to know about the shape.
+    #[serde(default)]
+    pub regions: Vec<crate::design::Region>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     #[serde(default)]
     pub convergence_steps: Vec<ConvergenceStep>,
     #[serde(default)]

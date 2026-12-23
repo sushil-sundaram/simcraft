@@ -553,6 +553,11 @@ pub(super) struct OptUi {
     pub whatif_pred: Option<Value>,
     pub vf: f64,
     pub iters: usize,
+    /// Topology: mirror plane per axis (on, position mm).
+    pub mirror: [(bool, f64); 3],
+    /// Topology: faces with a solid layer behind them, and its depth [mm].
+    pub keep_faces: Vec<String>,
+    pub keep_depth: f64,
     pub conv_custom_h: bool,
     pub conv_base_h: f64,
     pub conv_target_err: f64,
@@ -575,6 +580,7 @@ pub(super) struct BodyDraft {
     pub name: String,
     pub op: crate::geometry::Op,
     pub role: crate::geometry::Role,
+    pub clearance_mm: f64,
     pub material: String,
     pub shape: crate::geometry::Shape,
 }
@@ -749,7 +755,7 @@ impl SimApp {
             gizmo_drag: None,
             highlight_point: None,
             show_mcp: std::env::var_os("SIMCRAFT_OPEN_CONNECT").is_some(),
-            opt: OptUi { max_evals: 12, bayes: true, vf: 0.4, iters: 40, conv_base_h: 4.0, conv_target_err: 1.0, objective: "mass".into(), ..Default::default() },
+            opt: OptUi { max_evals: 12, bayes: true, vf: 0.4, iters: 40, keep_depth: 3.0, conv_base_h: 4.0, conv_target_err: 1.0, objective: "mass".into(), ..Default::default() },
             path: PathUi { samples: 50, to: [100.0, 0.0, 0.0], ..Default::default() },
             planner: Planner { open: open_planner, ..Default::default() },
             drawer,
@@ -1201,6 +1207,12 @@ impl eframe::App for SimApp {
                     let v = theme::material_edit_json(mat, format!("{} (custom)", mat.name));
                     self.mat_edit = Some((mat.name.clone(), v));
                 }
+            }
+            if q["form"].as_str() == Some("topology") {
+                self.sel_body = None;
+                self.sel_load = None;
+                self.form = Form::Topology;
+                self.props_open = true;
             }
             if let Some(t) = q["help"].as_str() {
                 self.open_help(t);

@@ -255,6 +255,7 @@ pub fn build_html(inp: &ReportInput) -> Result<String> {
     for b in &m.bodies {
         let role = match (b.role, b.op) {
             (Role::Enclosure, _) => "enclosure",
+            (Role::Keep | Role::KeepOut | Role::Start, _) => b.role.label(),
             (_, Op::Subtract) => "cut",
             _ => "solid",
         };
