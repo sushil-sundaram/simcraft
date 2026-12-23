@@ -514,7 +514,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
     match kind {
         StaticStructural if model.analysis.large_deflection => crate::hyper::solve(model, mesh, prog, &mut res)?,
         StaticStructural => {
-            if let Some(m) = mesh.materials.iter().find(|m| m.hyperelastic.is_some()) {
+            if let Some(m) = mesh.used_materials().find(|m| m.hyperelastic.is_some()) {
                 res.warnings.push(format!("{} is rubber-like: this linear analysis uses its initial modulus, valid for small strains only — turn on large deflection for stretches beyond a few percent", m.name));
             }
             structural(model, mesh, None, prog, &mut res)?
@@ -1327,7 +1327,7 @@ fn structural_bcs_len(model: &Model, mesh: &Mesh, total_nodes: usize) -> Result<
 /// assembled direct / Jacobi-PCG solvers (`SIMCRAFT_MG=0/1` overrides).
 pub const MG_MIN_ELEMENTS: usize = 60_000;
 
-fn use_multigrid(model: &Model, mesh: &Mesh) -> bool {
+pub(crate) fn use_multigrid(model: &Model, mesh: &Mesh) -> bool {
     if mesh.octree || !mesh.shell.is_empty() || !mesh.contacts.is_empty()
         || !mesh.pretensions.is_empty()
         || model.loads.iter().any(|l| {

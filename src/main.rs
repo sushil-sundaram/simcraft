@@ -1,4 +1,4 @@
-use simcraft::{bench, bridge, gui, mcp, session};
+use simcraft::{batch, bench, bridge, gui, mcp, session};
 
 const HELP: &str = "SimCraft — FEA simulation
 
@@ -7,6 +7,14 @@ USAGE:
   simcraft mcp [--workspace DIR]            run the MCP server on stdio (for Claude Code, Antigravity, …)
   simcraft serve [--port N] [--workspace DIR]
                                             headless server for scripts (pysimcraft), no window
+  simcraft run CASE --out DIR [--root DIR] [--gpu] [--workspace DIR]
+                                            solve a case file (JSON or YAML) without a window and write
+                                            DIR/result.json; exits 0 if every check passes, 1 if one
+                                            fails, 2 if the run could not complete. Files the case reads
+                                            are relative to --root (default: this directory). CPU only
+                                            unless --gpu
+  simcraft run CASE --estimate [--root DIR] [--gpu]
+                                            print the memory the case needs, without solving
   simcraft schema                           print every tool with its JSON schema
   simcraft bench [--quick] [--filter TEXT] [--out DIR] [--compare FILE] [--template]
                                             run the benchmark suite (bench.json + bench.html in DIR,
@@ -68,6 +76,10 @@ fn main() {
                 }
             }
         }
+        Some("run") => {
+            apply_workspace_arg(&args);
+            std::process::exit(run_case(&args[1..]));
+        }
         Some("bench") => {
             if args.iter().any(|a| a == "--template") {
                 println!("{}", serde_json::to_string_pretty(&bench::template()).unwrap());
@@ -98,7 +110,7 @@ fn main() {
             }
         }
         Some("-h") | Some("--help") | Some("help") => println!("{HELP}"),
-        Some("--version") | Some("-V") => println!("simcraft {}", env!("CARGO_PKG_VERSION")),
+        Some("--version") | Some("-V") => println!("simcraft {} ({})", batch::VERSION, batch::COMMIT),
         Some("gui") => run_gui(args.get(1).cloned()),
         Some(p) if !p.starts_with('-') => run_gui(Some(p.to_string())),
         None => run_gui(None),
@@ -107,6 +119,64 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// `simcraft run`: returns the exit code.
+fn run_case(args: &[String]) -> i32 {
+    let usage = |m: &str| {
+        eprintln!("simcraft run: {m}\nusage: simcraft run CASE --out DIR [--root DIR] [--gpu] | simcraft run CASE --estimate [--root DIR] [--gpu]");
+        2
+    };
+    let (mut case, mut out, mut root, mut gpu, mut estimate) = (None, None, ".".to_string(), false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--gpu" => gpu = true,
+            "--estimate" => estimate = true,
+            "--out" | "--root" | "--workspace" => {
+                let Some(v) = it.next() else { return usage(&format!("{a} needs a directory")) };
+                match a.as_str() {
+                    "--out" => out = Some(v.clone()),
+                    "--root" => root = v.clone(),
+                    _ => {} // applied by the caller
+                }
+            }
+            o if o.starts_with('-') => return usage(&format!("unknown option {o}")),
+            c if case.is_none() => case = Some(c.to_string()),
+            c => return usage(&format!("one case at a time (got a second: {c})")),
+        }
+    }
+    let Some(case) = case else { return usage("which case file?") };
+    if out.is_none() && !estimate {
+        return usage("--out DIR is needed for the results");
+    }
+    let opts = batch::Options { case: case.into(), out: out.unwrap_or_default().into(), root: root.into(), gpu };
+    if estimate {
+        return match batch::estimate(&opts) {
+            Ok(v) => {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                0
+            }
+            Err(e) => {
+                eprintln!("simcraft run: {e:#}");
+                2
+            }
+        };
+    }
+    let o = batch::run(&opts);
+    let r = &o.result;
+    for c in r["checks"].as_array().into_iter().flatten() {
+        let note = c["error"].as_str().map(|e| format!("  ({e})")).unwrap_or_default();
+        println!("{} {}: {} {} {}{note}", if c["pass"] == true { "PASS" } else { "FAIL" }, c["name"].as_str().unwrap_or(""), c["value"], c["op"].as_str().unwrap_or(""), c["limit"]);
+    }
+    for w in r["warnings"].as_array().into_iter().flatten() {
+        eprintln!("warning: {}", w.as_str().unwrap_or(""));
+    }
+    if let Some(e) = r["error"].as_str() {
+        eprintln!("simcraft run: {e}");
+    }
+    println!("{}: {} -> {}", r["id"].as_str().unwrap_or("case"), r["status"].as_str().unwrap_or("error"), opts.out.join("result.json").display());
+    o.exit_code
 }
 
 /// Keep the GUI on the integrated GPU. On hybrid laptops (e.g. AMD iGPU + NVIDIA dGPU) the

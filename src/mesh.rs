@@ -1163,6 +1163,14 @@ pub fn build_for_octree_adaptive_cancellable(
 }
 
 impl Mesh {
+    /// Materials the elements are made of (`materials` lists the whole library).
+    pub fn used_materials(&self) -> impl Iterator<Item = &Material> {
+        let mut used = vec![false; self.materials.len()];
+        for &m in self.elem_mat.iter().chain(self.shell.quads.iter().map(|q| &q.mat)) {
+            used[m as usize] = true;
+        }
+        self.materials.iter().zip(used).filter_map(|(m, u)| u.then_some(m))
+    }
     /// Mesh with no elements (a model made only of sheet bodies).
     pub fn empty(h: f64, materials: &[Material]) -> Mesh {
         Mesh {

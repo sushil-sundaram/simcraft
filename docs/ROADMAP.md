@@ -53,6 +53,23 @@ Sizes: **S** ≈ one session, **M** ≈ 2–3, **L** ≈ 4–6, **XL** > 6.
 | P2.10 | Eddy currents and induction heating | L | nodal A,v–A (edge elements not needed) | done |
 | P2.11 | Shell elements for sheet bodies | L | depends on P2.3 (STEP sheet bodies) | done |
 
+## Phase 3 — generative design for robot-studio (2026-12-23)
+
+Turns "find the stiffest shape" into checked, buildable outcomes that a script can ask for. In build order:
+
+| # | Item | State |
+|---|---|---|
+| P3.1 | Batch runs without the GUI: `simcraft run`, face selectors, checks, exit codes, input fingerprints, seed, memory estimate (`tests/batch.rs`; design in `docs/superpowers/specs/2026-12-23-batch-run-design.md`) | done |
+| P3.2 | Design space from the robot: keep and keep-out regions, starting shape, symmetry, `gen_design.yaml` | planned |
+| P3.3 | Several weighted load cases; stress, displacement and first-mode limits; heat | planned |
+| P3.4 | Manufacturing limits: member size, overhang, milling / extrusion direction, sheet | planned |
+| P3.5 | Smooth watertight result and STEP export; automatic re-check of each outcome | planned |
+| P3.6 | Optimise a FreeCAD part's own parameters through a rebuild callback | planned |
+| P3.7 | Many outcomes: material × process, Pareto front, rough cost and time | planned |
+
+Later: motor torque and cogging, high-permeability magnetostatics, imported PCB traces in the FDTD grid,
+AC power integrity, component 3D models, benchmark results published with each release.
+
 See also the **Platform, Security, UX & Architecture track** below (`P2.S`, `P2.A1`, `P2.A2`, `P2.U`, `P2.W`; checklist in `todo.md`) — `P2.S` and `P2.A1` are prerequisites before `P2.3` (STEP) and `P2.5` (octree).
 
 ### P2.0 Benchmark suite (S–M) — done

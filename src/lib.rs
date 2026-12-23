@@ -1,6 +1,7 @@
 //! SimCraft — finite-element simulation (structural, thermal, electromagnetic, fluid) with a
 //! simple desktop UI and an MCP server for AI agents.
 pub mod assistant;
+pub mod batch;
 pub mod bench;
 pub mod broadband;
 pub mod bridge;

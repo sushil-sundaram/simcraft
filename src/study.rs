@@ -406,6 +406,14 @@ fn eval_run(model: &Model, params: &[Parameter], values: Vec<f64>, responses: &[
     }
 }
 
+/// Combine a sampler's built-in seed with the user's: 0 keeps the built-in samples.
+fn mix(base: u64, seed: u64) -> u64 {
+    match base ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) {
+        0 => base, // xorshift would stay at 0
+        s => s,
+    }
+}
+
 /// Latin-hypercube samples in [0,1]^n (deterministic).
 fn lhs(n: usize, m: usize, seed: u64) -> Vec<Vec<f64>> {
     let mut s = seed;
@@ -433,14 +441,14 @@ fn denorm(params: &[Parameter], u: &[f64]) -> Vec<f64> {
 }
 
 /// Parameter study: full grid (≤ 400 designs) or Latin hypercube with `samples` designs.
-pub fn parameter_study(model: &Model, params: Vec<Parameter>, responses: Vec<String>, samples: Option<usize>, prog: StudyProg) -> Result<Study> {
+pub fn parameter_study(model: &Model, params: Vec<Parameter>, responses: Vec<String>, samples: Option<usize>, seed: u64, prog: StudyProg) -> Result<Study> {
     validate(model, &params)?;
     if responses.is_empty() {
         bail!("add at least one response (e.g. max:von_mises)");
     }
     let t0 = std::time::Instant::now();
     let designs: Vec<Vec<f64>> = match samples {
-        Some(m) => lhs(params.len(), m.clamp(2, 400), 0x5EED).into_iter().map(|u| denorm(&params, &u)).collect(),
+        Some(m) => lhs(params.len(), m.clamp(2, 400), mix(0x5EED, seed)).into_iter().map(|u| denorm(&params, &u)).collect(),
         None => {
             let steps: Vec<usize> = params.iter().map(|p| p.steps.unwrap_or(if params.len() == 1 { 6 } else { 4 }).clamp(2, 50)).collect();
             let total: usize = steps.iter().product();
@@ -492,7 +500,7 @@ fn violation(c: &[Constraint], vals: &[Option<f64>], offset: usize) -> Option<f6
 }
 
 /// Design optimization with constraints.
-pub fn optimize(model: &Model, params: Vec<Parameter>, objective: Objective, constraints: Vec<Constraint>, max_evals: usize, prog: StudyProg) -> Result<Study> {
+pub fn optimize(model: &Model, params: Vec<Parameter>, objective: Objective, constraints: Vec<Constraint>, max_evals: usize, seed: u64, prog: StudyProg) -> Result<Study> {
     validate(model, &params)?;
     for c in &constraints {
         if !matches!(c.op.as_str(), "<=" | ">=" | "<" | ">") {
@@ -542,7 +550,7 @@ pub fn optimize(model: &Model, params: Vec<Parameter>, objective: Objective, con
     // 1. exploration
     let m0 = (2 * n + 2).max(5).min(budget / 2).max(2);
     let mut best: (Vec<f64>, f64) = (vec![0.5; n], f64::INFINITY);
-    for u in lhs(n, m0, 0xC0FFEE) {
+    for u in lhs(n, m0, mix(0xC0FFEE, seed)) {
         let f = eval(&u, "doe", &mut runs, &mut scale)?;
         if f < best.1 {
             best = (u, f);
@@ -684,7 +692,7 @@ impl SurrogateSet {
 /// Bayesian (surrogate-based) optimisation: Gaussian processes on the objective and every
 /// constraint, next design = argmax expected improvement × probability of feasibility, each
 /// proposal verified with a real solve. `prior` runs (same parameters) are reused.
-pub fn surrogate_optimize(model: &Model, params: Vec<Parameter>, objective: Objective, constraints: Vec<Constraint>, max_solves: usize, prior: Vec<Run>, prog: StudyProg) -> Result<Study> {
+pub fn surrogate_optimize(model: &Model, params: Vec<Parameter>, objective: Objective, constraints: Vec<Constraint>, max_solves: usize, prior: Vec<Run>, seed: u64, prog: StudyProg) -> Result<Study> {
     use crate::surrogate::{Gp, big_phi, expected_improvement, nelder_mead};
     validate(model, &params)?;
     for c in &constraints {
@@ -717,7 +725,7 @@ pub fn surrogate_optimize(model: &Model, params: Vec<Parameter>, objective: Obje
     let ok_runs = |runs: &Vec<Run>| runs.iter().filter(|r| r.error.is_none()).count();
     if ok_runs(&runs) < n + 2 {
         let m0 = (2 * n + 2).min(budget.saturating_sub(1)).max(2);
-        for u in lhs(n, m0, 0xBA7E5) {
+        for u in lhs(n, m0, mix(0xBA7E5, seed)) {
             if solved >= budget {
                 break;
             }
@@ -729,7 +737,7 @@ pub fn surrogate_optimize(model: &Model, params: Vec<Parameter>, objective: Obje
         // fit surrogates to every verified design
         let data: Vec<&Run> = runs.iter().filter(|r| r.error.is_none() && r.responses.iter().all(|v| v.is_some())).collect();
         if data.len() < 3 {
-            let u: Vec<f64> = lhs(n, 1, 0xF00D + solved as u64).remove(0);
+            let u: Vec<f64> = lhs(n, 1, mix(0xF00D + solved as u64, seed)).remove(0);
             solve(&u, "doe", &mut runs, &mut solved)?;
             continue;
         }
@@ -755,7 +763,7 @@ pub fn surrogate_optimize(model: &Model, params: Vec<Parameter>, objective: Obje
             }
         };
         // candidates: space-filling set, then local refinement of the best few
-        let mut cands: Vec<(Vec<f64>, f64)> = lhs(n, 1500, 0xACE + solved as u64).into_iter().map(|u| {
+        let mut cands: Vec<(Vec<f64>, f64)> = lhs(n, 1500, mix(0xACE + solved as u64, seed)).into_iter().map(|u| {
             let a = acq(&u);
             (u, a)
         }).collect();
