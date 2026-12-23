@@ -2,6 +2,7 @@
 
 use super::theme::{card, group, primary, tool};
 use super::{DrawerTab, Form, LoadKind, SimApp, Tab};
+use crate::geometry::Role;
 use crate::model::AnalysisType;
 use crate::render;
 use crate::results::Field;
@@ -1003,8 +1004,56 @@ impl SimApp {
                         ui.add(egui::DragValue::new(&mut self.opt.iters).range(5..=200));
                     });
                 });
+                card(ui, &p, |ui| {
+                    ui.label(RichText::new("Design space").strong());
+                    let count = |r: Role| model.bodies.iter().filter(|b| b.role == r).count();
+                    ui.label(format!("{} keep, {} keep-out, {} starting shape", count(Role::Keep), count(Role::KeepOut), count(Role::Start)));
+                    ui.label(RichText::new("Set a body's role in its editor: click it in the Browser.").small().color(p.weak));
+                    ui.horizontal(|ui| {
+                        ui.label("Mirror");
+                        let (lo, hi) = crate::mesh::additive_bounds(&model.bodies);
+                        for (k, name) in ["x", "y", "z"].iter().enumerate() {
+                            let m = &mut self.opt.mirror[k];
+                            if ui.checkbox(&mut m.0, *name).on_hover_text("Same shape on both sides of a plane across this axis").changed() && m.0 {
+                                m.1 = 0.5 * (lo[k] + hi[k]);
+                            }
+                            if m.0 {
+                                let ls = self.units.len_scale();
+                                let mut v = m.1 * ls;
+                                if ui.add(egui::DragValue::new(&mut v).speed(0.1).suffix(self.units.len_suffix())).changed() {
+                                    m.1 = v / ls;
+                                }
+                            }
+                        }
+                    });
+                    let selected = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).selection.clone();
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!selected.is_empty(), egui::Button::new("Keep selected faces")).on_hover_text("Keep a solid layer behind the faces selected in the view").clicked() {
+                            self.opt.keep_faces = selected.clone();
+                        }
+                        if !self.opt.keep_faces.is_empty() {
+                            let ls = self.units.len_scale();
+                            let mut v = self.opt.keep_depth * ls;
+                            if ui.add(egui::DragValue::new(&mut v).speed(0.1).range(0.01..=f64::INFINITY).prefix("depth ").suffix(self.units.len_suffix())).changed() {
+                                self.opt.keep_depth = v / ls;
+                            }
+                            if ui.small_button("Clear").clicked() {
+                                self.opt.keep_faces.clear();
+                            }
+                        }
+                    });
+                    if !self.opt.keep_faces.is_empty() {
+                        ui.label(RichText::new(self.opt.keep_faces.join(", ")).small().color(p.weak));
+                    }
+                });
                 if ui.add_enabled(!busy, primary(&p, "Run topology")).clicked() {
-                    self.start_job("topology_optimize", json!({"volume_fraction": self.opt.vf, "iterations": self.opt.iters}));
+                    let mirror: Vec<_> = (0..3).filter(|&k| self.opt.mirror[k].0).map(|k| json!({"axis": (["x", "y", "z"][k]), "at": self.opt.mirror[k].1})).collect();
+                    let mut args = json!({"volume_fraction": self.opt.vf, "iterations": self.opt.iters, "mirror": mirror});
+                    if !self.opt.keep_faces.is_empty() {
+                        args["keep_faces"] = json!(self.opt.keep_faces);
+                        args["keep_depth_mm"] = json!(self.opt.keep_depth);
+                    }
+                    self.start_job("topology_optimize", args);
                 }
             }
         }

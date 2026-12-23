@@ -239,14 +239,22 @@ impl Session {
                 .bodies
                 .iter()
                 .rev()
-                .find(|b| b.op == Op::Add && b.role == Role::Solid)
+                .find(|b| b.op == Op::Add && b.role.is_solid())
                 .map(|b| b.material.clone())
                 .unwrap_or_else(default_material),
         };
-        self.model.bodies.push(Body { name: name.clone(), shape, op, material, role });
+        self.model.bodies.push(Body { name: name.clone(), shape, op, material, role, clearance_mm: 0.0 });
         self.touch_geometry();
         self.log(format!("Added body '{name}' ({})", if op == Op::Add { "add" } else { "subtract" }));
         Ok(name)
+    }
+    /// Add a body with the operation, material, role and clearance of a tool call.
+    fn add_body_args(&mut self, a: &Value, name: Option<&str>, kind: &str, shape: Shape) -> Result<String> {
+        let (op, role, clearance_mm) = (op(a)?, role(a)?.unwrap_or_default(), opt_num(a, "clearance_mm").unwrap_or(0.0));
+        check_role(&shape, op, role, clearance_mm)?;
+        let n = self.add_body_role(name, kind, shape, op, opt_str(a, "material"), role)?;
+        self.model.bodies.last_mut().unwrap().clearance_mm = clearance_mm;
+        Ok(n)
     }
     pub fn resolve_material(&self, name: &str) -> Result<Material> {
         let lib = self.model.materials();
@@ -261,7 +269,7 @@ impl Session {
             m.resolve_faces(load.faces())?;
         }
         if let Some(b) = load.body()
-            && !self.model.bodies.iter().any(|x| x.name.eq_ignore_ascii_case(b) && x.role == Role::Solid) {
+            && !self.model.bodies.iter().any(|x| x.name.eq_ignore_ascii_case(b) && x.role.is_solid()) {
                 bail!("no solid body named '{b}' (bodies: {:?})", self.model.bodies.iter().map(|x| x.name.clone()).collect::<Vec<_>>());
             }
         let id = self.model.next_id.max(1);
@@ -284,7 +292,7 @@ impl Session {
             .model
             .bodies
             .iter()
-            .map(|b| json!({"name": b.name, "operation": b.op, "material": b.material, "shape": b.shape}))
+            .map(|b| json!({"name": b.name, "operation": b.op, "role": b.role.label(), "clearance_mm": b.clearance_mm, "material": b.material, "shape": b.shape}))
             .collect();
         let loads: Vec<Value> = self
             .model
@@ -674,6 +682,67 @@ fn op(a: &Value) -> Result<Op> {
         o => bail!("operation must be 'add' or 'subtract', got '{o}'"),
     }
 }
+/// Design-space arguments of topology_optimize that are not bodies.
+fn design_rules(a: &Value) -> Result<crate::design::Rules> {
+    let ax = |v: &Value, what: &str| match v["axis"].as_str() {
+        Some("x") => Ok(0),
+        Some("y") => Ok(1),
+        Some("z") => Ok(2),
+        _ => Err(anyhow!("{what} needs \"axis\": \"x\", \"y\" or \"z\"")),
+    };
+    let mut r = crate::design::Rules { keep_depth_mm: opt_num(a, "keep_depth_mm"), ..Default::default() };
+    match a.get("keep_faces") {
+        None | Some(Value::Null) => {
+            if r.keep_depth_mm.is_some() {
+                bail!("keep_depth_mm needs keep_faces");
+            }
+        }
+        Some(Value::Array(v)) => r.keep_faces = v.iter().map(|f| f.as_str().map(String::from).ok_or_else(|| anyhow!("keep_faces must be face names"))).collect::<Result<_>>()?,
+        _ => bail!("keep_faces must be a list of face names"),
+    }
+    match a.get("mirror") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(v)) => {
+            for m in v {
+                r.mirror.push((ax(m, "a mirror plane")?, m["at"].as_f64().ok_or_else(|| anyhow!("a mirror plane needs \"at\": its position in mm"))?));
+            }
+        }
+        _ => bail!("mirror must be a list of {{\"axis\", \"at\"}}"),
+    }
+    match a.get("repeat") {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            let count = v["count"].as_u64().ok_or_else(|| anyhow!("repeat needs a whole \"count\""))? as usize;
+            r.repeat = Some(crate::design::Repeat { axis: ax(v, "repeat")?, center: v3(v, "center")?, count });
+        }
+    }
+    Ok(r)
+}
+fn role(a: &Value) -> Result<Option<Role>> {
+    Ok(Some(match opt_str(a, "role") {
+        None => return Ok(None),
+        Some("design" | "solid") => Role::Solid,
+        Some("keep") => Role::Keep,
+        Some("keep_out") => Role::KeepOut,
+        Some("start") => Role::Start,
+        Some(r) => bail!("role must be design, keep, keep_out or start, got '{r}'"),
+    }))
+}
+fn check_role(shape: &Shape, op: Op, role: Role, clearance_mm: f64) -> Result<()> {
+    if op == Op::Subtract && !matches!(role, Role::Solid) {
+        bail!("only added bodies have a role: a '{}' body cannot also subtract", role.label());
+    }
+    if shape.is_sheet() && role != Role::Solid {
+        bail!("a sheet body (shell elements) encloses no space, so it cannot be a '{}' region", role.label());
+    }
+    if !(clearance_mm.is_finite() && clearance_mm >= 0.0) {
+        bail!("clearance_mm must be 0 or more");
+    }
+    if clearance_mm > 0.0 && role != Role::KeepOut {
+        bail!("clearance_mm only applies to a keep_out body");
+    }
+    Ok(())
+}
 fn axis(a: &Value) -> Result<Axis> {
     match opt_str(a, "axis").unwrap_or("z").to_lowercase().as_str() {
         "x" => Ok(Axis::X),
@@ -851,13 +920,13 @@ impl Core {
             }
             "add_box" => {
                 let shape = Shape::Box { min: v3_or(a, "min", [0.0; 3])?, size: v3(a, "size")? };
-                let n = s.add_body(opt_str(a, "name"), "Box", shape, op(a)?, opt_str(a, "material"))?;
+                let n = s.add_body_args(a, opt_str(a, "name"), "Box", shape)?;
                 s.view_request = Some("fit".into());
                 Ok(Output::text(format!("Added box '{n}'. Its faces are {n}.xmin, {n}.xmax, {n}.ymin, {n}.ymax, {n}.zmin, {n}.zmax.")))
             }
             "add_cylinder" => {
                 let shape = Shape::Cylinder { base: v3_or(a, "base", [0.0; 3])?, axis: axis(a)?, radius: num(a, "radius")?, height: num(a, "height")? };
-                let n = s.add_body(opt_str(a, "name"), "Cylinder", shape, op(a)?, opt_str(a, "material"))?;
+                let n = s.add_body_args(a, opt_str(a, "name"), "Cylinder", shape)?;
                 s.view_request = Some("fit".into());
                 Ok(Output::text(format!("Added cylinder '{n}'. Its faces are {n}.side, {n}.bottom, {n}.top.")))
             }
@@ -892,7 +961,7 @@ impl Core {
             }
             "add_sphere" => {
                 let shape = Shape::Sphere { center: v3_or(a, "center", [0.0; 3])?, radius: num(a, "radius")? };
-                let n = s.add_body(opt_str(a, "name"), "Sphere", shape, op(a)?, opt_str(a, "material"))?;
+                let n = s.add_body_args(a, opt_str(a, "name"), "Sphere", shape)?;
                 s.view_request = Some("fit".into());
                 Ok(Output::text(format!("Added sphere '{n}'. Its face is {n}.surface.")))
             }
@@ -907,7 +976,7 @@ impl Core {
                 let ntri = data.tris.len();
                 let stem = resolved.file_stem().and_then(|x| x.to_str()).unwrap_or("Part").to_string();
                 let shape = Shape::Stl { path: path.clone(), scale: sc, offset: off, data: Some(data) };
-                let n = s.add_body(Some(opt_str(a, "name").unwrap_or(&stem)), "Part", shape, op(a)?, opt_str(a, "material"))?;
+                let n = s.add_body_args(a, Some(opt_str(a, "name").unwrap_or(&stem)), "Part", shape)?;
                 s.view_request = Some("fit".into());
                 Ok(Output::text(format!("Imported '{path}' as body '{n}' ({ntri} triangles, {nseg} smooth faces). Use list_faces to see face names.")))
             }
@@ -1454,7 +1523,7 @@ impl Core {
                     bail!("give two distinct solid bodies ('body_a' and 'body_b', or 'faces_a' and 'faces_b')");
                 }
                 for bn in [&body_a, &body_b] {
-                    if !s.model.bodies.iter().any(|b| b.name.eq_ignore_ascii_case(bn) && b.role == Role::Solid) {
+                    if !s.model.bodies.iter().any(|b| b.name.eq_ignore_ascii_case(bn) && b.role.is_solid()) {
                         bail!("no solid body named '{bn}'");
                     }
                 }
@@ -1705,6 +1774,26 @@ impl Core {
                         _ => bail!("operation must be add or subtract"),
                     };
                 }
+                if let Some(r) = role(a)? {
+                    if b.role == Role::Enclosure {
+                        bail!("'{}' is the enclosure; it cannot take another role", b.name);
+                    }
+                    b.role = r;
+                    if r != Role::KeepOut {
+                        b.clearance_mm = 0.0;
+                    }
+                }
+                if let Some(c) = opt_num(a, "clearance_mm") {
+                    b.clearance_mm = c;
+                }
+                check_role(&b.shape, b.op, b.role, b.clearance_mm)?;
+                if b.role.is_marker() && !old.role.is_marker() {
+                    let prefix = format!("{}.", b.name.to_lowercase());
+                    let used = |f: &str| f.eq_ignore_ascii_case(&b.name) || f.to_lowercase().starts_with(&prefix);
+                    if let Some(l) = s.model.loads.iter().find(|l| l.load.faces().iter().any(|f| used(f)) || l.load.body().is_some_and(used)) {
+                        bail!("load #{} is on '{}': a '{}' body is empty space, so remove that load first", l.id, b.name, b.role.label());
+                    }
+                }
                 if b.op == Op::Subtract && b.shape.is_sheet() {
                     bail!("a sheet body (shell elements) cannot subtract material");
                 }
@@ -1765,7 +1854,7 @@ impl Core {
                 }
                 s.touch_geometry();
                 s.log(format!("Edited body '{}'", b.name));
-                Ok(Output::json(json!({"edited": b.name, "shape": b.shape, "material": b.material, "operation": b.op})))
+                Ok(Output::json(json!({"edited": b.name, "shape": b.shape, "material": b.material, "operation": b.op, "role": b.role.label(), "clearance_mm": b.clearance_mm})))
             }
             "edit_load" => {
                 let id = num(a, "id")? as u32;
@@ -2456,9 +2545,11 @@ impl Core {
                     iterations: opt_num(a, "iterations").unwrap_or(40.0) as usize,
                     filter_radius_mm: opt_num(a, "filter_radius_mm"),
                     penal: 3.0,
+                    rules: design_rules(a)?,
                 };
                 let tr = crate::topo::run(&model, &mesh, &settings, prog)?;
                 let ntri = crate::topo::write_stl(&mesh, &tr.density, 0.5, &path)?;
+                let mass = tr.results.quantities.iter().find(|q| q.name == "Mass of the kept shape").map_or(0.0, |q| q.value);
                 let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.results = Some(Arc::new(tr.results));
                 s.results_stale = false;
@@ -2471,22 +2562,30 @@ impl Core {
                 crate::study::Study {
                     kind: "topology".into(),
                     message: format!(
-                        "Kept {} of {} elements ({:.0}%). Compliance {:.4e} → {:.4e} J. Shape exported ({ntri} triangles) to {path}",
+                        "Kept {} of {} elements ({:.0}%). Compliance {:.4e} → {:.4e} J. Mass {mass:.4} kg. Shape exported ({ntri} triangles) to {path}{}",
                         tr.kept_elements,
                         mesh.elems.len(),
                         tr.kept_elements as f64 / mesh.elems.len() as f64 * 100.0,
                         tr.history.first().map(|h| h.1).unwrap_or(0.0),
-                        tr.history.last().map(|h| h.1).unwrap_or(0.0)
+                        tr.history.last().map(|h| h.1).unwrap_or(0.0),
+                        tr.warnings.iter().map(|w| format!("\nWarning: {w}")).collect::<String>()
                     ),
                     stl_path: Some(path),
+                    regions: tr.regions,
+                    warnings: tr.warnings,
                     history: tr.history,
                     seconds: t0.elapsed().as_secs_f64(),
                     ..Default::default()
                 }
             }
         };
-        let out = study_json(&study);
+        let mut out = study_json(&study);
         let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if study.kind == "topology"
+            && let Some(r) = &s.results
+        {
+            out["quantities"] = json!(r.quantities);
+        }
         s.log(study.message.clone());
         s.study = Some(study);
         s.revision += 1;
@@ -2619,7 +2718,8 @@ impl Core {
         let path = resolved.to_string_lossy().to_string();
         let sc = opt_num(a, "scale").unwrap_or(1.0);
         let off = v3_or(a, "offset", [0.0; 3])?;
-        let operation = op(a)?;
+        op(a)?;
+        role(a)?;
         let mat_arg = opt_str(a, "material").map(String::from);
         let name_arg = opt_str(a, "name").map(str::trim).filter(|s| !s.is_empty()).map(String::from);
         let sheet_t = opt_num(a, "thickness").unwrap_or(crate::shell::DEFAULT_THICKNESS_MM);
@@ -2666,7 +2766,7 @@ impl Core {
                     thickness: data.sheet.then_some(sheet_t),
                     data: Some(data.clone()),
                 };
-                let bname = s.add_body(Some(&want_name), "Part", shape, operation, mat_arg.as_deref())?;
+                let bname = s.add_body_args(a, Some(&want_name), "Part", shape)?;
                 total_vol += data.volume_mm3;
                 summary.push(json!({
                     "name": bname,
@@ -2823,6 +2923,8 @@ pub fn tool_defs() -> Vec<Value> {
     let v3s = |d: &str| json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": d});
     let faces = json!({"type": "array", "items": {"type": "string"}, "description": "Face names from list_faces (e.g. \"Plate.zmin\", \"Hole.side\"), a body name for all its faces, bbox.xmin..bbox.zmax for the extreme planar faces, or \"all\"."});
     let op = json!({"type": "string", "enum": ["add", "subtract"], "description": "add = union material, subtract = cut a hole/pocket. Bodies are applied in order."});
+    let role = json!({"type": "string", "enum": ["design", "keep", "keep_out", "start"], "description": "What topology_optimize may do here. design (default): material it may remove. keep: material that always stays. keep_out: space that stays empty (another part, a cable, a tool path). start: where the first material is placed. keep_out and start bodies are not meshed and do not affect ordinary solves."});
+    let clear = json!({"type": "number", "description": "keep_out only: extra empty space on every side, mm (default 0)"});
     let mat = json!({"type": "string", "description": "Material name (see list_materials). Default: previous body's material or Structural Steel."});
     let name = json!({"type": "string", "description": "Body name (used as prefix of its face names)."});
     let t = |n: &str, d: &str, props: Value, req: &[&str]| json!({"name": n, "description": d, "inputSchema": {"type": "object", "properties": props, "required": req}});
@@ -2832,17 +2934,17 @@ pub fn tool_defs() -> Vec<Value> {
         t("get_status", "Solver progress, last error and recent log lines.", json!({}), &[]),
         t("preflight", "Pre-solve readiness check against physics solver requirements (supports, loads, enclosures, mesh wavelength).", json!({}), &[]),
         t("new_model", "Discard everything and start an empty model.", json!({}), &[]),
-        t("add_box", "Add a rectangular block (mm). Faces: <name>.xmin/xmax/ymin/ymax/zmin/zmax.", json!({"name": name, "min": v3s("Min corner [x,y,z] mm (default origin)"), "size": v3s("Size [dx,dy,dz] mm"), "operation": op, "material": mat}), &["size"]),
-        t("add_cylinder", "Add a cylinder (mm) or, with operation=subtract, drill a hole. Faces: <name>.side/bottom/top.", json!({"name": name, "base": v3s("Centre of the bottom cap [x,y,z] mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number", "description": "Length along the axis from base"}, "operation": op, "material": mat}), &["radius", "height"]),
+        t("add_box", "Add a rectangular block (mm). Faces: <name>.xmin/xmax/ymin/ymax/zmin/zmax.", json!({"name": name, "min": v3s("Min corner [x,y,z] mm (default origin)"), "size": v3s("Size [dx,dy,dz] mm"), "operation": op, "role": role, "clearance_mm": clear, "material": mat}), &["size"]),
+        t("add_cylinder", "Add a cylinder (mm) or, with operation=subtract, drill a hole. Faces: <name>.side/bottom/top.", json!({"name": name, "base": v3s("Centre of the bottom cap [x,y,z] mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number", "description": "Length along the axis from base"}, "operation": op, "role": role, "clearance_mm": clear, "material": mat}), &["radius", "height"]),
         t("add_plate", "Add a flat sheet body meshed with shell elements (MITC4): the parallelogram corner 'origin' + s·u + t·v, with 'thickness' mm. For thin walls, panels and sheet metal (thickness ≪ width). Selectors: <name>.face (surface, normal u × v; pressure pushes against the normal), <name>.edge0 (t = 0, along u), edge1 (s = 1), edge2 (t = 1), edge3 (s = 0), <name>.corner0..3 at (0,0), (1,0), (1,1), (0,1). On edges: fixed support = clamped, displacement 0 = simply supported (rotation free), symmetry = edge in a symmetry plane. Overlap or touch a solid to bond the sheet to it. Static structural and modal only.", json!({"name": name, "origin": v3s("Corner [x,y,z] mm"), "u": v3s("First edge vector mm, e.g. [100,0,0]"), "v": v3s("Second edge vector mm, e.g. [0,50,0]"), "thickness": {"type": "number", "description": "Shell thickness mm"}, "material": mat}), &["u", "v", "thickness"]),
         t("add_cylinder_shell", "Add a cylindrical sheet (shell elements, MITC4): mid-surface radius 'radius' around 'axis' from 'base', 'length' long, spanning span_deg degrees from start_deg (360 = closed tube; the angle is measured from the next axis: z→x, x→y, y→z). For pipes, tanks, curved panels. Selectors: <name>.face; edge0 (base arc), edge1 (end line), edge2 (far arc), edge3 (start line), corner0..3 (open panels only; a closed tube has edge0 and edge2). Static structural and modal only.", json!({"name": name, "base": v3s("Centre of the base circle [x,y,z] mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number", "description": "Mid-surface radius mm"}, "length": {"type": "number"}, "start_deg": {"type": "number"}, "span_deg": {"type": "number", "description": "Angular extent (default 360)"}, "thickness": {"type": "number", "description": "Shell thickness mm"}, "material": mat}), &["radius", "length", "thickness"]),
-        t("add_sphere", "Add a sphere (mm). Face: <name>.surface.", json!({"name": name, "center": v3s("Centre mm"), "radius": {"type": "number"}, "operation": op, "material": mat}), &["radius"]),
+        t("add_sphere", "Add a sphere (mm). Face: <name>.surface.", json!({"name": name, "center": v3s("Centre mm"), "radius": {"type": "number"}, "operation": op, "role": role, "clearance_mm": clear, "material": mat}), &["radius"]),
         t("import_kicad", "Import a KiCad PCB (.kicad_pcb, KiCad 5–10): board outline and stack-up become a 'Board' body whose copper (tracks, pads, filled zones, vias) is homogenised per cell into orthotropic thermal conductivity; footprints larger than min_component_area_mm2 become component boxes named by reference (U1, Q2…). 'power' {reference: watts} adds heat sources. Then add convection/temperature boundaries (thermal) or an air enclosure + inlet (conjugate_heat_transfer). Board lies in XY, z from 0 to the thickness; top parts above, bottom parts below. Save the board in KiCad with zones filled.", json!({"path": {"type": "string"}, "name": {"type": "string", "description": "board body name (default Board)"}, "power": {"type": "object", "additionalProperties": {"type": "number"}, "description": "e.g. {\"U1\": 1.5, \"Q1\": 0.8} watts"}, "heights": {"type": "object", "additionalProperties": {"type": "number"}, "description": "component heights in mm by reference"}, "components": {"type": "boolean", "description": "create component boxes (default true)"}, "component_height_mm": {"type": "number", "description": "default component height (1 mm)"}, "min_component_area_mm2": {"type": "number", "description": "skip footprints smaller than this unless listed in power/heights (default 4)"}, "offset": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, "material": {"type": "string", "description": "laminate (default FR-4)"}}), &["path"]),
         t("pcb_nets", "List the nets of a KiCad board with their pads (REFERENCE.PAD), to choose 'from' / 'to' for pcb_dc. Uses the imported board unless 'path' is given.", json!({"path": {"type": "string"}}), &[]),
         t("pcb_dc", "DC current in one net of a KiCad board: resistance and voltage drop between two pads, Joule power, peak current density and where it occurs, current and IPC-2221 temperature rise of the tracks that carry it, and via currents. Pads are REFERENCE.PAD (e.g. U1.3 → J2.1). Uses the imported board's file unless 'path' is given.", json!({"path": {"type": "string", "description": ".kicad_pcb (default: the imported board)"}, "net": {"type": "string", "description": "net name (default: the net of 'from')"}, "from": {"type": "string", "description": "source pad, e.g. U1.3"}, "to": {"type": "string", "description": "sink pad, e.g. J2.1"}, "current": {"type": "number", "description": "amps (default 1)"}, "temperature_c": {"type": "number", "description": "copper temperature for resistivity (default 20 °C)"}}), &["from", "to"]),
-        t("import_stl", "Import a closed STL solid (e.g. exported from SolidCraft / Fusion 360). Smooth regions become faces <name>.face0, face1 …", json!({"path": {"type": "string", "description": "Absolute path to .stl"}, "scale": {"type": "number", "description": "Multiply coordinates (use 1000 if the STL is in metres)"}, "offset": v3s("Translation mm"), "name": name, "operation": op, "material": mat}), &["path"]),
-        t("import_step", "Import a STEP CAD solid or multi-part assembly (.step / .stp). Open surfaces (surface models, sheet metal mid-surfaces) become sheet bodies meshed with shell elements of the given 'thickness'; their boundary loops are <name>.edge0, edge1, … (longest first). Automatically converts STEP length units (mm, m, in…) to millimetres, preserves assembly placements and part names, and keeps exact B-rep surfaces for boundary fitting.", json!({"path": {"type": "string", "description": "Path to .step or .stp"}, "scale": {"type": "number", "description": "Optional extra scale factor on top of STEP unit conversion (default 1.0)"}, "offset": v3s("Translation mm"), "name": {"type": "string", "description": "Body name (single solid) or name prefix (assembly)"}, "thickness": {"type": "number", "description": "Shell thickness mm for open surfaces (sheet bodies), default 1"}, "operation": op, "material": mat}), &["path"]),
-        t("edit_body", "Change an existing body: any shape field (box: min, size; cylinder: base, axis, radius, height; sphere: center, radius; STL/STEP: scale, offset; board: offset; plate: origin, u, v, thickness; cylindrical sheet: base, axis, radius, length, start_deg, span_deg, thickness; STEP sheet: thickness), material, operation (add/subtract) or new_name (loads on it follow the rename). Undoable.", json!({"name": {"type": "string"}, "new_name": {"type": "string"}, "material": {"type": "string"}, "operation": {"type": "string", "enum": ["add", "subtract"]}, "min": v3s("box corner mm"), "size": v3s("box size mm"), "base": v3s("cylinder base centre mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number"}, "center": v3s("sphere centre mm"), "scale": {"type": "number"}, "offset": v3s("STL / STEP / board offset mm"), "origin": v3s("plate corner mm"), "u": v3s("plate edge u mm"), "v": v3s("plate edge v mm"), "thickness": {"type": "number", "description": "sheet thickness mm"}, "length": {"type": "number", "description": "cylindrical sheet length mm"}, "start_deg": {"type": "number"}, "span_deg": {"type": "number"}}), &["name"]),
+        t("import_stl", "Import a closed STL solid (e.g. exported from SolidCraft / Fusion 360). Smooth regions become faces <name>.face0, face1 …", json!({"path": {"type": "string", "description": "Absolute path to .stl"}, "scale": {"type": "number", "description": "Multiply coordinates (use 1000 if the STL is in metres)"}, "offset": v3s("Translation mm"), "name": name, "operation": op, "role": role, "clearance_mm": clear, "material": mat}), &["path"]),
+        t("import_step", "Import a STEP CAD solid or multi-part assembly (.step / .stp). Open surfaces (surface models, sheet metal mid-surfaces) become sheet bodies meshed with shell elements of the given 'thickness'; their boundary loops are <name>.edge0, edge1, … (longest first). Automatically converts STEP length units (mm, m, in…) to millimetres, preserves assembly placements and part names, and keeps exact B-rep surfaces for boundary fitting.", json!({"path": {"type": "string", "description": "Path to .step or .stp"}, "scale": {"type": "number", "description": "Optional extra scale factor on top of STEP unit conversion (default 1.0)"}, "offset": v3s("Translation mm"), "name": {"type": "string", "description": "Body name (single solid) or name prefix (assembly)"}, "thickness": {"type": "number", "description": "Shell thickness mm for open surfaces (sheet bodies), default 1"}, "operation": op, "role": role, "clearance_mm": clear, "material": mat}), &["path"]),
+        t("edit_body", "Change an existing body: any shape field (box: min, size; cylinder: base, axis, radius, height; sphere: center, radius; STL/STEP: scale, offset; board: offset; plate: origin, u, v, thickness; cylindrical sheet: base, axis, radius, length, start_deg, span_deg, thickness; STEP sheet: thickness), material, operation (add/subtract), role (design/keep/keep_out/start), clearance_mm or new_name (loads on it follow the rename). Undoable.", json!({"name": {"type": "string"}, "new_name": {"type": "string"}, "material": {"type": "string"}, "role": role, "clearance_mm": clear, "operation": {"type": "string", "enum": ["add", "subtract"]}, "min": v3s("box corner mm"), "size": v3s("box size mm"), "base": v3s("cylinder base centre mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number"}, "center": v3s("sphere centre mm"), "scale": {"type": "number"}, "offset": v3s("STL / STEP / board offset mm"), "origin": v3s("plate corner mm"), "u": v3s("plate edge u mm"), "v": v3s("plate edge v mm"), "thickness": {"type": "number", "description": "sheet thickness mm"}, "length": {"type": "number", "description": "cylindrical sheet length mm"}, "start_deg": {"type": "number"}, "span_deg": {"type": "number"}}), &["name"]),
         t("edit_load", "Change an existing support or load by id (see get_model): any of its fields, e.g. {id: 3, vector: [0, 0, -500]}, {id: 2, value_mpa: 4}, {id: 5, faces: [\"Plate.xmax\"]}. Undoable.", json!({"id": {"type": "integer"}}), &["id"]),
         t("transform_body", "Move, copy, pattern or mirror a body. move/copy/pattern use 'translate' [dx, dy, dz] mm (pattern: 'count' instances in total, each step 'translate' further); mirror uses 'axis' and the plane coordinate 'at' (copy: true by default). Copies get new names and no loads.", json!({"name": {"type": "string"}, "mode": {"type": "string", "enum": ["move", "copy", "pattern", "mirror"]}, "translate": v3s("offset mm"), "count": {"type": "integer"}, "axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number", "description": "mirror plane coordinate mm"}, "copy": {"type": "boolean"}}), &["name", "mode"]),
         t("get_help", "Read the SimCraft user guide: no arguments = table of contents; 'topic' = one section with its subsections (a number like '7' or a name like 'meshing', 'fatigue', 'KiCad'); 'query' = search the whole guide (ranked sections with snippets). Use it to learn how an analysis, load or result works.", json!({"topic": {"type": "string"}, "query": {"type": "string"}}), &[]),
@@ -2922,7 +3024,7 @@ pub fn tool_defs() -> Vec<Value> {
         t("fit_surrogate", "Fit Gaussian-process response surfaces to the current study's designs and report their quality (leave-one-out RMSE and Q²) and which parameters drive each response.", json!({}), &[]),
         t("predict_surrogate", "Instant what-if: estimate every study response at new parameter values from the surrogate (with ±2σ uncertainty), without solving. Labelled 'not verified'; confirm with apply_design {values} + solve.", json!({"values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "{parameter target: value}; missing parameters use the middle of their range"}}), &["values"]),
         t("optimize_design", "Find parameter values that minimise or maximise a response subject to constraints, e.g. minimise mass with min:safety_factor >= 2. Latin-hypercube exploration + bounded Nelder-Mead. Use apply_design to adopt the result.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}}, "required": ["target", "min", "max"]}}, "objective": {"type": "object", "properties": {"response": {"type": "string"}, "goal": {"type": "string", "enum": ["minimize", "maximize"]}}, "required": ["response"]}, "constraints": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}}, "max_evaluations": {"type": "integer", "description": "default 30"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "objective"]),
-        t("topology_optimize", "SIMP topology optimization of the current Static Structural setup: keeps the stiffest material layout at the given volume fraction; regions under loads/supports stay solid. Shows the density field and exports the shape as an STL.", json!({"volume_fraction": {"type": "number", "description": "fraction of material to keep (default 0.4)"}, "iterations": {"type": "integer", "description": "default 40"}, "filter_radius_mm": {"type": "number", "description": "default 1.6 × element size"}, "export_path": {"type": "string"}}), &[]),
+        t("topology_optimize", "SIMP topology optimization of the current Static Structural setup: keeps the stiffest material layout at the given volume fraction; elements under loads/supports stay solid. The design space comes from the bodies' roles: design (may be removed), keep (always solid), keep_out (always empty, with clearance_mm), start (where the first material goes). Reports mass, connected pieces and whether each region was respected. Shows the density field and exports the shape as an STL.", json!({"volume_fraction": {"type": "number", "description": "fraction to keep of the material that may be removed; keep regions come on top (default 0.4)"}, "iterations": {"type": "integer", "description": "default 40"}, "filter_radius_mm": {"type": "number", "description": "default 1.6 × element size"}, "export_path": {"type": "string"}, "keep_faces": {"type": "array", "items": {"type": "string"}, "description": "Faces with a solid layer behind them (bearing seats, mating faces)"}, "keep_depth_mm": {"type": "number", "description": "Thickness of that layer (default 2 elements)"}, "mirror": {"type": "array", "items": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number"}}, "required": ["axis", "at"]}, "description": "Mirror planes, at most one per axis, e.g. [{\"axis\": \"y\", \"at\": 30}]"}, "repeat": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "center": v3s("A point on the axis, mm"), "count": {"type": "integer"}}, "required": ["axis", "center", "count"], "description": "Equal copies around an axis (not together with mirror). Exact for 2 and 4 when the elements line up, otherwise to within an element."}}), &[]),
         t("fatigue_life", "Stress-life (S-N) fatigue of the current stress result: adds Fatigue Life [cycles], Fatigue Damage and Fatigue Safety Factor fields. Static results: the solved load is cycled (fully_reversed, zero_based or stress ratio R) with a mean-stress correction. Harmonic / response spectrum results are amplitudes (fully reversed). Random vibration uses Steinberg's 3-band method over exposure_time_s. S-N data comes from the material (σf', b, endurance limit) or is estimated from the ultimate strength.", json!({"loading": {"type": "string", "enum": ["fully_reversed", "zero_based", "ratio"]}, "ratio": {"type": "number", "description": "stress ratio σmin/σmax for loading=ratio (e.g. 0.1)"}, "correction": {"type": "string", "enum": ["goodman", "gerber", "soderberg", "none"], "description": "mean-stress correction (default goodman)"}, "scale": {"type": "number", "description": "multiplier on the solved stresses (default 1)"}, "design_life": {"type": "number", "description": "required cycles for the safety factor (default 1e6)"}, "exposure_time_s": {"type": "number", "description": "random vibration exposure time in seconds (default 3600)"}}), &[]),
         t("make_report", "Write a self-contained HTML report (model, materials, loads, mesh, rendered views, results, pass/fail checks, study tables and charts). Default check: yield safety factor >= 1.", json!({"path": {"type": "string", "description": "default: next to the project, or ~/SimCraft/report-<time>.html"}, "title": {"type": "string"}, "checks": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}, "description": "e.g. [{response: 'max:von_mises', op: '<=', value: 150}]"}}), &[]),
         t("get_study", "Results of the last parameter study / optimization / topology run.", json!({}), &[]),
@@ -3008,6 +3110,12 @@ fn study_json(st: &crate::study::Study) -> Value {
         v["stl_path"] = json!(p);
         let stride = (st.history.len() / 12).max(1);
         v["history"] = json!(st.history.iter().step_by(stride).map(|(i, c, f)| json!({"iteration": i, "compliance_j": crate::results::float(*c), "volume_fraction": crate::results::float(*f)})).collect::<Vec<_>>());
+    }
+    if !st.regions.is_empty() {
+        v["regions"] = json!(st.regions);
+    }
+    if !st.warnings.is_empty() {
+        v["warnings"] = json!(st.warnings);
     }
     if !st.convergence.is_empty() {
         v["convergence_steps"] = json!(st.convergence_steps);

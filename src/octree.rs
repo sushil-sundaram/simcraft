@@ -448,7 +448,7 @@ fn collect_refine_zones(
                 } else if sl == "all" {
                     matched = true;
                     for (bi, b) in bodies.iter().enumerate() {
-                        if b.role != Role::Solid {
+                        if !b.role.is_solid() {
                             continue;
                         }
                         let (lo, hi) = b.shape.bounds();
@@ -494,7 +494,7 @@ fn collect_refine_zones(
         // Automatic feature detection: curved holes/cylinders/spheres/tori, small STEP faces, thin walls
         if m.mesh.feature_refinement {
             for (bi, b) in bodies.iter().enumerate() {
-                if b.role != Role::Solid {
+                if !b.role.is_solid() {
                     continue;
                 }
                 let (blo, bhi) = b.shape.bounds();
@@ -768,7 +768,7 @@ pub fn build_octree_ex_model_cancellable(
         }
     }
 
-    let has_solid = bodies.iter().any(|b| b.op == Op::Add && b.role == Role::Solid);
+    let has_solid = bodies.iter().any(|b| b.op == Op::Add && b.role.is_solid());
     let has_encl = bodies.iter().any(|b| b.op == Op::Add && b.role == Role::Enclosure);
     let with_enclosure = with_enclosure && has_encl;
     if !has_solid && !with_enclosure {
@@ -819,11 +819,11 @@ pub fn build_octree_ex_model_cancellable(
             x
         };
         for a in 0..bodies.len() {
-            if bodies[a].role != Role::Solid || bodies[a].op != Op::Add {
+            if !bodies[a].role.is_solid() || bodies[a].op != Op::Add {
                 continue;
             }
             for b in (a + 1)..bodies.len() {
-                if bodies[b].role != Role::Solid || bodies[b].op != Op::Add {
+                if !bodies[b].role.is_solid() || bodies[b].op != Op::Add {
                     continue;
                 }
                 if !non_bonded.contains(&pair_key(a, b)) {
@@ -836,7 +836,7 @@ pub fn build_octree_ex_model_cancellable(
         }
         let mut map = HashMap::new();
         for bi in 0..bodies.len() {
-            if bodies[bi].role == Role::Solid && bodies[bi].op == Op::Add {
+            if bodies[bi].role.is_solid() && bodies[bi].op == Op::Add {
                 let r = find(&mut par, bi);
                 let nxt = map.len();
                 cgroup_of_body[bi] = *map.entry(r).or_insert(nxt);
@@ -863,7 +863,7 @@ pub fn build_octree_ex_model_cancellable(
     let mut leaf_map: HashMap<u64, usize> = HashMap::new();
     let add_boxes: Vec<(V3, V3)> = bodies
         .iter()
-        .filter(|b| b.op == Op::Add && (b.role == Role::Solid || (with_enclosure && b.role == Role::Enclosure)))
+        .filter(|b| b.op == Op::Add && (b.role.is_solid() || (with_enclosure && b.role == Role::Enclosure)))
         .map(|b| b.shape.bounds())
         .collect();
 
@@ -1018,7 +1018,7 @@ pub fn build_octree_ex_model_cancellable(
                 }
             }
         }
-        for (bi, b) in bodies.iter().enumerate().filter(|(_, b)| b.role == Role::Solid) {
+        for (bi, b) in bodies.iter().enumerate().filter(|(_, b)| b.role.is_solid()) {
             if !rcache.point_inside_body(bi, b, ctr) {
                 continue;
             }
@@ -1050,7 +1050,7 @@ pub fn build_octree_ex_model_cancellable(
                     let p = [origin[0] + lat[0] as f64 * h_min, origin[1] + lat[1] as f64 * h_min, origin[2] + lat[2] as f64 * h_min];
                     let mut m = 0u64;
                     for (bi, body) in bodies.iter().enumerate() {
-                        if body.role != Role::Solid {
+                        if !body.role.is_solid() {
                             continue;
                         }
                         if body.op == Op::Add {
@@ -1098,7 +1098,7 @@ pub fn build_octree_ex_model_cancellable(
         }
         let mut need_restore = vec![false; bodies.len()];
         for (bi, b) in bodies.iter().enumerate() {
-            if b.role == Role::Solid && b.op == Op::Add && has[bi] == 0 {
+            if b.role.is_solid() && b.op == Op::Add && has[bi] == 0 {
                 // Re-check centroid occupancy on existing leaves for this vanished body
                 for l in &leaves {
                     if !l.alive {
@@ -1568,12 +1568,12 @@ pub fn build_octree_ex_model_cancellable(
             }
             let n = dir_normal(f.dir);
             let hf = elem_size_mm[f.elem as usize];
-            let want = if f.outer { Role::Enclosure } else { Role::Solid };
             let owner_bi = elem_body[f.elem as usize] as usize;
             let is_split = split_face[fi];
             let mut best = (0usize, f64::INFINITY);
             for (bi, b) in bodies.iter().enumerate() {
-                if b.role != want {
+                let wanted = if f.outer { b.role == Role::Enclosure } else { b.role.is_solid() };
+                if !wanted {
                     continue;
                 }
                 if !f.outer {

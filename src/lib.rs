@@ -6,6 +6,7 @@ pub mod bench;
 pub mod broadband;
 pub mod bridge;
 pub mod cfd;
+pub mod design;
 pub mod dynamics;
 pub mod eddy;
 pub mod vector_mg;

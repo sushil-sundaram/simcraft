@@ -994,11 +994,16 @@ pub fn preflight_check(model: &Model, mesh: Option<&crate::mesh::Mesh>, elem_siz
         target_tab: target_tab.into(),
     };
 
-    let solids: Vec<&crate::geometry::Body> = model.bodies.iter().filter(|b| b.role == Role::Solid && b.op == Op::Add).collect();
+    let solids: Vec<&crate::geometry::Body> = model.bodies.iter().filter(|b| b.role.is_solid() && b.op == Op::Add).collect();
     if solids.is_empty() {
         out.push(item("geometry", "Needs Geometry", "Add at least one solid body (Box, Cylinder, Sphere, or STL).".into(), PreflightStatus::Fail, "geometry"));
     } else {
         out.push(item("geometry", "Geometry", format!("{} additive solid body(s) defined.", solids.len()), PreflightStatus::Pass, "geometry"));
+    }
+
+    let marks: Vec<&str> = model.bodies.iter().filter(|b| b.role.is_marker()).map(|b| b.name.as_str()).collect();
+    if !marks.is_empty() {
+        out.push(item("design_space", "Design space", format!("{} only shape a topology optimisation: an ordinary solve ignores them.", marks.join(", ")), PreflightStatus::Pass, "geometry"));
     }
 
     let mats = model.materials();

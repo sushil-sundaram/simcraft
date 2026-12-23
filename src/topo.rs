@@ -2,9 +2,11 @@
 //!
 //! Minimum compliance subject to a volume fraction, element densities ρ ∈ [ρmin, 1] with
 //! E(ρ) = Emin + ρᵖ (E − Emin), a distance-weighted sensitivity filter, and the classic
-//! optimality-criteria update. Elements under supports and loads are kept solid. The result
+//! optimality-criteria update. Elements under supports and loads are kept solid; `design` adds keep and
+//! keep-out regions, a starting shape and symmetry. The result
 //! (ρ ≥ 0.5) is exported as a closed STL made of the kept voxels' outer faces.
 
+use crate::design::Space;
 use crate::fem::{self, Assembled};
 use crate::mesh::{CORNER, Mesh};
 use crate::model::Model;
@@ -19,12 +21,15 @@ pub struct TopoSettings {
     pub iterations: usize,
     pub filter_radius_mm: Option<f64>,
     pub penal: f64,
+    pub rules: crate::design::Rules,
 }
 
 pub struct TopoResult {
     pub density: Vec<f64>,
     pub history: Vec<(usize, f64, f64)>,
     pub kept_elements: usize,
+    pub regions: Vec<crate::design::Region>,
+    pub warnings: Vec<String>,
     pub results: crate::results::Results,
 }
 
@@ -46,25 +51,28 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
     if support_nodes.is_empty() {
         bail!("add a support before optimizing");
     }
-    let f_ext = fem::external_forces(model, mesh, None)?;
+    // passive solid: elements owning supported or loaded faces, and keep regions
+    let space = Space::new(model, mesh, &s.rules)?;
+    let passive = &space.keep;
+    let f_ext = if space.void.contains(&true) {
+        // emptied space weighs nothing
+        let mut m = mesh.clone();
+        let n = m.materials.len();
+        let empty: Vec<_> = m.materials.iter().map(|x| crate::material::Material { density: 0.0, ..x.clone() }).collect();
+        m.materials.extend(empty);
+        for (e, _) in space.void.iter().enumerate().filter(|(_, v)| **v) {
+            m.elem_mat[e] += n as u16;
+        }
+        fem::external_forces(model, &m, None)?
+    } else {
+        fem::external_forces(model, mesh, None)?
+    };
     if f_ext.iter().all(|v| *v == 0.0) {
         bail!("add a load (force, pressure or gravity) before optimizing");
     }
-
-    // passive solid: elements owning supported or loaded faces
-    let mut passive = vec![false; ne];
-    for it in &model.loads {
-        if let Ok(fs) = mesh.resolve_faces(it.load.faces()) {
-            for f in fs {
-                if let Some(p) = passive.get_mut(mesh.faces[f as usize].elem as usize) {
-                    *p = true;
-                }
-            }
-        }
-    }
-    let design: Vec<usize> = (0..ne).filter(|&e| !passive[e]).collect();
+    let design: Vec<usize> = (0..ne).filter(|&e| !passive[e] && !space.void[e]).collect();
     if design.is_empty() {
-        bail!("every element is under a load or support; nothing left to optimize");
+        bail!("every element is under a load or support, or in a keep or keep-out region; nothing left to optimize");
     }
 
     // filter neighbourhoods on the voxel grid
@@ -106,7 +114,17 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
     let e0: Vec<f64> = mesh.elem_mat.iter().map(|&m| mesh.materials[m as usize].youngs_modulus_gpa * 1e9).collect();
     let emin_ratio = 1e-9;
     let rho_min = 1e-3;
-    let mut rho: Vec<f64> = (0..ne).map(|e| if passive[e] { 1.0 } else { s.volume_fraction }).collect();
+    let (inside, outside) = start_density(&space, &design, s.volume_fraction, rho_min);
+    let mut rho: Vec<f64> = (0..ne)
+        .map(|e| match &space.start {
+            _ if passive[e] => 1.0,
+            _ if space.void[e] => rho_min,
+            Some(m) if !m[e] => outside,
+            _ => inside,
+        })
+        .collect();
+    let free: Vec<Vec<u32>> = space.groups.iter().map(|g| g.iter().copied().filter(|&e| !passive[e as usize] && !space.void[e as usize]).collect::<Vec<u32>>()).filter(|g| !g.is_empty()).collect();
+    even_out(&mut rho, &free);
     let mut history = Vec::new();
     let mut last_u = vec![0.0; nn * 3];
     let iters = s.iterations.clamp(5, 300);
@@ -150,7 +168,7 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
         let compliance: f64 = (0..ne).map(|e| e0[e] * (emin_ratio + rho[e].powf(s.penal) * (1.0 - emin_ratio)) * ce[e]).sum();
         let dc: Vec<f64> = (0..ne).map(|e| -s.penal * rho[e].powf(s.penal - 1.0) * (1.0 - emin_ratio) * e0[e] * ce[e]).collect();
         // sensitivity filter
-        let dcf: Vec<f64> = (0..ne)
+        let mut dcf: Vec<f64> = (0..ne)
             .into_par_iter()
             .map(|e| {
                 let (mut num, mut den) = (0.0, 0.0);
@@ -161,6 +179,7 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
                 num / (rho[e].max(rho_min) * den.max(1e-30))
             })
             .collect();
+        even_out(&mut dcf, &free);
         // optimality criteria with bisection on the volume multiplier
         let target = s.volume_fraction * design.len() as f64;
         let (mut l1, mut l2) = (1e-30f64, 1e30f64);
@@ -205,6 +224,13 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
     let kept = rho.iter().filter(|r| **r >= 0.5).count();
     let (c0, cf) = (history.first().map(|h| h.1).unwrap_or(0.0), history.last().map(|h| h.1).unwrap_or(0.0));
     results.quantity("Kept material (ρ ≥ 0.5)", kept as f64 / ne as f64 * 100.0, "% of elements");
+    let vol = (mesh.h * 1e-3).powi(3);
+    let mass: f64 = (0..ne).filter(|&e| rho[e] >= 0.5).map(|e| mesh.materials[mesh.elem_mat[e] as usize].density * vol).sum();
+    let (regions, warnings, pieces, held) = space.judge(mesh, &rho, 0.5);
+    results.quantity("Mass of the kept shape", mass, "kg");
+    results.quantity("Connected pieces", pieces as f64, "");
+    results.quantity("Loads joined to a support", held as f64, "");
+    results.quantity("Regions not respected", regions.iter().filter(|r| !r.respected).count() as f64, "");
     results.quantity("Compliance, first iteration", c0, "J");
     results.quantity("Compliance, final", cf, "J");
     results.info.nodes = nn;
@@ -212,7 +238,30 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
     results.info.element_size_mm = mesh.h;
     results.info.iterations = history.len();
     results.info.solver = "SIMP topology optimization".into();
-    Ok(TopoResult { density: rho, history, kept_elements: kept, results })
+    Ok(TopoResult { density: rho, history, kept_elements: kept, regions, warnings, results })
+}
+
+/// Starting densities inside and outside the starting shape, averaging the volume fraction.
+fn start_density(space: &Space, design: &[usize], vf: f64, rho_min: f64) -> (f64, f64) {
+    let Some(m) = &space.start else { return (vf, vf) };
+    let share = design.iter().filter(|&&e| m[e]).count() as f64 / design.len() as f64;
+    if share <= 0.0 || share >= 1.0 {
+        return (vf, vf);
+    }
+    // thin material outside, so that the optimiser can still grow there
+    let outside = (0.25 * vf).max(rho_min);
+    let inside = (vf - outside * (1.0 - share)) / share;
+    if inside <= 1.0 { (inside, outside) } else { (1.0, (vf - share) / (1.0 - share)) }
+}
+
+/// Give every element of a symmetry group the group's mean.
+fn even_out(v: &mut [f64], groups: &[Vec<u32>]) {
+    for g in groups {
+        let mean = g.iter().map(|&e| v[e as usize]).sum::<f64>() / g.len() as f64;
+        for &e in g {
+            v[e as usize] = mean;
+        }
+    }
 }
 
 /// Write the kept voxels (ρ ≥ threshold) as a closed binary STL (mm).

@@ -358,7 +358,7 @@ impl Runner<'_> {
         if !self.opts.gpu && args.get("compute").and_then(|v| v.as_str()).is_some_and(|c| c != "cpu") {
             self.warnings.push(format!("{label} asks for compute '{}', but the run stays on the CPU without --gpu", args["compute"].as_str().unwrap_or("")));
         }
-        for k in ["faces", "to_faces"] {
+        for k in ["faces", "to_faces", "keep_faces"] {
             if let Some(Value::Array(list)) = args.get(k)
                 && list.iter().any(|f| !f.is_string())
             {
@@ -608,6 +608,9 @@ fn execute(case: &Case, r: &mut Runner, result: &mut Value) -> Result<bool> {
     }
     for w in solved["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()) {
         r.warnings.push(w.to_string());
+    }
+    for (s, v) in case.post.iter().zip(&post).filter(|(s, _)| s.op == "topology_optimize") {
+        r.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).map(|w| format!("{}: {w}", s.op)));
     }
     for v in post.iter_mut().chain([&mut solved]) {
         drop_times(v);

@@ -22,6 +22,7 @@ fn mesh_build_cancels_cleanly_on_large_grid() {
         op: Op::Add,
         material: "Structural Steel".into(),
         role: Role::Solid,
+        clearance_mm: 0.0,
     });
     // 576,000 cells (>500k) with boundary fitting enabled
     let cancel = Arc::new(AtomicBool::new(true));
@@ -56,6 +57,7 @@ fn rayon_solvers_cancel_without_poison() {
         op: Op::Add,
         material: "Aluminum 6061-T6".into(),
         role: Role::Solid,
+        clearance_mm: 0.0,
     });
     m.loads.push(LoadItem { id: 1, load: Load::Temperature { faces: vec!["Plate.zmin".into()], value: 80.0 } });
     m.loads.push(LoadItem { id: 2, load: Load::Radiation { faces: vec!["Plate.zmax".into()], emissivity: 0.9, ambient: 25.0, enclosure: true } });
@@ -177,6 +179,7 @@ fn binary_stl_with_bvh_meshes_cleanly() {
         op: Op::Add,
         material: "Structural Steel".into(),
         role: Role::Solid,
+        clearance_mm: 0.0,
     };
     let me = mesh::build_mesh(&[body], 2.0, &material::library(), false).unwrap();
     assert!(me.elems.len() > 100);

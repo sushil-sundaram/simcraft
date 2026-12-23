@@ -497,6 +497,68 @@ fn draw_wire_sphere(cam: &Camera, rect: Rect, painter: &egui::Painter, c: V3, r:
     }
 }
 
+/// Colour of a topology-optimisation region (None: an ordinary body).
+pub(super) fn region_color(r: crate::geometry::Role) -> Option<Color32> {
+    use crate::geometry::Role;
+    match r {
+        Role::Keep => Some(Color32::from_rgb(167, 139, 250)),
+        Role::KeepOut => Some(Color32::from_rgb(251, 113, 133)),
+        Role::Start => Some(Color32::from_rgb(56, 189, 248)),
+        Role::Solid | Role::Enclosure => None,
+    }
+}
+
+/// Outline the keep, keep-out (with its clearance) and starting-shape bodies.
+pub(super) fn draw_regions(cam: &Camera, rect: Rect, painter: &egui::Painter, bodies: &[crate::geometry::Body], hidden: &std::collections::HashSet<String>) {
+    let painter = &painter.with_clip_rect(rect);
+    for b in bodies.iter().filter(|b| !hidden.contains(&b.name)) {
+        let Some(col) = region_color(b.role) else { continue };
+        let fill = b.role.is_marker().then(|| col.gamma_multiply(0.10));
+        for (grow, stroke) in [(0.0, Stroke::new(1.8, col)), (b.clearance_mm, Stroke::new(1.0, col.gamma_multiply(0.6)))] {
+            if grow > 0.0 || stroke.width > 1.5 {
+                draw_wire_shape(cam, rect, painter, &b.shape, grow, stroke, if grow > 0.0 { None } else { fill });
+            }
+        }
+    }
+}
+
+fn draw_wire_shape(cam: &Camera, rect: Rect, painter: &egui::Painter, shape: &Shape, grow: f64, stroke: Stroke, fill: Option<Color32>) {
+    match shape {
+        Shape::Cylinder { base, axis, radius, height } => {
+            let mut b = *base;
+            b[axis.idx()] -= grow;
+            draw_wire_cyl(cam, rect, painter, b, axis.idx(), radius + grow, height + 2.0 * grow, stroke);
+        }
+        Shape::Sphere { center, radius } => draw_wire_sphere(cam, rect, painter, *center, radius + grow, stroke),
+        _ => {
+            // CAD: its edges when it is small enough to redraw every frame, and its box
+            let mesh = match shape {
+                Shape::Stl { data: Some(d), .. } => Some(d.as_ref()),
+                Shape::Step { data: Some(d), .. } => Some(&d.mesh),
+                _ => None,
+            };
+            if let Some(d) = mesh.filter(|d| grow == 0.0 && d.tris.len() <= 3000) {
+                let key = |p: V3| p.map(|v| (v * 1e4).round() as i64);
+                let mut seen: std::collections::HashMap<_, (u32, usize, [V3; 2])> = std::collections::HashMap::new();
+                for (i, t) in d.tris.iter().enumerate() {
+                    for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                        let (ka, kb) = (key(a), key(b));
+                        let seg = d.segment[i];
+                        let e = seen.entry((ka.min(kb), ka.max(kb))).or_insert((seg, 0, [a, b]));
+                        e.1 += (e.0 == seg) as usize;
+                    }
+                }
+                for (_, _, [a, b]) in seen.values().filter(|e| e.1 < 2) {
+                    painter.line_segment([world_to_screen(cam, rect, *a), world_to_screen(cam, rect, *b)], stroke);
+                }
+            } else {
+                let (lo, hi) = shape.bounds();
+                draw_wire_box(cam, rect, painter, sub(lo, [grow; 3]), add(hi, [grow; 3]), stroke, fill);
+            }
+        }
+    }
+}
+
 pub(super) fn draw_ghost_and_gizmo(
     app: &mut SimApp,
     ui: &egui::Ui,

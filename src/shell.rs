@@ -14,7 +14,7 @@
 //! to it (translations to the trilinear field, rotations to ½ curl u), which bonds sheet edges
 //! to solid faces and carries moments.
 
-use crate::geometry::{Body, Op, Role, Shape, V3, add, cross, dot, norm, normalize, scale, sub};
+use crate::geometry::{Body, Op, Shape, V3, add, cross, dot, norm, normalize, scale, sub};
 use crate::mesh::{BFace, Mesh, PatchInfo};
 use crate::model::{Load, Model};
 use anyhow::{Result, bail};
@@ -80,7 +80,7 @@ impl ShellMesh {
 
 /// Indices of the sheet bodies of a model.
 pub fn sheet_bodies(bodies: &[Body]) -> Vec<usize> {
-    bodies.iter().enumerate().filter(|(_, b)| b.role == Role::Solid && b.op == Op::Add && b.shape.is_sheet()).map(|(i, _)| i).collect()
+    bodies.iter().enumerate().filter(|(_, b)| b.role.is_solid() && b.op == Op::Add && b.shape.is_sheet()).map(|(i, _)| i).collect()
 }
 
 // ---------------------------------------------------------------------------------------------

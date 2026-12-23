@@ -919,6 +919,31 @@ shape is exported as an STL (next to your project, or in `~/SimCraft/`). **Open 
 starts a new model from it so you can re-apply loads and verify the stresses, or import the STL into
 your CAD as a starting point.
 
+#### Design space: what may be removed and what may not
+Click a body in the Browser and choose its **Role** (`role` in the tools):
+
+| Role | In a topology run | In an ordinary solve |
+|---|---|---|
+| **Design** (default) | may be removed | material |
+| **Keep** | always solid: bosses, mounting pads | material |
+| **Keep-out** | always empty: another part, a cable, a tool path. **Clearance** adds space on every side | ignored |
+| **Starting shape** | where the first material goes | ignored |
+
+- Any shape can take a role, including an imported STL or STEP part, so the neighbouring part itself can
+  be the keep-out. Use STEP for rotated boxes and for the space a moving part sweeps.
+- A keep-out empties every element it touches, so the space left is never smaller than you asked for.
+- **Keep selected faces** (`keep_faces`, `keep_depth_mm`) keeps a solid layer behind faces, e.g. a
+  bearing seat. **Mirror** (`mirror`) makes both sides of a plane equal. `repeat` (tools only) makes
+  equal copies around an axis; other than for 2 and 4 copies these agree to within an element.
+- The percentage applies to the material that may be removed. Keep regions come on top.
+- The run stops at once if a keep and a keep-out overlap, a load acts on space that must stay empty, or a
+  load cannot reach a support. Afterwards it reports the mass, the number of connected pieces and whether
+  each region was respected, and warns about a keep region that nothing joins to the rest.
+- Where two bodies share a surface, its face has the name of the one added first.
+- With gravity, removed material still weighs its full amount; only keep-outs weigh nothing.
+
+The result is a stair-stepped shape: treat it as a guide for CAD, or import it and solve it again.
+
 ### Mesh convergence (**OPTIMIZE ▸ Convergence**)
 Solves the current model at three mesh sizes ($h$, $h / 1.4$, $h / 2$), computes 3-grid **Richardson extrapolation** for each chosen response (e.g. `min:deformation_z`, `max:von_mises`, `max:hoop_stress`), reports the observed convergence order, estimated fine-mesh discretisation error, GCI, and recommends the element size needed to meet your target error (%). Press **Apply** (or MCP `apply_design`) to adopt the recommended element size in one click (and undo with `Ctrl+Z` / `undo`).
 
@@ -1081,7 +1106,7 @@ The same case can be written in YAML (`.yaml`, `.yml`).
 - **steps** are SimCraft tools in order (`op` = the tool's name, `simcraft schema` lists them with
   their arguments). The model is solved after the last step unless `"solve": false`. **post** holds
   steps to run after the solve, e.g. `fatigue_life`, `mesh_convergence`, `topology_optimize`.
-- **Face selectors** can replace face names in `faces` and `to_faces`, so a case survives a CAD rebuild
+- **Face selectors** can replace face names in `faces`, `to_faces` and `keep_faces`, so a case survives a CAD rebuild
   that renumbers faces: `body`, `normal` and `centroid` (`null` = any; `tol` in mm, default 0.5),
   `min_area` (mm²), `facing` / `away_from` (a point the outward normal points to / away from) and
   `exclude` (a list of selectors). A selector that matches nothing stops the run.
@@ -1101,6 +1126,23 @@ The same case can be written in YAML (`.yaml`, `.yml`).
 - **CPU only** unless you add `--gpu`.
 - **Memory**: `simcraft run case.json --estimate` builds the mesh and prints an upper estimate of the
   RAM and GPU memory without solving; with `--gpu`, `gpu_need` is a size like `"2G"`.
+
+**Generating a part.** [`examples/gen_design.yaml`](../examples/gen_design.yaml) is a case that finds a
+bracket between a mounting pad and a pivot while leaving another part 2 mm of room. It uses the roles of
+§10 and checks that the result is one piece, respects every region and is light enough:
+
+```yaml
+steps:
+  - {op: add_box, name: Space, size: [80, 40, 60], material: Aluminum 6061-T6, role: design}
+  - {op: add_box, name: Pad, size: [4, 40, 60], role: keep}
+  - {op: add_box, name: Thermoblock, min: [30, -10, -10], size: [60, 60, 34], role: keep_out, clearance_mm: 2}
+  # … supports, loads and mesh
+post:
+  - {op: topology_optimize, volume_fraction: 0.2, mirror: [{axis: y, at: 20}]}
+checks:
+  - {name: one piece, quantity: Connected pieces, op: "<=", value: 1}
+  - {name: regions respected, quantity: Regions not respected, op: "<=", value: 0}
+```
 
 The case format is the one robot-studio's `run_fea.py` uses. Its `value_from`, `excitation_from` and
 physics tags must be replaced by numbers first.

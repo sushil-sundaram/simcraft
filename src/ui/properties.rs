@@ -457,7 +457,7 @@ fn load_definition_ui(ui: &mut egui::Ui, p: &super::theme::Pal, units: UnitSyste
                 .model
                 .bodies
                 .iter()
-                .filter(|b| b.role == Role::Solid && b.op == Op::Add)
+                .filter(|b| b.role.is_solid() && b.op == Op::Add)
                 .map(|b| b.name.clone())
                 .collect();
             ui.horizontal(|ui| {
@@ -712,6 +712,7 @@ impl SimApp {
                     name: b.name.clone(),
                     op: b.op,
                     role: b.role,
+                    clearance_mm: b.clearance_mm,
                     material: b.material.clone(),
                     shape: b.shape.clone(),
                 }),
@@ -770,12 +771,38 @@ impl SimApp {
                             }
                         });
                     });
-                    if bd.role == Role::Solid {
-                        ui.horizontal(|ui| {
-                            ui.label("Operation");
-                            ui.selectable_value(&mut bd.op, Op::Add, "Add (solid)");
-                            ui.selectable_value(&mut bd.op, Op::Subtract, "Subtract (cut)");
-                        });
+                    if bd.role != Role::Enclosure {
+                        if bd.role == Role::Solid {
+                            ui.horizontal(|ui| {
+                                ui.label("Operation");
+                                ui.selectable_value(&mut bd.op, Op::Add, "Add (solid)");
+                                ui.selectable_value(&mut bd.op, Op::Subtract, "Subtract (cut)");
+                            });
+                        }
+                        if bd.op == Op::Add && !bd.shape.is_sheet() {
+                            ui.horizontal(|ui| {
+                                ui.label("Role");
+                                egui::ComboBox::from_id_salt("eb-role").width(180.0).selected_text(role_text(bd.role)).show_ui(ui, |ui| {
+                                    for r in [Role::Solid, Role::Keep, Role::KeepOut, Role::Start] {
+                                        ui.selectable_value(&mut bd.role, r, role_text(r));
+                                    }
+                                })
+                                .response
+                                .on_hover_text("What topology optimization may do here. Keep-out and starting shapes are not meshed and do not affect ordinary solves.");
+                            });
+                        }
+                        if bd.role == Role::KeepOut {
+                            let ls = units.len_scale();
+                            ui.horizontal(|ui| {
+                                ui.label("Clearance");
+                                let mut v = bd.clearance_mm * ls;
+                                if ui.add(egui::DragValue::new(&mut v).speed(0.1).range(0.0..=f64::INFINITY).suffix(units.len_suffix())).on_hover_text("Extra empty space on every side").changed() {
+                                    bd.clearance_mm = v / ls;
+                                }
+                            });
+                        } else {
+                            bd.clearance_mm = 0.0;
+                        }
                     }
                     ui.separator();
                     let ls = units.len_scale();
@@ -908,7 +935,7 @@ impl SimApp {
                         }
                     }
                     ui.label(RichText::new("Tip: drag X/Y/Z arrows in the 3D viewport to move.").small().color(p.weak));
-                    let differs = bd.name != orig.name || bd.op != orig.op || bd.material != orig.material || serde_json::to_value(&bd.shape).ok() != serde_json::to_value(&orig.shape).ok();
+                    let differs = bd.name != orig.name || bd.role != orig.role || bd.clearance_mm != orig.clearance_mm || bd.op != orig.op || bd.material != orig.material || serde_json::to_value(&bd.shape).ok() != serde_json::to_value(&orig.shape).ok();
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.add_enabled(differs, primary(&p, "Apply")).clicked() {
@@ -929,7 +956,7 @@ impl SimApp {
                     });
                     ui.add_space(4.0);
                     if ld.kind.needs_body() {
-                        let bodies: Vec<String> = model.bodies.iter().filter(|b| b.role == Role::Solid && b.op == Op::Add).map(|b| b.name.clone()).collect();
+                        let bodies: Vec<String> = model.bodies.iter().filter(|b| b.role.is_solid() && b.op == Op::Add).map(|b| b.name.clone()).collect();
                         ui.horizontal(|ui| {
                             ui.label("Body");
                             egui::ComboBox::from_id_salt("el-body").width(180.0).selected_text(&ld.body).show_ui(ui, |ui| {
@@ -1055,8 +1082,10 @@ impl SimApp {
                 a["new_name"] = json!(bd.name);
             }
             a["material"] = json!(bd.material);
-            if bd.role == Role::Solid {
+            if bd.role != Role::Enclosure {
                 a["operation"] = json!(if bd.op == Op::Add { "add" } else { "subtract" });
+                a["role"] = json!(bd.role.label());
+                a["clearance_mm"] = json!(bd.clearance_mm);
             }
             if let Ok(Value::Object(map)) = serde_json::to_value(&bd.shape) {
                 for (k, v) in map {
@@ -1345,7 +1374,7 @@ impl SimApp {
                     .model
                     .bodies
                     .iter()
-                    .filter(|b| b.role == Role::Solid && b.op == Op::Add)
+                    .filter(|b| b.role.is_solid() && b.op == Op::Add)
                     .map(|b| b.name.clone())
                     .collect();
                 if bodies.len() >= 2 {
@@ -1465,7 +1494,7 @@ impl SimApp {
                 .model
                 .bodies
                 .iter()
-                .filter(|b| b.role == Role::Solid && b.op == Op::Add)
+                .filter(|b| b.role.is_solid() && b.op == Op::Add)
                 .map(|b| b.name.clone())
                 .collect();
             if !bodies.contains(&self.f.body) {
@@ -1512,5 +1541,15 @@ impl SimApp {
                 self.sel_version += 1;
             }
         }
+    }
+}
+
+fn role_text(r: Role) -> &'static str {
+    match r {
+        Role::Solid => "Design (may be removed)",
+        Role::Keep => "Keep (always solid)",
+        Role::KeepOut => "Keep-out (always empty)",
+        Role::Start => "Starting shape",
+        Role::Enclosure => "Enclosure",
     }
 }

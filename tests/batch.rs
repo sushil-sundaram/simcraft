@@ -342,3 +342,26 @@ fn memory_estimate_is_an_upper_bound() {
         }
     }
 }
+
+/// The generative-design example of the user guide, as shipped.
+#[test]
+fn the_gen_design_example_passes_its_own_checks() {
+    let d = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let o = batch::run(&Options { case: root.join("examples/gen_design.yaml"), out: d.path().to_path_buf(), root: root.to_path_buf(), gpu: false });
+    assert_eq!(o.exit_code, 0, "{}", o.result);
+    assert_eq!(o.result["warnings"], json!([]));
+    assert_eq!(o.result["post"][0]["regions"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn keep_faces_take_selectors_and_warnings_reach_the_result() {
+    let d = tempfile::tempdir().unwrap();
+    let mut case = beam(json!([]));
+    case["solve"] = json!(false);
+    case["post"] = json!([{"op": "topology_optimize", "iterations": 5, "keep_faces": [{"body": "Beam", "normal": [0, 0, 1]}], "repeat": {"axis": "x", "center": [0, 5, 5], "count": 3}}]);
+    let (code, r) = go(d.path(), &case);
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(r["post"][0]["regions"][0]["name"], "Beam.zmax");
+    assert!(r["warnings"].to_string().contains("within an element"), "{r}");
+}

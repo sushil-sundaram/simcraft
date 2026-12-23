@@ -446,6 +446,21 @@ impl SimApp {
                     ui.end_row();
                 }
             });
+            if !st.regions.is_empty() {
+                ui.add_space(6.0);
+                egui::Grid::new("toporegions").striped(true).num_columns(3).show(ui, |ui| {
+                    for h in ["Region", "Role", "Respected"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    for r in &st.regions {
+                        ui.label(&r.name);
+                        ui.label(r.role.replace('_', "-"));
+                        ui.label(if r.respected { "yes" } else { "NO" });
+                        ui.end_row();
+                    }
+                });
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Show density").clicked() {
@@ -453,7 +468,7 @@ impl SimApp {
                 }
                 if let Some(path) = &st.stl_path {
                     if ui.add(primary(&p, "Open optimized shape")).on_hover_text(path).clicked() {
-                        let mat = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.bodies.iter().find(|b| b.role == crate::geometry::Role::Solid).map(|b| b.material.clone()).unwrap_or_default();
+                        let mat = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.bodies.iter().find(|b| b.role.is_solid()).map(|b| b.material.clone()).unwrap_or_default();
                         actions.push(("new_model".into(), json!({})));
                         actions.push(("import_stl".into(), json!({"path": path, "name": "Optimized"})));
                         if !mat.is_empty() {

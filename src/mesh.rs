@@ -183,12 +183,12 @@ fn union_bounds<'a>(it: impl Iterator<Item = &'a Body>) -> Option<(V3, V3)> {
 
 /// Bounds of the solid (additive) bodies.
 pub fn additive_bounds(bodies: &[Body]) -> (V3, V3) {
-    union_bounds(bodies.iter().filter(|b| b.op == Op::Add && b.role == Role::Solid)).unwrap_or(([0.0; 3], [0.0; 3]))
+    union_bounds(bodies.iter().filter(|b| b.op == Op::Add && b.role.is_solid())).unwrap_or(([0.0; 3], [0.0; 3]))
 }
 
 pub fn domain_bounds(bodies: &[Body], with_enclosure: bool) -> (V3, V3) {
     if with_enclosure
-        && let Some(b) = union_bounds(bodies.iter().filter(|b| b.op == Op::Add)) {
+        && let Some(b) = union_bounds(bodies.iter().filter(|b| b.op == Op::Add && !b.role.is_marker())) {
             return b;
         }
     additive_bounds(bodies)
@@ -211,7 +211,7 @@ pub fn build_mesh_max(bodies: &[Body], h: f64, materials: &[Material], with_encl
 /// flat axis-aligned STL faces), for snapping grid lines onto them.
 fn axis_planes(bodies: &[Body]) -> [Vec<f64>; 3] {
     let mut p: [Vec<f64>; 3] = [vec![], vec![], vec![]];
-    for b in bodies.iter().filter(|b| b.role == Role::Solid) {
+    for b in bodies.iter().filter(|b| b.role.is_solid()) {
         match &b.shape {
             Shape::Box { min, size } => {
                 for a in 0..3 {
@@ -342,7 +342,7 @@ pub fn build_mesh_ex_model_cancellable(
                 }
         }
     }
-    let has_solid = bodies.iter().any(|b| b.op == Op::Add && b.role == Role::Solid);
+    let has_solid = bodies.iter().any(|b| b.op == Op::Add && b.role.is_solid());
     let mut restored: Vec<String> = Vec::new();
     let has_encl = bodies.iter().any(|b| b.op == Op::Add && b.role == Role::Enclosure);
     let with_enclosure = with_enclosure && has_encl;
@@ -496,7 +496,7 @@ pub fn build_mesh_ex_model_cancellable(
     }
     // homogenised PCB materials are created per cell column and appended to the material list
     let mut extra_mats: Vec<Material> = Vec::new();
-    for (bi, body) in bodies.iter().enumerate().filter(|(_, b)| b.role == Role::Solid) {
+    for (bi, body) in bodies.iter().enumerate().filter(|(_, b)| b.role.is_solid()) {
         let ins = inside_of(body)?;
         let m = mat_index(&body.material);
         let pcb = match &body.shape {
@@ -614,11 +614,11 @@ pub fn build_mesh_ex_model_cancellable(
                 x
             };
             for a in 0..bodies.len() {
-                if bodies[a].role != Role::Solid || bodies[a].op != Op::Add {
+                if !bodies[a].role.is_solid() || bodies[a].op != Op::Add {
                     continue;
                 }
                 for b in (a + 1)..bodies.len() {
-                    if bodies[b].role != Role::Solid || bodies[b].op != Op::Add {
+                    if !bodies[b].role.is_solid() || bodies[b].op != Op::Add {
                         continue;
                     }
                     if !non_bonded.contains(&pair_key(a, b)) {
@@ -631,7 +631,7 @@ pub fn build_mesh_ex_model_cancellable(
             }
             let mut map = HashMap::new();
             for bi in 0..bodies.len() {
-                if bodies[bi].role == Role::Solid && bodies[bi].op == Op::Add {
+                if bodies[bi].role.is_solid() && bodies[bi].op == Op::Add {
                     let r = find(&mut par, bi);
                     let nxt = map.len();
                     cgroup[bi] = *map.entry(r).or_insert(nxt);
@@ -641,7 +641,7 @@ pub fn build_mesh_ex_model_cancellable(
         };
         let mut solids = vec![vec![false; gx * gy * gz]; n_cgroups];
         for (bi, b) in bodies.iter().enumerate() {
-            if b.role != Role::Solid {
+            if !b.role.is_solid() {
                 continue;
             }
             match b.op {
@@ -1005,12 +1005,12 @@ pub fn build_mesh_ex_model_cancellable(
                 check_cancel(cancel)?;
             }
             let n = dir_normal(f.dir);
-            let want = if f.outer { Role::Enclosure } else { Role::Solid };
             let owner_bi = elem_body[f.elem as usize] as usize;
             let is_split = split_face[fi];
             let mut best = (0usize, f64::INFINITY);
             for (bi, b) in bodies.iter().enumerate() {
-                if b.role != want {
+                let wanted = if f.outer { b.role == Role::Enclosure } else { b.role.is_solid() };
+                if !wanted {
                     continue;
                 }
                 if !f.outer {
