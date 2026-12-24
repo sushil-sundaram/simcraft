@@ -1,0 +1,28 @@
+# One bracket, three ways to make it: which mix of material and process is worth it? An ordinary `simcraft run` case.
+#   simcraft run gen_outcomes.yaml --out out
+# Every mix is optimised and checked on its own. The best trade-offs of mass, cost and movement are marked, and the
+# shapes are in out/bracket_outcomes-outcomes/. Run it again after changing a price or rate: nothing is solved twice.
+id: bracket_outcomes
+title: Printed, sintered or milled bracket
+solve: false                      # only the optimisations below are wanted
+steps:
+  - {op: add_box, name: Space, size: [72, 24, 48], role: design}
+  - {op: add_box, name: Seat, min: [72, 0, 0], size: [6, 24, 12], role: keep}
+  - {op: set_mesh, element_size_mm: 3}
+  - {op: add_fixed_support, faces: [Space.xmin]}
+  - {op: add_force, faces: [Seat.xmax], vector: [0, 0, -100]}
+post:
+  - op: explore_outcomes
+    mixes:
+      - {name: petg, material: PETG (printed), manufacturing: {process: fdm, direction: +z, min_member_mm: 6}, limits: {safety_factor: 3}}
+      - {name: nylon, material: Nylon PA12, manufacturing: {process: sls, min_member_mm: 6}, limits: {safety_factor: 3}}
+      - {name: aluminium, material: Aluminum 6061-T6, manufacturing: {process: milling, directions: [+y, -y], tool_diameter_mm: 6}, limits: {safety_factor: 2}}
+    limits:                       # for every mix
+      displacement: [{faces: [Seat.xmax], max_mm: 0.5}]
+      stress_away_from: [Space.xmin]
+    # strictness: [1, 1.5]        # each mix once more with 1.5 times the margin
+    goals: [mass, cost, displacement]
+    quantity: 1
+    # The default rates are rough guesses in rupees: put your own here.
+    rates: {fdm: {per_hour: 60}, milling: {per_hour: 1200}}
+  - {op: make_report}

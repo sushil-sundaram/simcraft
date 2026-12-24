@@ -181,15 +181,15 @@ pub struct Cost {
     pub setup_hours: f64,
     /// Bought, with waste and stock.
     pub material_kg: f64,
-    pub material: f64,
+    /// None: no price is known.
+    pub material: Option<f64>,
     pub machine: f64,
     /// This part's share of the die or order fee.
     pub fixed: f64,
-    pub total: f64,
+    pub total: Option<f64>,
 }
 
-pub fn estimate(s: &ShapeNumbers, p: &Process, m: &Material, r: &Rates, quantity: f64) -> Result<Cost> {
-    let price = price(m).ok_or_else(|| no_price(&m.name))?;
+pub fn estimate(s: &ShapeNumbers, p: &Process, m: &Material, r: &Rates, quantity: f64) -> Cost {
     let boxed = |grow: [f64; 3]| (0..3).map(|k| s.size_mm[k] + 2.0 * grow[k]).product::<f64>();
     // plastic, aluminium, titanium, the rest
     let class = match m.density {
@@ -231,10 +231,10 @@ pub fn estimate(s: &ShapeNumbers, p: &Process, m: &Material, r: &Rates, quantity
         }
     };
     let mut c = Cost { machine_hours: seconds / 3600.0, setup_hours: setup / quantity, material_kg: bought_mm3 * 1e-9 * m.density, fixed: fee / quantity, ..Default::default() };
-    c.material = c.material_kg * price;
+    c.material = price(m).map(|p| c.material_kg * p);
     c.machine = (c.machine_hours + c.setup_hours) * per_hour;
-    c.total = c.material + c.machine + c.fixed;
-    Ok(c)
+    c.total = c.material.map(|m| m + c.machine + c.fixed);
+    c
 }
 
 pub fn no_price(material: &str) -> anyhow::Error {
@@ -262,45 +262,45 @@ mod tests {
     #[test]
     fn printing_by_hand() {
         // 1e5 / 8 = 12 500 s, 100 layers × 5 s; 0.124 kg × 1.1 at 1000; (3.6111 + 0.25) h at 60
-        let c = estimate(&block(), &Process::Fdm { direction: UP, max_overhang_deg: 45.0 }, &mat(1240.0, 1000.0), &Rates::default(), 1.0).unwrap();
+        let c = estimate(&block(), &Process::Fdm { direction: UP, max_overhang_deg: 45.0 }, &mat(1240.0, 1000.0), &Rates::default(), 1.0);
         near(c.machine_hours, 3.6111);
-        near(c.material, 136.4);
-        near(c.total, 136.4 + 231.667);
+        near(c.material.unwrap(), 136.4);
+        near(c.total.unwrap(), 136.4 + 231.667);
         // standing up: 500 layers
-        let c = estimate(&block(), &Process::Fdm { direction: Dir { axis: 0, positive: true }, max_overhang_deg: 45.0 }, &mat(1240.0, 1000.0), &Rates::default(), 1.0).unwrap();
+        let c = estimate(&block(), &Process::Fdm { direction: Dir { axis: 0, positive: true }, max_overhang_deg: 45.0 }, &mat(1240.0, 1000.0), &Rates::default(), 1.0);
         near(c.machine_hours, 15_000.0 / 3600.0);
     }
 
     #[test]
     fn powder_by_hand() {
         // 20 mm at 15 mm/h on 5000 of 90 000 mm²; 0.101 kg × 1.5 at 7000; 0.5 h setup; 500 fee; ten parts share both
-        let c = estimate(&block(), &Process::Sls, &mat(1010.0, 7000.0), &Rates::default(), 10.0).unwrap();
+        let c = estimate(&block(), &Process::Sls, &mat(1010.0, 7000.0), &Rates::default(), 10.0);
         near(c.machine_hours, 0.0740741);
-        near(c.material, 1060.5);
-        near(c.total, 1060.5 + (0.0740741 + 0.05) * 1500.0 + 50.0);
+        near(c.material.unwrap(), 1060.5);
+        near(c.total.unwrap(), 1060.5 + (0.0740741 + 0.05) * 1500.0 + 50.0);
     }
 
     #[test]
     fn milling_by_hand() {
         // stock 104 × 54 × 24 = 134.784 cm³; 34.784 cm³ at 20, 160 cm² at 10; two sides, 0.5 h each
         let p = Process::Milling { directions: vec![UP, Dir { axis: 2, positive: false }], tool_diameter_mm: 6.0 };
-        let c = estimate(&block(), &p, &mat(2700.0, 450.0), &Rates::default(), 1.0).unwrap();
+        let c = estimate(&block(), &p, &mat(2700.0, 450.0), &Rates::default(), 1.0);
         near(c.machine_hours, (1.7392 + 16.0) / 60.0);
         near(c.material_kg, 0.3639168);
-        near(c.total, 163.7626 + (0.2956533 + 1.0) * 1200.0 + 500.0);
+        near(c.total.unwrap(), 163.7626 + (0.2956533 + 1.0) * 1200.0 + 500.0);
         // titanium is cut ten times slower
-        let t = estimate(&block(), &p, &mat(4430.0, 450.0), &Rates::default(), 1.0).unwrap();
+        let t = estimate(&block(), &p, &mat(4430.0, 450.0), &Rates::default(), 1.0);
         near(t.machine_hours, (17.392 + 16.0) / 60.0);
     }
 
     #[test]
     fn profile_and_sheet_by_hand() {
-        let c = estimate(&block(), &Process::Extrusion { axis: 0 }, &mat(2700.0, 450.0), &Rates::default(), 100.0).unwrap();
-        near(c.total, 0.27 * 1.05 * 450.0 + (120.0 / 3600.0 + 0.005) * 600.0 + 250.0);
+        let c = estimate(&block(), &Process::Extrusion { axis: 0 }, &mat(2700.0, 450.0), &Rates::default(), 100.0);
+        near(c.total.unwrap(), 0.27 * 1.05 * 450.0 + (120.0 / 3600.0 + 0.005) * 600.0 + 250.0);
         // 300 mm × 20 mm at 6000 mm²/min = 1 min; flat box 110 × 60 × 20
-        let c = estimate(&block(), &Process::Sheet { axis: 2, thickness_mm: 20.0, at_mm: None }, &mat(2700.0, 450.0), &Rates::default(), 1.0).unwrap();
+        let c = estimate(&block(), &Process::Sheet { axis: 2, thickness_mm: 20.0, at_mm: None }, &mat(2700.0, 450.0), &Rates::default(), 1.0);
         near(c.machine_hours, 1.0 / 60.0);
-        near(c.total, 0.132 * 2.7 * 450.0 + (1.0 / 60.0 + 0.25) * 1500.0 + 300.0);
+        near(c.total.unwrap(), 0.132 * 2.7 * 450.0 + (1.0 / 60.0 + 0.25) * 1500.0 + 300.0);
     }
 
     #[test]
@@ -328,8 +328,8 @@ mod tests {
         m.price_per_kg = None;
         assert!(price(&m).is_some());
         m.name = "Mystery".into();
-        let e = estimate(&block(), &Process::Sls, &m, &Rates::default(), 1.0).unwrap_err().to_string();
-        assert!(e.contains("'Mystery'") && e.contains("price_per_kg"), "{e}");
+        let c = estimate(&block(), &Process::Sls, &m, &Rates::default(), 1.0);
+        assert!(c.total.is_none() && c.machine_hours > 0.0);
     }
 
     #[test]

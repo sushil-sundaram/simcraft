@@ -32,6 +32,8 @@ pub struct TopoSettings {
     pub rules: crate::design::Rules,
     pub cases: Vec<CaseSpec>,
     pub limits: Limits,
+    /// Solve the finished shape and report its numbers even without limits.
+    pub judge: bool,
 }
 
 pub struct TopoResult {
@@ -43,6 +45,10 @@ pub struct TopoResult {
     pub kept_elements: usize,
     pub regions: Vec<crate::design::Region>,
     pub warnings: Vec<String>,
+    /// Why the finished shape could not be solved.
+    pub unsolved: Option<String>,
+    /// Loads that reach a support through the finished shape, and all.
+    pub loads: (usize, usize),
     pub results: crate::results::Results,
 }
 
@@ -220,7 +226,7 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
         }
     }
 
-    let finished = if cases.len() > 1 { Some(finish(model, mesh, &space, &rho, &cases, &s.limits, prog)?) } else { None };
+    let finished = if cases.len() > 1 || s.judge { Some(finish(model, mesh, &space, &rho, &cases, &s.limits, prog)?) } else { None };
     let mut r = summarize(model, mesh, &space, rho, history, finished);
     r.history_label = "Compliance [J]".into();
     let (c0, cf) = (r.history.first().map(|h| h.1).unwrap_or(0.0), r.history.last().map(|h| h.1).unwrap_or(0.0));
@@ -248,16 +254,8 @@ fn finish(model: &Model, mesh: &Mesh, space: &Space, rho: &[f64], cases: &[Case]
 /// Density field, mass, regions and the finished shape's own numbers.
 fn summarize(model: &Model, mesh: &Mesh, space: &Space, rho: Vec<f64>, history: Vec<(usize, f64, f64)>, finished: Option<Finished>) -> TopoResult {
     let (ne, nn) = (mesh.elems.len(), mesh.nodes.len());
-    let mut acc = vec![0.0; nn];
-    let mut cnt = vec![0u32; nn];
-    for (e, en) in mesh.elems.iter().enumerate() {
-        for &n in en {
-            acc[n as usize] += rho[e];
-            cnt[n as usize] += 1;
-        }
-    }
     let mut results = crate::results::Results::new(model.analysis.kind);
-    results.extra.insert(Field::Density, acc.iter().zip(&cnt).map(|(a, &c)| a / c.max(1) as f64).collect());
+    results.extra.insert(Field::Density, density_field(mesh, &rho));
     let kept = rho.iter().filter(|r| **r >= SOLID).count();
     results.quantity("Kept material (ρ ≥ 0.5)", kept as f64 / ne as f64 * 100.0, "% of elements");
     let (regions, mut warnings, pieces, held) = space.judge(mesh, &rho, SOLID);
@@ -266,6 +264,7 @@ fn summarize(model: &Model, mesh: &Mesh, space: &Space, rho: Vec<f64>, history: 
     results.quantity("Loads joined to a support", held as f64, "");
     results.quantity("Regions not respected", regions.iter().filter(|r| !r.respected).count() as f64, "");
     let mut checks = vec![];
+    let mut unsolved = None;
     if let Some(f) = finished {
         for (name, v, unit) in &f.numbers {
             results.quantity(name, *v, unit);
@@ -287,15 +286,17 @@ fn summarize(model: &Model, mesh: &Mesh, space: &Space, rho: Vec<f64>, history: 
         if let Some(e) = &f.error {
             warnings.push(format!("The finished shape could not be solved: {e}"));
         }
+        unsolved = f.error;
         warnings.extend(f.notes);
         checks = f.checks;
     }
+    let loads = space.loads_held(mesh, &rho.iter().map(|r| *r >= SOLID).collect::<Vec<_>>());
     results.info.nodes = nn;
     results.info.elements = ne;
     results.info.element_size_mm = mesh.h;
     results.info.iterations = history.len();
     results.info.solver = "SIMP topology optimization".into();
-    TopoResult { density: rho, history, history_label: String::new(), limits: checks, kept_elements: kept, regions, warnings, results }
+    TopoResult { density: rho, history, history_label: String::new(), limits: checks, kept_elements: kept, regions, warnings, unsolved, loads, results }
 }
 
 /// Design variables → densities: a weighted mean over the filter radius (nothing thinner than it
@@ -701,6 +702,58 @@ fn even_out(v: &mut [f64], groups: &[Vec<u32>]) {
             v[e as usize] = mean;
         }
     }
+}
+
+/// A finished shape and its files.
+pub struct Made {
+    pub tr: TopoResult,
+    pub triangles: usize,
+    pub step_path: Option<String>,
+    pub mass_kg: f64,
+}
+
+/// Optimise, then write the shape as an STL and, if asked for, as a STEP solid.
+pub fn make(model: &Model, mesh: &Mesh, s: &TopoSettings, stl: &str, step: Option<&str>, prog: fem::Prog) -> Result<Made> {
+    let mut tr = run(model, mesh, s, prog)?;
+    let triangles = write_stl(mesh, &tr.density, SOLID, stl)?;
+    let step_path = if let Some(p) = step {
+        // never leave an older shape's file behind under this name
+        match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => bail!("cannot replace {p}: {e}"),
+            _ => {}
+        }
+        crate::outcome::add_step(model, mesh, s, &mut tr, p, prog)?.then(|| p.to_string())
+    } else {
+        None
+    };
+    let mass_kg = tr.results.quantities.iter().find(|q| q.name == "Mass of the kept shape").map_or(0.0, |q| q.value);
+    tr.results.info.mass_kg = mass_kg;
+    Ok(Made { tr, triangles, step_path, mass_kg })
+}
+
+/// Refuse outputs that would replace a file a body was imported from.
+pub fn spare_sources(model: &Model, outputs: &[std::path::PathBuf]) -> Result<()> {
+    for b in &model.bodies {
+        let (crate::geometry::Shape::Stl { path: from, .. } | crate::geometry::Shape::Step { path: from, .. }) = &b.shape else { continue };
+        let Ok(from) = std::fs::canonicalize(from) else { continue };
+        if outputs.iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == from)) {
+            bail!("the export would overwrite {}, which body '{}' was imported from. Choose another export_path", from.display(), b.name);
+        }
+    }
+    Ok(())
+}
+
+/// The density field on the nodes, to look at a stored shape.
+pub fn density_field(mesh: &Mesh, rho: &[f64]) -> Vec<f64> {
+    let mut acc = vec![0.0; mesh.nodes.len()];
+    let mut cnt = vec![0u32; mesh.nodes.len()];
+    for (e, en) in mesh.elems.iter().enumerate() {
+        for &n in en {
+            acc[n as usize] += rho[e];
+            cnt[n as usize] += 1;
+        }
+    }
+    acc.iter().zip(&cnt).map(|(a, &c)| a / c.max(1) as f64).collect()
 }
 
 /// Write the kept voxels (ρ ≥ threshold) as a closed binary STL (mm).
