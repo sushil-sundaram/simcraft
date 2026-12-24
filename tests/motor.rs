@@ -553,6 +553,11 @@ mod heat {
         assert!(says(MotorSpec { winding_temperature: 200.0, ..outrunner() }, "insulation"));
         let e = run(&quick(MotorSpec { housing_resistance: 20.0, current: 60.0, ..outrunner() }), &library(), Progress::noop()).err().unwrap().to_string();
         assert!(e.contains("housing_resistance"), "{e}");
+        // a steel without heat conductivity has no way to pass the heat on
+        let mut lib = library();
+        lib.iter_mut().for_each(|m| m.thermal_conductivity = 0.0);
+        let e = run(&quick(cool), &lib, Progress::noop()).err().unwrap().to_string();
+        assert!(e.contains("thermal_conductivity"), "{e}");
     }
 }
 

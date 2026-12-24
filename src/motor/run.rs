@@ -275,6 +275,9 @@ fn once(spec: &MotorSpec, mesh: MotorMesh, materials: &[Material], guess: bool, 
     let coils_per_phase = spec.winding()?.coils_per_phase as f64;
     let resistance_at = |t: f64| COPPER.0 * (1.0 + COPPER.1 * (t - 20.0)) * turn * spec.turns_per_coil as f64 / wire * coils_per_phase / (paths * paths);
     let copper_at = |t: f64| 1.5 * spec.current * spec.current * resistance_at(t);
+    if spec.housing_resistance > 0.0 && !(steel.thermal_conductivity > 0.0) {
+        bail!("'{}' has no thermal_conductivity, which the temperatures need: give it one with define_material, or set housing_resistance to 0", steel.name);
+    }
     let warming = if spec.housing_resistance > 0.0 { Some(Warming::new(&mesh, spec, steel.thermal_conductivity)?) } else { None };
     let settle = |iron: f64, weight: &[f64]| warming.as_ref().map(|w| w.settle(&mesh, spec, steel.thermal_conductivity, copper_at(20.0), COPPER.1, iron, weight)).transpose();
     if guess && let Some(t) = settle(0.0, &[])? {

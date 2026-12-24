@@ -95,21 +95,19 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
     // passive solid: elements owning supported or loaded faces, and keep regions
     let space = Space::new(model, mesh, &rules)?;
     let passive = &space.keep;
-    // emptied space weighs nothing
-    let emptied = space.void.contains(&true).then(|| {
-        let mut m = mesh.clone();
-        let n = m.materials.len();
-        let empty: Vec<_> = m.materials.iter().map(|x| crate::material::Material { density: 0.0, ..x.clone() }).collect();
-        m.materials.extend(empty);
-        for (e, _) in space.void.iter().enumerate().filter(|(_, v)| **v) {
-            m.elem_mat[e] += n as u16;
-        }
-        m
-    });
+    // the part's own weight follows its density; everything else stays
+    let mut weightless = mesh.clone();
+    weightless.materials.iter_mut().for_each(|m| m.density = 0.0);
+    let vol = (mesh.h * 1e-3).powi(3);
+    let elem_mass: Vec<f64> = (0..ne).map(|e| if space.void[e] { 0.0 } else { mesh.materials[mesh.elem_mat[e] as usize].density * vol }).collect();
+    let pull: Vec<crate::geometry::V3> = cases.iter().map(|c| c.model.loads.iter().fold([0.0; 3], |g, l| match &l.load {
+        crate::model::Load::Gravity { acceleration } => crate::geometry::add(g, *acceleration),
+        _ => g,
+    })).collect();
     let mut f_ext = Vec::new();
     for c in &cases {
-        let mut f = fem::external_forces(&c.model, emptied.as_ref().unwrap_or(mesh), None)?;
-        if f.iter().all(|v| *v == 0.0) {
+        let mut f = fem::external_forces(&c.model, &weightless, None)?;
+        if f.iter().all(|v| *v == 0.0) && pull[f_ext.len()] == [0.0; 3] {
             match c.name.as_str() {
                 "" => bail!("add a load (force, pressure or gravity) before optimizing"),
                 n => bail!("load case '{n}' has nothing acting on the part: add a load (force, pressure or gravity)"),
@@ -155,8 +153,15 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
         }
         k.apply_dirichlet(&fixed, &mut vec![0.0; n]);
         let solver = Solver::new(&k)?;
-        let mut ce = vec![0.0; ne];
-        for ((c, f), u) in cases.iter().zip(&f_ext).zip(&mut last_u) {
+        let (mut ce, mut dw) = (vec![0.0; ne], vec![0.0; ne]);
+        for (((c, f), u), g) in cases.iter().zip(&f_ext).zip(&mut last_u).zip(&pull) {
+            let mut f = f.clone();
+            if *g != [0.0; 3] {
+                for (e, en) in mesh.elems.iter().enumerate() {
+                    let w = elem_mass[e] * limits::heavy(rho[e]).0 / 8.0;
+                    en.iter().for_each(|&q| (0..3).for_each(|k| f[q as usize * 3 + k] += w * g[k]));
+                }
+            }
             let f: Vec<f64> = f.iter().zip(&held).zip(&fixed).map(|((f, h), g)| g.unwrap_or(f - h)).collect();
             for (u, g) in u.iter_mut().zip(&fixed) {
                 *u = g.unwrap_or(*u);
@@ -184,9 +189,15 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
             for (a, b) in ce.iter_mut().zip(own) {
                 *a += c.weight * b;
             }
+            if *g != [0.0; 3] {
+                for (e, en) in mesh.elems.iter().enumerate() {
+                    let sag: f64 = en.iter().map(|&q| (0..3).map(|k| u[q as usize * 3 + k] * g[k]).sum::<f64>()).sum();
+                    dw[e] += 2.0 * c.weight * elem_mass[e] * limits::heavy(rho[e]).1 / 8.0 * sag;
+                }
+            }
         }
         let compliance: f64 = (0..ne).map(|e| e0[e] * (emin_ratio + rho[e].powf(s.penal) * (1.0 - emin_ratio)) * ce[e]).sum();
-        let dc: Vec<f64> = (0..ne).map(|e| -s.penal * rho[e].powf(s.penal - 1.0) * (1.0 - emin_ratio) * e0[e] * ce[e]).collect();
+        let dc: Vec<f64> = (0..ne).map(|e| -s.penal * rho[e].powf(s.penal - 1.0) * (1.0 - emin_ratio) * e0[e] * ce[e] + dw[e]).collect();
         // sensitivity filter
         let mut dcf: Vec<f64> = (0..ne)
             .into_par_iter()
@@ -202,21 +213,30 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
         even_out(&mut dcf, &free);
         // optimality criteria with bisection on the volume multiplier
         let target = vf * design.len() as f64;
-        let (mut l1, mut l2) = (1e-30f64, 1e30f64);
         let mv = 0.2;
-        let mut new = rho.clone();
-        while (l2 - l1) / (l1 + l2) > 1e-6 {
-            let lm = (l1 * l2).sqrt();
-            for &e in &design {
-                let b = (-dcf[e] / lm).max(0.0).sqrt();
-                new[e] = (rho[e] * b).clamp((rho[e] - mv).max(rho_min), (rho[e] + mv).min(1.0));
+        let update = |shift: f64| {
+            let (mut l1, mut l2) = (1e-30f64, 1e30f64);
+            let (mut new, mut vol) = (rho.clone(), 0.0);
+            while (l2 - l1) / (l1 + l2) > 1e-6 {
+                let lm = (l1 * l2).sqrt();
+                for &e in &design {
+                    let b = ((shift - dcf[e]) / lm).max(0.0).sqrt();
+                    new[e] = (rho[e] * b).clamp((rho[e] - mv).max(rho_min), (rho[e] + mv).min(1.0));
+                }
+                vol = design.iter().map(|&e| new[e]).sum::<f64>();
+                if vol > target {
+                    l1 = lm;
+                } else {
+                    l2 = lm;
+                }
             }
-            let vol: f64 = design.iter().map(|&e| new[e]).sum();
-            if vol > target {
-                l1 = lm;
-            } else {
-                l2 = lm;
-            }
+            (new, vol)
+        };
+        let (mut new, vol) = update(0.0);
+        // Material whose weight does more harm than its stiffness helps only shrinks. If there is so much of it
+        // that the volume cannot be kept, only differences count: count from the most harmful.
+        if vol < 0.999 * target {
+            new = update(design.iter().map(|&e| dcf[e]).fold(0.0, f64::max)).0;
         }
         let change = design.iter().map(|&e| (new[e] - rho[e]).abs()).fold(0.0, f64::max);
         rho = new;

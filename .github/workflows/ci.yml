@@ -47,5 +47,5 @@ jobs:
           name: bench-report
           path: bench-out
 
-      - name: Clippy (report only)
-        run: cargo clippy --release --locked || true
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets -- -D warnings

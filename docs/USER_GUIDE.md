@@ -1466,8 +1466,8 @@ steps:
 [`examples/joint_motor.yaml`](../examples/joint_motor.yaml) finds the lightest motor that gives 1.5 N·m within limits on
 heat and cogging, then solves the winner again on the fine mesh and checks that (§7, *Motors*).
 
-The case format is the one robot-studio's `run_fea.py` uses. Its `value_from`, `excitation_from` and
-physics tags must be replaced by numbers first.
+The case format is the one robot-studio's `run_fea.py` uses. That script looks up its own `value_from`,
+`excitation_from` and physics tags; a case given to `simcraft run` directly must hold the numbers.
 
 Example prompts:
 

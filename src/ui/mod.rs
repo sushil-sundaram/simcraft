@@ -626,7 +626,7 @@ pub(super) struct LoadDraft {
 
 #[derive(Clone, Debug)]
 pub(super) enum EditTarget {
-    Body(BodyDraft),
+    Body(Box<BodyDraft>),
     Load(Box<LoadDraft>),
 }
 

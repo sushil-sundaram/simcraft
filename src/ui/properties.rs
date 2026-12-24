@@ -707,7 +707,7 @@ impl SimApp {
             };
             (
                 format!("b:{n}"),
-                EditTarget::Body(BodyDraft {
+                EditTarget::Body(Box::new(BodyDraft {
                     orig_name: b.name.clone(),
                     name: b.name.clone(),
                     op: b.op,
@@ -716,7 +716,7 @@ impl SimApp {
                     build_direction: b.build_direction,
                     material: b.material.clone(),
                     shape: b.shape.clone(),
-                }),
+                })),
             )
         } else {
             let id = self.sel_load.unwrap();
@@ -958,7 +958,7 @@ impl SimApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.add_enabled(differs, primary(&p, "Apply")).clicked() {
-                            apply_body = Some(bd.clone());
+                            apply_body = Some((**bd).clone());
                         }
                         if ui.add_enabled(differs, egui::Button::new("Revert")).clicked() {
                             *bd = orig.clone();

@@ -201,7 +201,7 @@ fn conduct(r: f64) -> (f64, f64) {
 }
 /// Mass that vibrates or weighs: nearly none below ρ = 0.1, where soft material would shake or sag by
 /// itself (Du & Olhoff 2007).
-fn heavy(r: f64) -> (f64, f64) {
+pub(crate) fn heavy(r: f64) -> (f64, f64) {
     if r > 0.1 { (r, 1.0) } else { (6e5 * r.powi(6) - 5e6 * r.powi(7), 36e5 * r.powi(5) - 35e6 * r.powi(6)) }
 }
 
