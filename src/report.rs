@@ -176,10 +176,10 @@ fn svg_outcomes(rows: &[(&str, f64, f64, bool)], xlabel: &str, ylabel: &str) -> 
     s + "</svg>"
 }
 
-/// The best outcomes from left to right.
+/// Best outcomes that no other one beats on these two goals alone, from left to right.
 pub fn front<'a>(rows: &[(&'a str, f64, f64, bool)]) -> Vec<(&'a str, f64, f64, bool)> {
-    let mut v: Vec<_> = rows.iter().filter(|r| r.3).copied().collect();
-    v.sort_by(|a, b| a.1.total_cmp(&b.1).then(b.2.total_cmp(&a.2)));
+    let mut v: Vec<_> = rows.iter().filter(|r| r.3 && !rows.iter().any(|o| o.1 <= r.1 && o.2 <= r.2 && (o.1 < r.1 || o.2 < r.2))).copied().collect();
+    v.sort_by(|a, b| a.1.total_cmp(&b.1));
     v
 }
 
@@ -221,7 +221,7 @@ fn outcomes_part(h: &mut String, st: &Study, t: &crate::explore::Terms, shapes: 
         }
     }
     if st.outcomes.iter().any(|o| o.cost.is_some()) {
-        let _ = write!(h, "<h3>Rates</h3><p class=\"warn\">Cost and time are rough: they compare mixes and are not quotes. Rates that were not given are guesses. {} part{} share setup and fees; amounts in {}.</p><table><tr><th>Process</th><th>Rates</th></tr>", num(t.quantity), if t.quantity == 1.0 { "" } else { "s" }, esc(&t.currency));
+        let _ = write!(h, "<h3>Rates</h3><p class=\"warn\">Cost and time are rough: they compare mixes and are not quotes. Rates that were not given are guesses. {} part{} setup and fees; amounts in {}.</p><table><tr><th>Process</th><th>Rates</th></tr>", num(t.quantity), if t.quantity == 1.0 { " bears all" } else { "s share" }, esc(&t.currency));
         if let Ok(serde_json::Value::Object(all)) = serde_json::to_value(&t.rates) {
             for (p, r) in all.iter().filter(|(p, _)| st.outcomes.iter().any(|o| o.process == **p)) {
                 let list: Vec<String> = r.as_object().into_iter().flatten().map(|(k, v)| format!("{} {}", k.replace('_', " "), v.as_f64().map_or("by material".into(), num))).collect();

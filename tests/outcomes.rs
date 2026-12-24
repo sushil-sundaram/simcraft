@@ -133,6 +133,10 @@ fn a_second_run_only_solves_what_changed() {
         assert_eq!(row(&r, n)["mass_kg"], row(&first, n)["mass_kg"]);
         assert_ne!(row(&r, n)["cost"]["total"], row(&first, n)["cost"]["total"]);
     }
+    // editing a material keeps its price
+    call(&c, "define_material", json!({"name": "Aluminum 6061-T6", "based_on": "Aluminum 6061-T6", "thermal_conductivity": 167}));
+    let priced = |c: &Shared| c.session.lock().unwrap().model.materials().iter().find(|m| m.name == "Aluminum 6061-T6").unwrap().price_per_kg;
+    assert_eq!(priced(&c), Some(9000.0));
     // one mix more, one shape lost
     std::fs::remove_file(d.path().join("alu.density")).unwrap();
     let mut a = base(d.path());
@@ -261,4 +265,26 @@ fn a_batch_run_needs_one_valid_outcome() {
     assert!(bad_report.exit_code == 1 && d.path().join("none-out/none-report.html").is_file(), "{}", bad_report.result);
     let last = bad.result["checks"].as_array().unwrap().last().unwrap().clone();
     assert!(last["name"] == json!("at least one valid outcome") && last["pass"] == json!(false), "{last}");
+}
+
+/// Pictures of a finished shape need the surfaces that the optimiser cut.
+#[test]
+fn cut_faces_close_the_surface() {
+    let c = block();
+    let mesh = c.session.lock().unwrap().ensure_plain_mesh().unwrap();
+    let keep: Vec<bool> = (0..mesh.elems.len()).map(|e| e % 3 > 0).collect();
+    let mut part = simcraft::limits::finished_mesh(&mesh, &keep);
+    part.add_cut_faces();
+    // the volume from the surface: each face's centre times its normal
+    let v: f64 = part
+        .faces
+        .iter()
+        .map(|f| {
+            let p = f.nodes.map(|n| part.nodes[n as usize]);
+            let (a, b): ([f64; 3], [f64; 3]) = (std::array::from_fn(|k| p[2][k] - p[0][k]), std::array::from_fn(|k| p[3][k] - p[1][k]));
+            let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            (0..3).map(|k| f.center[k] * n[k]).sum::<f64>() / 6.0
+        })
+        .sum();
+    assert!((v - part.elems.len() as f64 * 64.0).abs() < 1e-6 * v, "{v}");
 }

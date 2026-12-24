@@ -1334,8 +1334,9 @@ impl Core {
                 set("electrical_conductivity", &mut m.electrical_conductivity);
                 set("relative_permeability", &mut m.relative_permeability);
                 set("loss_tangent", &mut m.loss_tangent);
-                // a price of the material it is based on would be a wrong guess for a new one
-                m.price_per_kg = number(a, "price_per_kg", "define_material")?;
+                // an edited material keeps its price; that of the one it is based on would be a wrong guess for a new one
+                let known = s.model.materials().into_iter().find(|x| x.name == name).and_then(|x| x.price_per_kg);
+                m.price_per_kg = number(a, "price_per_kg", "define_material")?.or(known);
                 if m.price_per_kg.is_some_and(|p| !(p.is_finite() && p >= 0.0)) {
                     bail!("price_per_kg must be 0 or more");
                 }
@@ -2592,9 +2593,13 @@ impl Core {
                 if let Some((t, st)) = s.study.as_ref().and_then(|st| Some((st.terms.as_ref()?, st))) {
                     // enough to choose from; the others stay in the table
                     for o in st.outcomes.iter().filter(|o| o.best).take(8) {
-                        let png = crate::explore::shape(&s.model, s.element_size(), std::path::Path::new(&t.folder), o).and_then(|(m, mesh, r)| {
-                            let d = Display { field: Field::Density, show_results: true, deformation_scale: Some(0.0), section: None, dark: false, ..s.display.clone() };
-                            let scene = render::build_scene(&mesh, &m, Some(&r), &d, &HashSet::new(), 1.0);
+                        let png = crate::explore::shape(&s.model, s.element_size(), std::path::Path::new(&t.folder), o).and_then(|(m, mesh, _)| {
+                            // only what is kept
+                            let rho = crate::explore::read_density(std::path::Path::new(&t.folder), o)?;
+                            let mut part = crate::limits::finished_mesh(&mesh, &rho.iter().map(|r| *r >= 0.5).collect::<Vec<_>>());
+                            part.add_cut_faces();
+                            let d = Display { show_results: false, section: None, dark: false, ..s.display.clone() };
+                            let scene = render::build_scene(&part, &m, None, &d, &HashSet::new(), 1.0);
                             let mut cam = Camera::default();
                             cam.fit(scene.lo, scene.hi, 640.0, 440.0);
                             render::render_png(&scene, &cam, 640, 440, false, "", false)

@@ -24,6 +24,8 @@ the local-AI Planner and MCP setup.
   lightest shape within stress, movement, frequency and temperature limits, for several load cases,
   with keep and keep-out regions, clearances, symmetry, manufacturing limits (3D printing, milling,
   extrusion, flat sheet, member sizes), exported as STL and as a STEP solid for CAD.
+- **Many outcomes**: tries every mix of material and process (PETG printed, nylon SLS, aluminium milled, …) and
+  marks the best trade-offs of mass, movement, rough cost and machine time (`examples/gen_outcomes.yaml`).
 - Tune a **FreeCAD part's own dimensions**: FreeCAD rebuilds it for every design, and loads stay on their faces.
 - **✨ Simulation Planner**: describe a goal ("simulate EMI on my PCB") and a local model (Ollama)
   drafts a SimCraft to-do list, flagging steps SimCraft can do, workarounds and missing physics.
@@ -225,7 +227,7 @@ Tools: `get_model`, `new_model`, `add_box`, `add_cylinder`, `add_sphere`, `impor
 `render_image` (PNG), `screenshot_gui` (PNG of the window), `export_vtk`, `save_project`, `open_project`,
 `get_selection`, `get_status`, `launch_gui`, `plan_simulation`, `get_plan`, `set_plan_step`,
 `list_local_models`, `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`, `fit_surrogate`, `predict_surrogate`, `pcb_nets`, `pcb_dc`,
-`topology_optimize`, `get_study`, `apply_design`.
+`topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`.
 
 Example prompt: *"In SimCraft, make a 150×30×8 mm aluminium bracket with two 6 mm holes, fix the left
 end, put 800 N down on the right end, solve, and show me the von Mises stress. Is it safe?"*

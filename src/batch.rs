@@ -185,7 +185,7 @@ fn parse_case(raw: Value, stem: &str) -> Result<Case> {
         Some(Value::Bool(b)) => *b,
         _ => bail!("'solve' must be true or false"),
     };
-    if checks.is_empty() && !raw.contains_key("excitation_hz") {
+    if checks.is_empty() && !raw.contains_key("excitation_hz") && !post.iter().any(|s| s.op == "explore_outcomes") {
         warnings.push("the case has no checks: it passes if it solves".into());
     }
     Ok(Case { id, raw, steps, post, checks, solve, seed, warnings })

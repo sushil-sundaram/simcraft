@@ -601,6 +601,9 @@ impl SimApp {
                     if tool(ui, &p, "🦴", "Topology", Some(Color32::from_rgb(120, 170, 255)), kind == AnalysisType::StaticStructural) {
                         self.form = Form::Topology;
                     }
+                    if tool(ui, &p, "⚖", "Outcomes", Some(Color32::from_rgb(120, 170, 255)), matches!(kind, AnalysisType::StaticStructural | AnalysisType::ThermalStress | AnalysisType::SteadyThermal)) {
+                        self.open_outcomes_form();
+                    }
                 });
                 group(ui, &p, "RESULTS", |ui| {
                     let has = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).study.is_some();
@@ -844,6 +847,7 @@ impl SimApp {
             Form::Study => "📊 Parameter study",
             Form::Optimize => "🎯 Optimize design",
             Form::Convergence => "📐 Mesh convergence",
+            Form::Outcomes => "⚖ Many outcomes",
             _ => "🦴 Topology optimization",
         };
         ui.heading(title);
@@ -1004,6 +1008,7 @@ impl SimApp {
                 }
             }
             _ => {
+                let outcomes = form == Form::Outcomes;
                 card(ui, &p, |ui| {
                     let heat = model.analysis.kind == AnalysisType::SteadyThermal;
                     ui.horizontal(|ui| {
@@ -1031,6 +1036,9 @@ impl SimApp {
                 });
                 let kind = model.analysis.kind;
                 let (has_heat, has_force) = (kind != AnalysisType::StaticStructural, kind != AnalysisType::SteadyThermal);
+                if outcomes {
+                    self.mixes_card(ui, self.opt.lightest && has_force);
+                }
                 if self.opt.lightest {
                     let selected = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).selection.clone();
                     card(ui, &p, |ui| {
@@ -1043,9 +1051,11 @@ impl SimApp {
                             .response
                         };
                         if has_force {
-                            row(ui, &mut self.opt.lim_safety, "Safety factor at least", "", 0.1);
-                            if self.opt.lim_safety.0 {
-                                self.opt.lim_stress.0 = false;
+                            if !outcomes {
+                                row(ui, &mut self.opt.lim_safety, "Safety factor at least", "", 0.1);
+                                if self.opt.lim_safety.0 {
+                                    self.opt.lim_stress.0 = false;
+                                }
                             }
                             row(ui, &mut self.opt.lim_stress, "Stress at most", " MPa", 0.001);
                             if self.opt.lim_stress.0 {
@@ -1159,104 +1169,17 @@ impl SimApp {
                         ui.label(RichText::new(self.opt.keep_faces.join(", ")).small().color(p.weak));
                     }
                 });
-                const SIDES: [&str; 6] = ["+x", "-x", "+y", "-y", "+z", "-z"];
-                const PROCESSES: [(&str, &str); 6] = [("", "Any"), ("fdm", "3D print, layers (FDM)"), ("sls", "3D print, powder (SLS)"), ("milling", "Milling"), ("extrusion", "Extrusion"), ("sheet", "Flat sheet")];
-                let ls = self.units.len_scale();
-                let suffix = self.units.len_suffix();
-                card(ui, &p, |ui| {
-                    ui.label(RichText::new("Manufacturing").strong());
-                    let len = |ui: &mut egui::Ui, on: bool, v: &mut f64, prefix: &str| {
-                        let mut x = *v * ls;
-                        if ui.add_enabled(on, egui::DragValue::new(&mut x).speed(0.1).range(0.0..=1e6).prefix(prefix).suffix(suffix)).changed() {
-                            *v = x / ls;
+                let making = if outcomes {
+                    Value::Null
+                } else {
+                    let (ls, suffix) = (self.units.len_scale(), self.units.len_suffix());
+                    card(ui, &p, |ui| {
+                        ui.label(RichText::new("Manufacturing").strong());
+                        if self.opt.making.ui(ui, &p, 0, ls, suffix) && self.opt.iters == 40 {
+                            self.opt.iters = 80;
                         }
-                    };
-                    let o = &mut self.opt;
-                    ui.horizontal(|ui| {
-                        ui.label("Made by");
-                        egui::ComboBox::from_id_salt("topo-process").width(190.0).selected_text(PROCESSES.iter().find(|x| x.0 == o.process).map_or("Any", |x| x.1)).show_ui(ui, |ui| {
-                            for (k, n) in PROCESSES {
-                                if ui.selectable_value(&mut o.process, k.to_string(), n).clicked() && !k.is_empty() && o.iters == 40 {
-                                    o.iters = 80;
-                                }
-                            }
-                        });
                     });
-                    match o.process.as_str() {
-                        "fdm" => {
-                            ui.horizontal(|ui| {
-                                ui.label("Up is");
-                                egui::ComboBox::from_id_salt("topo-up").width(50.0).selected_text(SIDES[o.build_dir]).show_ui(ui, |ui| {
-                                    for (i, n) in SIDES.iter().enumerate() {
-                                        ui.selectable_value(&mut o.build_dir, i, *n);
-                                    }
-                                });
-                                ui.label("overhang up to");
-                                ui.add(egui::DragValue::new(&mut o.overhang).speed(1.0).range(26.0..=80.0).suffix("°")).on_hover_text("Measured from the vertical. Held to the next lower of 27, 35, 45, 55 and 63°.");
-                            });
-                        }
-                        "sls" => {
-                            ui.label(RichText::new("No enclosed cavities, so that powder can get out.").small().color(p.weak));
-                        }
-                        "milling" => {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Tool from");
-                                for (on, n) in o.tool_dirs.iter_mut().zip(SIDES) {
-                                    ui.checkbox(on, n);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Smallest tool");
-                                len(ui, true, &mut o.tool_d, "⌀ ");
-                            });
-                        }
-                        "extrusion" | "sheet" => {
-                            ui.horizontal(|ui| {
-                                ui.label(if o.process == "sheet" { "Thickness across" } else { "Profile along" });
-                                for (i, n) in ["x", "y", "z"].into_iter().enumerate() {
-                                    ui.selectable_value(&mut o.line_axis, i, n);
-                                }
-                                if o.process == "sheet" {
-                                    len(ui, true, &mut o.sheet_t, "");
-                                }
-                            });
-                        }
-                        _ => {}
-                    }
-                    for (v, n) in [(&mut o.min_member, "Members at least"), (&mut o.max_member, "Members at most")] {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut v.0, n);
-                            len(ui, v.0, &mut v.1, "");
-                        });
-                    }
-                });
-                let making = {
-                    let o = &self.opt;
-                    let mut m = json!({});
-                    if !o.process.is_empty() {
-                        m["process"] = json!(o.process);
-                    }
-                    match o.process.as_str() {
-                        "fdm" => {
-                            m["direction"] = json!(SIDES[o.build_dir]);
-                            m["max_overhang_deg"] = json!(o.overhang);
-                        }
-                        "milling" => {
-                            m["directions"] = json!(SIDES.iter().zip(o.tool_dirs).filter(|(_, on)| *on).map(|(n, _)| *n).collect::<Vec<_>>());
-                            m["tool_diameter_mm"] = json!(o.tool_d);
-                        }
-                        "extrusion" | "sheet" => m["axis"] = json!(["x", "y", "z"][o.line_axis]),
-                        _ => {}
-                    }
-                    if o.process == "sheet" {
-                        m["thickness_mm"] = json!(o.sheet_t);
-                    }
-                    for (v, k) in [(o.min_member, "min_member_mm"), (o.max_member, "max_member_mm")] {
-                        if v.0 {
-                            m[k] = json!(v.1);
-                        }
-                    }
-                    m
+                    self.opt.making.json()
                 };
                 let limits = {
                     let mut l = json!({});
@@ -1265,21 +1188,18 @@ impl SimApp {
                             l[k] = v;
                         }
                     };
-                    let stress = has_force && (self.opt.lim_stress.0 || self.opt.lim_safety.0);
+                    // each mix has its own safety factor
+                    let safety = self.opt.lim_safety.0 && !outcomes;
+                    let stress = has_force && (self.opt.lim_stress.0 || safety || outcomes && self.opt.outcomes.mixes.iter().any(|m| m.safety.0));
                     put(has_force && self.opt.lim_stress.0, "stress_mpa", json!(self.opt.lim_stress.1));
-                    put(has_force && self.opt.lim_safety.0, "safety_factor", json!(self.opt.lim_safety.1));
+                    put(has_force && safety, "safety_factor", json!(self.opt.lim_safety.1));
                     put(stress && !self.opt.lim_away.is_empty(), "stress_away_from", json!(self.opt.lim_away));
                     put(has_force && self.opt.lim_freq.0, "frequency_hz", json!(self.opt.lim_freq.1));
                     put(has_heat && self.opt.lim_temp.0, "temperature_c", json!(self.opt.lim_temp.1));
                     put(has_force && !self.opt.lim_move.is_empty(), "displacement", json!(self.opt.lim_move.iter().map(|(f, m)| json!({"faces": f, "max_mm": m})).collect::<Vec<_>>()));
                     l
                 };
-                let ready = !self.opt.lightest || limits.as_object().is_some_and(|l| !l.is_empty());
-                if !ready {
-                    ui.label(RichText::new("Set at least one limit.").small().color(p.warn));
-                }
-                ui.checkbox(&mut self.opt.step, "Also write a CAD solid (STEP)").on_hover_text("A solid for FreeCAD and other CAD programs, next to the STL. Original flat faces and whole holes stay exact; extruded and sheet shapes get outlines of lines and arcs. The file is read back and solved again.");
-                if ui.add_enabled(!busy && ready, primary(&p, "Run topology")).clicked() {
+                let args = {
                     let mirror: Vec<_> = (0..3).filter(|&k| self.opt.mirror[k].0).map(|k| json!({"axis": (["x", "y", "z"][k]), "at": self.opt.mirror[k].1})).collect();
                     let cases: Vec<Value> = self
                         .opt
@@ -1295,24 +1215,44 @@ impl SimApp {
                         .collect();
                     let mut args = json!({"iterations": self.opt.iters, "mirror": mirror, "load_cases": cases});
                     if self.opt.lightest {
-                        args["limits"] = limits;
+                        if !limits.as_object().is_none_or(|l| l.is_empty()) {
+                            args["limits"] = limits.clone();
+                        }
                     } else {
                         args["volume_fraction"] = json!(self.opt.vf);
                     }
                     if making.as_object().is_some_and(|m| !m.is_empty()) {
                         args["manufacturing"] = making;
                     }
-                    if self.opt.step {
-                        args["step"] = json!(true);
-                    }
                     if !self.opt.keep_faces.is_empty() {
                         args["keep_faces"] = json!(self.opt.keep_faces);
                         args["keep_depth_mm"] = json!(self.opt.keep_depth);
+                    }
+                    args
+                };
+                if outcomes {
+                    self.comparison_card(ui, args, self.opt.lightest, has_force, has_heat, busy);
+                    return self.opt_state(ui, busy);
+                }
+                let ready = !self.opt.lightest || limits.as_object().is_some_and(|l| !l.is_empty());
+                if !ready {
+                    ui.label(RichText::new("Set at least one limit.").small().color(p.warn));
+                }
+                ui.checkbox(&mut self.opt.step, "Also write a CAD solid (STEP)").on_hover_text("A solid for FreeCAD and other CAD programs, next to the STL. Original flat faces and whole holes stay exact; extruded and sheet shapes get outlines of lines and arcs. The file is read back and solved again.");
+                if ui.add_enabled(!busy && ready, primary(&p, "Run topology")).clicked() {
+                    let mut args = args;
+                    if self.opt.step {
+                        args["step"] = json!(true);
                     }
                     self.start_job("topology_optimize", args);
                 }
             }
         }
+        self.opt_state(ui, busy);
+    }
+
+    fn opt_state(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let p = self.p;
         if busy {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new());
