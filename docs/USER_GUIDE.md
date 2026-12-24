@@ -643,8 +643,19 @@ then `solve`, `get_results` and `render_image` (`position` picks the rotor posit
   efficiency, highest flux density in teeth and yoke, lowest in the magnets, mass of the active parts.
   *Torque from EMF and current* is worked out a second way: it should match the average torque.
 - **Warnings** appear when the two torques disagree, when cogging does not average zero, or when the steel has
-  no curve or no loss numbers. *Lowest magnet flux density* is reported but not judged: compare it with the
-  knee of your magnet's curve at its working temperature.
+  no curve or no loss numbers, when the winding gets hotter than its insulation stands, and when magnets
+  lose magnetisation or nearly do.
+- **Magnets**: *Demagnetisation reserve* is how many times stronger the opposing field in the magnets could be
+  before they lose magnetisation for good; below 1 part of them does. It follows from the grade's intrinsic
+  `coercivity` (kA/m at 20 °C: N42 955, N42M 1114, N42H 1353, N42SH 1592) and `coercivity_temp_coeff`; 90 % of
+  the coercivity counts as the bend of the curve. The default is plain N42 with −0.7 %/K, which is safe up to about
+  80 °C. Grades for heat change less (N42H −0.57 %/K). Only the solved current counts: a short circuit or
+  a start at full current can be worse, so solve that current too (`advance_angle` 90 is the worst case).
+- **Heat**: give the temperatures of winding and magnets, or let them follow from the losses. For that, set
+  `housing_resistance`: how much warmer the stator's far edge gets than the air for each watt (K/W; from a test, or
+  1 ÷ (surface in m² × about 10 W/(m²·K)) in still air). Resistance, magnet strength, torque and
+  temperatures are then made to fit each other, for a motor that runs like this for hours. The results are the
+  winding's mean and hottest spot, the magnets and the stator's surface. If the winding would heat up without end, the solve stops and says so.
 - **Steel**: the library's *Electrical Steel (M19)*, or your own with `define_material` (`bh_curve` as
   `[[H in A/m, B in T], …]`, and `iron_loss` as `{k_h, beta, k_e}` in W/kg). A steel without a curve is linear.
 - **Mesh** `coarse` is for searching, `normal` for results, `fine` to check that the answer no longer moves.
@@ -660,7 +671,10 @@ drawing and the steel is assumed, so expect less luck with yours). Real motors d
   wide motors. The winding's resistance includes an estimate of its ends.
 - Cogging depends on fractions of a millimetre in the tooth tips and on magnet tolerances: use it to compare
   designs, and expect tens of percent between a real motor and any calculation.
-- Heat is not solved: you give the winding and magnet temperatures. Losses in magnets, rotor iron, bearings
+- Temperatures are an estimate, good for comparing designs and spotting trouble: 0.3 mm of paper around the coils and
+  resin between the wires are assumed, all heat leaves through the stator's far edge, the ends of the winding
+  are as warm as the slots, and the magnets are as warm as the stator's teeth (an outer rotor in open air
+  stays cooler). Losses in magnets, rotor iron, bearings
   and from fast switching are not included, so the efficiency is an upper limit.
 
 ### Full-wave electromagnetics (RF and microwaves)
@@ -1558,7 +1572,7 @@ mesh too, and check its licence terms before publishing comparisons.
   heats). Large eddy-current models solve more slowly than magnetostatics (a 4-unknown complex
   system: ~400 k unknowns in ~10 s, 280 k in a finely refined slice ~45 s).
 - Motors: 2D section of round machines with surface magnets only (no buried magnets, axial-flux, brushed or
-  induction motors), fixed temperatures, sine current (§7, Motors).
+  induction motors), steady temperatures only (no warming up over time), sine current (§7, Motors).
 - CFD is incompressible; turbulence models are LVEL (algebraic) and k-ω SST with wall functions (no
   LES); separated flows need fine meshes with SST (a backward-facing step at 10 cells per step height
   reattaches too early); in

@@ -60,6 +60,9 @@ pub struct MotorSpec {
     pub magnet_temperature: f64,
     /// Change of remanence [%/K].
     pub remanence_temp_coeff: f64,
+    /// Intrinsic coercivity Hcj at 20 °C [kA/m] and its change [%/K].
+    pub coercivity: f64,
+    pub coercivity_temp_coeff: f64,
     /// Diameters of the iron's edges away from the gap.
     pub stator_yoke_diameter: f64,
     pub rotor_yoke_diameter: f64,
@@ -81,6 +84,11 @@ pub struct MotorSpec {
     /// Share of the coil space that is copper.
     pub slot_fill: f64,
     pub winding_temperature: f64,
+    /// Highest temperature of the wire's insulation.
+    pub winding_limit: f64,
+    /// From the stator's far edge to the surroundings [K/W]; 0: the temperatures are given.
+    pub housing_resistance: f64,
+    pub ambient_temperature: f64,
     /// Peak current per phase [A].
     pub current: f64,
     /// Current ahead of the back-EMF [electrical degrees].
@@ -109,6 +117,9 @@ impl Default for MotorSpec {
             recoil_permeability: 1.05,
             magnet_temperature: 20.0,
             remanence_temp_coeff: -0.11,
+            // plain N42
+            coercivity: 955.0,
+            coercivity_temp_coeff: -0.7,
             stator_yoke_diameter: 85.0,
             rotor_yoke_diameter: 30.0,
             yoke_thickness: 4.0,
@@ -123,6 +134,9 @@ impl Default for MotorSpec {
             parallel_paths: 1,
             slot_fill: 0.4,
             winding_temperature: 20.0,
+            winding_limit: 155.0,
+            housing_resistance: 0.0,
+            ambient_temperature: 25.0,
             current: 10.0,
             advance_angle: 0.0,
             speed_rpm: 1000.0,
@@ -133,9 +147,9 @@ impl Default for MotorSpec {
 }
 
 /// Fields a study can vary.
-pub const NUMERIC: [&str; 29] = [
+pub const NUMERIC: [&str; 34] = [
     "slots", "poles", "length", "stacking_factor", "bore_diameter", "air_gap", "magnet_thickness", "magnet_arc", "remanence", "recoil_permeability", "magnet_temperature", "remanence_temp_coeff",
-    "stator_yoke_diameter", "rotor_yoke_diameter", "yoke_thickness", "tooth_width", "slot_opening", "tip_height", "tip_angle", "turns_per_coil", "coil_span", "layers", "parallel_paths",
+    "coercivity", "coercivity_temp_coeff", "winding_limit", "housing_resistance", "ambient_temperature", "stator_yoke_diameter", "rotor_yoke_diameter", "yoke_thickness", "tooth_width", "slot_opening", "tip_height", "tip_angle", "turns_per_coil", "coil_span", "layers", "parallel_paths",
     "slot_fill", "winding_temperature", "current", "advance_angle", "speed_rpm", "steps",
 ];
 
@@ -165,6 +179,12 @@ impl MotorSpec {
     /// Remanence at the magnets' temperature [T].
     pub fn remanence_hot(&self) -> f64 {
         self.remanence * (1.0 + self.remanence_temp_coeff / 100.0 * (self.magnet_temperature - 20.0))
+    }
+
+    /// Opposing field that starts to demagnetise the magnets at their temperature [A/m]: the bend of their
+    /// curve, taken at 90 % of the intrinsic coercivity.
+    pub fn knee_field(&self) -> f64 {
+        (0.9e3 * self.coercivity * (1.0 + self.coercivity_temp_coeff / 100.0 * (self.magnet_temperature - 20.0))).max(0.0)
     }
 
     pub fn slot(&self) -> Result<SlotShape> {
@@ -236,7 +256,8 @@ impl MotorSpec {
         }
         let ranges = [
             ("stacking_factor", self.stacking_factor, 0.5, 1.0), ("magnet_arc", self.magnet_arc, 0.2, 1.0), ("remanence", self.remanence, 0.05, 1.6), ("recoil_permeability", self.recoil_permeability, 1.0, 2.0),
-            ("magnet_temperature", self.magnet_temperature, -60.0, 300.0), ("remanence_temp_coeff", self.remanence_temp_coeff, -0.5, 0.1), ("tip_angle", self.tip_angle, 0.0, 60.0),
+            ("magnet_temperature", self.magnet_temperature, -60.0, 300.0), ("remanence_temp_coeff", self.remanence_temp_coeff, -0.5, 0.1), ("coercivity", self.coercivity, 10.0, 5000.0), ("coercivity_temp_coeff", self.coercivity_temp_coeff, -1.5, 0.6),
+            ("winding_limit", self.winding_limit, 0.0, 400.0), ("housing_resistance", self.housing_resistance, 0.0, 1e4), ("ambient_temperature", self.ambient_temperature, -60.0, 200.0), ("tip_angle", self.tip_angle, 0.0, 60.0),
             ("slot_fill", self.slot_fill, 0.05, 0.9), ("winding_temperature", self.winding_temperature, -60.0, 300.0), ("current", self.current, 0.0, 1e5), ("advance_angle", self.advance_angle, -180.0, 180.0),
             ("speed_rpm", self.speed_rpm, 0.0, 1e6), ("slots", self.slots as f64, 3.0, 180.0), ("poles", self.poles as f64, 2.0, 120.0), ("steps", self.steps as f64, 8.0, 200.0), ("turns_per_coil", self.turns_per_coil as f64, 1.0, 1e5),
         ];
