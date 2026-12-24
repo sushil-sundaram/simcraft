@@ -531,11 +531,46 @@ pub struct Core {
     pub gui_ctx: Mutex<Option<eframe::egui::Context>>,
     /// Optional root directory confining file-taking tools (`SIMCRAFT_WORKSPACE` / `--workspace`).
     workspace: Mutex<Option<std::path::PathBuf>>,
+    /// May linked CAD parts run build scripts? Set with `--allow-scripts`.
+    scripts: AtomicBool,
+    /// Scripts the user chose in the window.
+    chosen_scripts: Mutex<Vec<String>>,
 }
 
 impl Core {
     pub fn set_workspace(&self, dir: Option<std::path::PathBuf>) {
         *self.workspace.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
+    }
+    /// Let linked CAD parts run their build scripts.
+    pub fn allow_scripts(&self) {
+        self.scripts.store(true, Ordering::SeqCst);
+    }
+    /// Let this one script run: the user picked it.
+    pub fn allow_script(&self, source: &std::path::Path) {
+        let p = std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf()).to_string_lossy().to_string();
+        self.chosen_scripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(p);
+    }
+    /// A script or command runs only with the user's permission: a project file, a case or a chat could name any program.
+    fn check_script(&self, source: &str, command: &[String]) -> Result<()> {
+        let document = std::path::Path::new(source).extension().is_some_and(|e| e.eq_ignore_ascii_case("fcstd"));
+        if document && command.is_empty() || self.scripts.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let chosen = command.is_empty() && self.chosen_scripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|s| s == source);
+        if !chosen {
+            bail!("this would run a program ({}), which needs the user's permission: start SimCraft with --allow-scripts, or choose the script in the window (GEOMETRY ▸ Link CAD)", if command.is_empty() { source.to_string() } else { command.join(" ") });
+        }
+        Ok(())
+    }
+    /// The model's linked part may be built now: allowed, inside the workspace and not changed since.
+    fn check_link(&self, model: &Model) -> Result<()> {
+        let link = model.cad.as_ref().ok_or_else(|| anyhow!("no CAD part is linked (link_cad)"))?;
+        self.check_script(&link.source, &link.command)?;
+        let ws = self.workspace_dir();
+        for p in [&link.source, &link.folder].into_iter().chain(&link.params) {
+            resolve_io_path(p, ws.as_deref(), false, &[])?;
+        }
+        link.check_unchanged()
     }
     pub fn workspace_dir(&self) -> Option<std::path::PathBuf> {
         self.workspace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
@@ -635,7 +670,7 @@ impl Drop for JobGuard<'_> {
 
 pub fn new_core() -> Shared {
     let workspace = std::env::var_os("SIMCRAFT_WORKSPACE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    Arc::new(Core { session: Mutex::new(Session::default()), progress: Mutex::new(Progress::default()), busy: AtomicBool::new(false), cancel: AtomicBool::new(false), notify: Mutex::new(None), gui_ctx: Mutex::new(None), workspace: Mutex::new(workspace) })
+    Arc::new(Core { session: Mutex::new(Session::default()), progress: Mutex::new(Progress::default()), busy: AtomicBool::new(false), cancel: AtomicBool::new(false), notify: Mutex::new(None), gui_ctx: Mutex::new(None), workspace: Mutex::new(workspace), scripts: AtomicBool::new(std::env::var_os("SIMCRAFT_ALLOW_SCRIPTS").is_some_and(|v| v == "1")), chosen_scripts: Mutex::new(vec![]) })
 }
 
 // ---------- argument helpers ----------
@@ -910,7 +945,7 @@ fn field_arg(a: &Value) -> Result<Option<Field>> {
 fn tool_may_mutate(tool: &str) -> bool {
     matches!(
         tool,
-        "new_model" | "add_box" | "add_cylinder" | "add_sphere" | "add_plate" | "add_cylinder_shell" | "import_stl" | "import_step" | "import_kicad"
+        "new_model" | "add_box" | "add_cylinder" | "add_sphere" | "add_plate" | "add_cylinder_shell" | "import_stl" | "import_step" | "import_kicad" | "link_cad" | "unlink_cad"
             | "add_enclosure" | "remove_body" | "define_material" | "set_material"
             | "set_analysis" | "set_mesh" | "edit_body" | "edit_load" | "transform_body"
             | "remove_load" | "clear_loads" | "apply_design" | "open_project"
@@ -984,6 +1019,15 @@ impl Core {
         }
         if tool == "import_step" {
             return self.import_step_job(a);
+        }
+        if tool == "link_cad" {
+            return self.run_job("CAD link", || self.link_cad(a));
+        }
+        if tool == "apply_design" {
+            let cad = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).study.as_ref().is_some_and(|st| st.parameters.iter().any(|p| p.target.trim().starts_with(crate::cad::PREFIX)));
+            if cad {
+                return self.run_job("CAD design", || self.apply_cad_design(a));
+            }
         }
         if tool == "__panic" && std::env::var_os("SIMCRAFT_TEST_HOOKS").is_some() {
             // test hook: a solver that panics half-way
@@ -1862,6 +1906,11 @@ impl Core {
                 let toc: Vec<Value> = help::sections().iter().filter(|x| x.level >= 2).map(|x| json!({"section": x.title, "level": x.level})).collect();
                 Ok(Output::json(json!({"guide": "SimCraft User Guide", "contents": toc, "next": "get_help {topic: '7'} or {topic: 'meshing'} for a section, {query: 'heat sink'} to search"})))
             }
+            "unlink_cad" => {
+                s.model.cad.take().ok_or_else(|| anyhow!("no CAD part is linked"))?;
+                s.log("CAD link removed".to_string());
+                Ok(Output::text("The part keeps its shape; studies can no longer vary its dimensions."))
+            }
             "undo" | "redo" => {
                 let undo = tool == "undo";
                 let prev = if undo { s.undo.pop().zip(s.undo_revs.pop()) } else { s.redo.pop().zip(s.redo_revs.pop()) };
@@ -2648,6 +2697,9 @@ impl Core {
             None | Some(Value::Null) => 0,
             Some(v) => v.as_u64().ok_or_else(|| anyhow!("'seed' must be a whole number ≥ 0"))?,
         };
+        if a["parameters"].as_array().into_iter().flatten().any(|p| p["target"].as_str().is_some_and(|t| t.trim().starts_with(crate::cad::PREFIX))) {
+            self.check_link(&model)?;
+        }
         let study = match tool {
             "run_parameter_study" => {
                 let responses: Vec<String> = serde_json::from_value(a.get("responses").cloned().unwrap_or(json!([]))).map_err(|e| anyhow!("bad 'responses': {e}"))?;
@@ -2916,6 +2968,107 @@ impl Core {
         let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = s.install_mesh(built, rev, mode).ok_or_else(|| anyhow!("geometry changed during meshing; solve again"))?;
         Ok((s.model.clone(), m, rev))
+    }
+
+    fn say(&self, fraction: f64, message: &str) {
+        *self.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Progress { running: true, fraction, message: message.into() };
+        self.changed();
+    }
+
+    fn link_cad(&self, a: &Value) -> Result<Output> {
+        let ws = self.workspace_dir();
+        let ws = ws.as_deref();
+        let read = |k: &str| opt_str(a, k).map(|p| resolve_io_path(p, ws, false, &[])).transpose();
+        let source = read("path")?.ok_or_else(|| anyhow!("missing 'path' (the build script or FreeCAD document)"))?;
+        let source = std::fs::canonicalize(&source).with_context(|| format!("cannot find {}", source.display()))?;
+        let command: Vec<String> = match a.get("command") {
+            None | Some(Value::Null) => vec![],
+            Some(v) => serde_json::from_value(v.clone()).map_err(|_| anyhow!("'command' must be a list of words, e.g. [\"python3\", \"{{source}}\"]"))?,
+        };
+        self.check_script(&source.to_string_lossy(), &command)?;
+        let step = opt_str(a, "step").map(|p| resolve_io_path(p, ws, true, &["step", "stp"])).transpose()?;
+        let req = crate::cad::LinkRequest { source, params: read("params")?, folder: read("folder")?, command, object: opt_str(a, "object").map(String::from), timeout_s: opt_num(a, "timeout_s").unwrap_or(crate::cad::DEFAULT_TIMEOUT_S), step };
+        self.say(0.2, "Building the CAD part once…");
+        let (model, rev) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.model.clone(), s.geom_rev)
+        };
+        let (link, new_step) = crate::cad::link(&model, req, &self.cancel)?;
+        let parts = match &new_step {
+            Some(p) => crate::step::load_step_bodies(&p.to_string_lossy(), 1.0, [0.0; 3], Some(&self.cancel))?,
+            None => vec![],
+        };
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.geom_rev != rev {
+            bail!("the geometry changed meanwhile; link the part again");
+        }
+        let mut added = vec![];
+        let many = parts.len() > 1;
+        for part in parts {
+            let data = Arc::new(part);
+            let name = match opt_str(a, "name") {
+                Some(n) if many => format!("{n}_{}", data.part_name),
+                Some(n) => n.to_string(),
+                None => data.part_name.clone(),
+            };
+            let shape = Shape::Step { path: link.outputs[0].step.clone(), part_index: data.part_index, part_name: data.part_name.clone(), scale: 1.0, offset: [0.0; 3], thickness: None, data: Some(data) };
+            added.push(s.add_body_args(a, Some(&name), "Part", shape)?);
+        }
+        if !added.is_empty() {
+            s.view_request = Some("fit".into());
+        }
+        let params: serde_json::Map<String, Value> = link.values.iter().map(|(k, v)| (format!("{}{k}", crate::cad::PREFIX), json!(crate::results::float(*v)))).collect();
+        s.log(format!("Linked {} ({} parameters)", link.source, params.len()));
+        let out = json!({"source": link.source, "copied_for_each_design": link.folder, "step_files": link.outputs.iter().map(|o| &o.step).collect::<Vec<_>>(), "added_bodies": added, "parameters": params,
+            "note": "use these names as 'target' in run_parameter_study, optimize_design or surrogate_optimize; apply_design then writes the chosen part to a new folder"});
+        s.model.cad = Some(link);
+        Ok(Output::json(out))
+    }
+
+    /// Adopt a design of a linked part: build it, write it to a folder and put it in the model.
+    fn apply_cad_design(&self, a: &Value) -> Result<Output> {
+        let (model, st, rev, project) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.model.clone(), s.study.clone().ok_or_else(|| anyhow!("no study yet"))?, s.geom_rev, s.project_path.clone())
+        };
+        self.check_link(&model)?;
+        let (values, what): (Vec<f64>, String) = if let Some(Value::Object(v)) = a.get("values") {
+            if let Some(k) = v.keys().find(|k| !st.parameters.iter().any(|p| p.target == **k)) {
+                bail!("'{k}' is not a parameter of this study");
+            }
+            (st.parameters.iter().map(|p| v.get(&p.target).and_then(|x| x.as_f64()).map_or_else(|| crate::study::get_value(&model, &p.target), Ok)).collect::<Result<_>>()?, "the given values".into())
+        } else {
+            let i = match opt_num(a, "run") {
+                Some(r) => (r as usize).checked_sub(1).ok_or_else(|| anyhow!("run numbers start at 1"))?,
+                None => st.best.ok_or_else(|| anyhow!("this study has no best design; give 'run'"))?,
+            };
+            (st.runs.get(i).ok_or_else(|| anyhow!("run must be 1..={}", st.runs.len()))?.values.clone(), format!("design #{}", i + 1))
+        };
+        let ws = self.workspace_dir();
+        let dir = match opt_str(a, "export_dir") {
+            Some(d) => resolve_io_path(d, ws.as_deref(), true, &[])?,
+            None => {
+                let base = ws.or_else(|| project.as_deref().and_then(|p| std::path::Path::new(p).parent()).map(|p| p.to_path_buf())).unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("SimCraft"));
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                (0..).map(|i| base.join(if i == 0 { format!("design-{stamp}") } else { format!("design-{stamp}-{i}") })).find(|p| !p.exists()).unwrap_or_default()
+            }
+        };
+        std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        let dir = std::fs::canonicalize(&dir)?;
+        self.say(0.3, "Building the chosen part…");
+        let mut m = crate::study::set_values(&model, &st.parameters, &values)?;
+        let files = crate::study::build_cad(&mut m, Some(&dir), &self.cancel)?;
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.geom_rev != rev {
+            bail!("the geometry changed meanwhile; apply the design again (its files are in {})", dir.display());
+        }
+        s.model = m;
+        s.touch_geometry();
+        let desc = st.parameters.iter().zip(&values).map(|(p, x)| format!("{} = {}", p.target, crate::results::float(*x))).collect::<Vec<_>>().join(", ");
+        s.log(format!("Applied {what}: {desc}. Part written to {}", dir.display()));
+        let names: Vec<String> = files.iter().map(|f| f.to_string_lossy().to_string()).collect();
+        Ok(Output::json(json!({"applied": what, "values": st.parameters.iter().zip(&values).map(|(p, x)| (p.target.clone(), json!(crate::results::float(*x)))).collect::<serde_json::Map<String, Value>>(), "files": names,
+            "note": "Solve to see its full results. The original source was not changed: put these values into it to keep them."})))
     }
 
     fn import_step_job(&self, a: &Value) -> Result<Output> {
@@ -3229,18 +3382,20 @@ pub fn tool_defs() -> Vec<Value> {
         t("save_project", "Save the project (.simcraft JSON).", json!({"path": {"type": "string"}}), &[]),
         t("open_project", "Open a .simcraft project.", json!({"path": {"type": "string"}}), &["path"]),
         t("screenshot_gui", "Screenshot of the whole SimCraft window (ribbon, browser, viewport) when the GUI is open.", json!({}), &[]),
+        t("link_cad", "Tie the imported STEP part to what builds it, so that studies can vary its own dimensions: a build script with its parameter file (run by FreeCAD, or by 'command'), or a FreeCAD document (.FCStd: spreadsheet aliases, VarSets, named sketch constraints, feature lengths). Every number becomes a study parameter 'cad.<name>'. Each design is built in a copy; the source is never changed, and loads stay on their faces. Checks first that the source still builds the imported file. A document needs no STEP import before: its part is added to the model. Scripts need SimCraft to be started with --allow-scripts.", json!({"path": {"type": "string", "description": "build script (e.g. cad/src/build.py) or FreeCAD document"}, "params": {"type": "string", "description": "script only: JSON or YAML file with its numbers"}, "folder": {"type": "string", "description": "folder copied for each design (default: the smallest one holding script, parameters and STEP file)"}, "command": {"type": "array", "items": {"type": "string"}, "description": "program to run instead of FreeCAD, e.g. [\"python3\", \"{source}\"]; {source}, {params} and {folder} are filled in"}, "object": {"type": "string", "description": "document only: the object to use, when it has several solids"}, "step": {"type": "string", "description": "document only: STEP file to write when no STEP part was imported (default: next to the document)"}, "name": {"type": "string", "description": "document only: name of the added body"}, "material": mat, "timeout_s": {"type": "number", "description": "longest time for one build, default 120"}}), &["path"]),
+        t("unlink_cad", "Remove the link made by link_cad; the part keeps its shape.", json!({}), &[]),
         t("list_parameter_targets", "Numbers in the current model that studies can vary (e.g. Bracket.size.z, Hole.radius, load2.vector.z, element_size) with current values, plus suggested responses.", json!({}), &[]),
-        t("run_parameter_study", "Sweep parameters (full grid, or Latin hypercube with 'samples') and tabulate responses such as mass, max:von_mises, min:safety_factor, frequency:1.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}, "steps": {"type": "integer"}}, "required": ["target", "min", "max"]}}, "responses": {"type": "array", "items": {"type": "string"}}, "samples": {"type": "integer", "description": "Latin-hypercube sample count instead of a grid"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "responses"]),
+        t("run_parameter_study", "Sweep parameters (full grid, or Latin hypercube with 'samples') and tabulate responses such as mass, max:von_mises, min:safety_factor, frequency:1.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}, "round_to": {"type": "number", "description": "only use multiples of this, e.g. 0.5 (mm) or 1 for a count"}, "steps": {"type": "integer"}}, "required": ["target", "min", "max"]}}, "responses": {"type": "array", "items": {"type": "string"}}, "samples": {"type": "integer", "description": "Latin-hypercube sample count instead of a grid"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "responses"]),
         t("mesh_convergence", "Mesh-convergence assistant: solve at h, h/1.4 and h/2, Richardson-extrapolate chosen responses, report discretisation error and element size needed for target accuracy.", json!({"responses": {"type": "array", "items": {"type": "string"}, "description": "responses to check (default suggested physics responses)"}, "base_element_size_mm": {"type": "number", "description": "coarsest element size h mm (default current mesh size)"}, "target_error_pct": {"type": "number", "description": "target discretisation error % (default 1.0)"}}), &[]),
-        t("surrogate_optimize", "Bayesian optimisation with surrogates: Gaussian-process response surfaces of the objective and constraints choose each next design (expected improvement × probability of meeting the constraints), and every proposal is verified with a real solve — usually finds the optimum in far fewer solves than optimize_design. Reuses the current study's designs when the parameters match.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}}, "required": ["target", "min", "max"]}}, "objective": {"type": "object", "properties": {"response": {"type": "string"}, "goal": {"type": "string", "enum": ["minimize", "maximize"]}}, "required": ["response"]}, "constraints": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}}, "max_solves": {"type": "integer", "description": "real solves allowed (default 12)"}, "reuse": {"type": "boolean", "description": "reuse matching designs of the current study (default true)"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "objective"]),
+        t("surrogate_optimize", "Bayesian optimisation with surrogates: Gaussian-process response surfaces of the objective and constraints choose each next design (expected improvement × probability of meeting the constraints), and every proposal is verified with a real solve — usually finds the optimum in far fewer solves than optimize_design. Reuses the current study's designs when the parameters match.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}, "round_to": {"type": "number", "description": "only use multiples of this, e.g. 0.5 (mm) or 1 for a count"}}, "required": ["target", "min", "max"]}}, "objective": {"type": "object", "properties": {"response": {"type": "string"}, "goal": {"type": "string", "enum": ["minimize", "maximize"]}}, "required": ["response"]}, "constraints": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}}, "max_solves": {"type": "integer", "description": "real solves allowed (default 12)"}, "reuse": {"type": "boolean", "description": "reuse matching designs of the current study (default true)"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "objective"]),
         t("fit_surrogate", "Fit Gaussian-process response surfaces to the current study's designs and report their quality (leave-one-out RMSE and Q²) and which parameters drive each response.", json!({}), &[]),
         t("predict_surrogate", "Instant what-if: estimate every study response at new parameter values from the surrogate (with ±2σ uncertainty), without solving. Labelled 'not verified'; confirm with apply_design {values} + solve.", json!({"values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "{parameter target: value}; missing parameters use the middle of their range"}}), &["values"]),
-        t("optimize_design", "Find parameter values that minimise or maximise a response subject to constraints, e.g. minimise mass with min:safety_factor >= 2. Latin-hypercube exploration + bounded Nelder-Mead. Use apply_design to adopt the result.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}}, "required": ["target", "min", "max"]}}, "objective": {"type": "object", "properties": {"response": {"type": "string"}, "goal": {"type": "string", "enum": ["minimize", "maximize"]}}, "required": ["response"]}, "constraints": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}}, "max_evaluations": {"type": "integer", "description": "default 30"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "objective"]),
+        t("optimize_design", "Find parameter values that minimise or maximise a response subject to constraints, e.g. minimise mass with min:safety_factor >= 2. Latin-hypercube exploration + bounded Nelder-Mead. Use apply_design to adopt the result.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}, "round_to": {"type": "number", "description": "only use multiples of this, e.g. 0.5 (mm) or 1 for a count"}}, "required": ["target", "min", "max"]}}, "objective": {"type": "object", "properties": {"response": {"type": "string"}, "goal": {"type": "string", "enum": ["minimize", "maximize"]}}, "required": ["response"]}, "constraints": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}}, "max_evaluations": {"type": "integer", "description": "default 30"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "objective"]),
         t("topology_optimize", "SIMP topology optimization of the current Static Structural, Thermal Stress or Steady Thermal setup. Without limits: the stiffest material layout (Steady Thermal: the best heat path) at the given volume fraction. With limits: the lightest shape that meets them. Elements under loads/supports and bodies that make heat stay solid. Loads can be split into cases (the loads' 'case'): the shape must work in each. The finished shape is solved again on its own mesh and every limit is judged on that ('limits' in the answer, with 'met'). The design space comes from the bodies' roles: design (may be removed), keep (always solid), keep_out (always empty, with clearance_mm), start (where the first material goes). Reports mass, connected pieces and whether each region was respected. Shows the density field and exports the shape as an STL, and with 'step' as a STEP solid.", json!({"volume_fraction": {"type": "number", "description": "fraction to keep of the material that may be removed; keep regions come on top (default 0.4). Not together with limits"}, "iterations": {"type": "integer", "description": "default 40, with limits or manufacturing 80 (with limits plus up to 60 to correct the shape after checking it)"}, "load_cases": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "weight": {"type": "number", "description": "importance when looking for the stiffest shape (default 1)"}, "temperature_c": {"type": "number", "description": "uniform part temperature in this case (Static Structural)"}}, "required": ["name"]}, "description": "Weights and temperatures of load cases; only needed to change a default"}, "limits": {"type": "object", "properties": {"stress_mpa": {"type": "number", "description": "highest von Mises stress"}, "safety_factor": {"type": "number", "description": "instead of stress_mpa: yield strength / stress, per material"}, "stress_away_from": {"type": "array", "items": {"type": "string"}, "description": "faces near which stress is not judged (corners of a fixed support, where stress grows without end as elements shrink)"}, "stress_away_mm": {"type": "number", "description": "how near (default 2 elements)"}, "displacement": {"type": "array", "items": {"type": "object", "properties": {"faces": {"type": "array", "items": {"type": "string"}}, "max_mm": {"type": "number"}, "direction": {"description": "x, y, z or a vector: only movement along it (default: total movement)"}}, "required": ["faces", "max_mm"]}, "description": "largest movement of faces; the elements at these faces stay"}, "frequency_hz": {"type": "number", "description": "lowest allowed first natural frequency"}, "temperature_c": {"type": "number", "description": "highest temperature (Steady Thermal, Thermal Stress)"}}, "description": "Every limit holds in every load case. Finds the lightest shape that meets them"}, "filter_radius_mm": {"type": "number", "description": "default 1.6 × element size"}, "export_path": {"type": "string"}, "step": {"type": "boolean", "description": "also write the shape as a CAD solid for FreeCAD and others: a .step file next to the STL. Original flat faces and whole holes stay exact, extruded and sheet shapes get outlines of lines and arcs. The file is read back and solved again ('STEP: …' in the answer)"}, "manufacturing": {"type": "object", "properties": {"process": {"type": "string", "enum": ["fdm", "sls", "milling", "extrusion", "sheet"], "description": "fdm: printed layer by layer, nothing overhangs too far. sls: powder bed, no enclosed cavities. milling: a tool reaches all empty space. extrusion: one profile along an axis. sheet: one flat cut sheet (no bends)"}, "min_member_mm": {"type": "number", "description": "thinnest wall or strut (needs elements of half this size)"}, "max_member_mm": {"type": "number", "description": "thickest wall or strut, not counting keep regions"}, "direction": {"type": "string", "description": "fdm: from the bed upwards, \"+z\" (default), \"-z\", \"+x\", …"}, "max_overhang_deg": {"type": "number", "description": "fdm: largest overhang from the vertical (default 45; held to 27, 35, 45, 55 or 63)"}, "directions": {"type": "array", "items": {"type": "string"}, "description": "milling: the sides the tool comes from, e.g. [\"+z\", \"-z\"]"}, "tool_diameter_mm": {"type": "number", "description": "milling: smallest tool, so no pocket or inner corner is tighter (default: one element)"}, "axis": {"type": "string", "enum": ["x", "y", "z"], "description": "extrusion: along the profile; sheet: across its thickness"}, "thickness_mm": {"type": "number", "description": "sheet: a whole number of elements"}, "at_mm": {"type": "number", "description": "sheet: position of its lower face (default: where the loads are)"}}, "description": "How the part will be made. The optimiser only looks for shapes that can be made this way, and the finished shape is measured against each rule (in 'limits', with 'met')"}, "keep_faces": {"type": "array", "items": {"type": "string"}, "description": "Faces with a solid layer behind them (bearing seats, mating faces)"}, "keep_depth_mm": {"type": "number", "description": "Thickness of that layer (default 2 elements)"}, "mirror": {"type": "array", "items": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number"}}, "required": ["axis", "at"]}, "description": "Mirror planes, at most one per axis, e.g. [{\"axis\": \"y\", \"at\": 30}]"}, "repeat": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "center": v3s("A point on the axis, mm"), "count": {"type": "integer"}}, "required": ["axis", "center", "count"], "description": "Equal copies around an axis (not together with mirror). Exact for 2 and 4 when the elements line up, otherwise to within an element."}}), &[]),
         t("fatigue_life", "Stress-life (S-N) fatigue of the current stress result: adds Fatigue Life [cycles], Fatigue Damage and Fatigue Safety Factor fields. Static results: the solved load is cycled (fully_reversed, zero_based or stress ratio R) with a mean-stress correction. Harmonic / response spectrum results are amplitudes (fully reversed). Random vibration uses Steinberg's 3-band method over exposure_time_s. S-N data comes from the material (σf', b, endurance limit) or is estimated from the ultimate strength.", json!({"loading": {"type": "string", "enum": ["fully_reversed", "zero_based", "ratio"]}, "ratio": {"type": "number", "description": "stress ratio σmin/σmax for loading=ratio (e.g. 0.1)"}, "correction": {"type": "string", "enum": ["goodman", "gerber", "soderberg", "none"], "description": "mean-stress correction (default goodman)"}, "scale": {"type": "number", "description": "multiplier on the solved stresses (default 1)"}, "design_life": {"type": "number", "description": "required cycles for the safety factor (default 1e6)"}, "exposure_time_s": {"type": "number", "description": "random vibration exposure time in seconds (default 3600)"}}), &[]),
         t("make_report", "Write a self-contained HTML report (model, materials, loads, mesh, rendered views, results, pass/fail checks, study tables and charts). Default check: yield safety factor >= 1.", json!({"path": {"type": "string", "description": "default: next to the project, or ~/SimCraft/report-<time>.html"}, "title": {"type": "string"}, "checks": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}, "description": "e.g. [{response: 'max:von_mises', op: '<=', value: 150}]"}}), &[]),
         t("get_study", "Results of the last parameter study / optimization / topology run.", json!({}), &[]),
-        t("apply_design", "Apply a study design to the model (default: the optimizer's best; 'run' = 1-based row; or 'values' {parameter target: value} for any design, e.g. one you explored with predict_surrogate).", json!({"run": {"type": "integer"}, "values": {"type": "object", "additionalProperties": {"type": "number"}}}), &[]),
+        t("apply_design", "Apply a study design to the model (default: the optimizer's best; 'run' = 1-based row; or 'values' {parameter target: value} for any design, e.g. one you explored with predict_surrogate). For a linked CAD part it builds that part and writes it (STEP, plus the parameter file or FreeCAD document with the new values) to a new folder.", json!({"run": {"type": "integer"}, "export_dir": {"type": "string", "description": "linked CAD part only: folder for the files"}, "values": {"type": "object", "additionalProperties": {"type": "number"}}}), &[]),
         t("plan_simulation", "Draft a step-by-step to-do list for simulating something in SimCraft (e.g. 'EMI on my PCB', 'food heating in a microwave') using a LOCAL model via Ollama. Marks each step ready / workaround / missing-in-SimCraft and lists inputs and missing capabilities. Takes 10-120 s.", json!({"goal": {"type": "string"}, "model": {"type": "string", "description": "Ollama model name (default: best installed)"}}), &["goal"]),
         t("get_plan", "The current simulation to-do list (markdown + JSON), including which steps are done.", json!({}), &[]),
         t("set_plan_step", "Tick (or untick) a to-do step by its 1-based index.", json!({"index": {"type": "integer"}, "done": {"type": "boolean"}}), &["index"]),
@@ -3297,7 +3452,7 @@ fn history_key(label: &str) -> &'static str {
     }
 }
 
-fn study_json(st: &crate::study::Study) -> Value {
+pub fn study_json(st: &crate::study::Study) -> Value {
     let rows: Vec<Value> = st
         .runs
         .iter()

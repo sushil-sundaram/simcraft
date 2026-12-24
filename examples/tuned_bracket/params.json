@@ -1,0 +1,9 @@
+{
+  "leg_a": 50.0,
+  "leg_b": 40.0,
+  "width": 40.0,
+  "thickness": 5.0,
+  "rib_thickness": 4.0,
+  "rib_height": 15.0,
+  "hole_d": 5.5
+}

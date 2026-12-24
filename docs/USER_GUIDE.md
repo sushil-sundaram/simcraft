@@ -364,6 +364,9 @@ SimCraft fills the model with equal cubes ("voxels") of the **element size** you
   and heat capacities use each element's true volume (rod bending frequency: 5 % → 0.8 %). Fitting
   applies to Static Structural, Thermal Stress, Steady and Transient Thermal, Modal, Harmonic,
   Response Spectrum, Random Vibration and Transient Structural. The viewport shows the fitted mesh.
+  Where fitting would squash an element, the nodes around it move to make room; where there is none
+  (a sloping rib running out into a plate) those few faces stay stair-stepped, so use smaller elements
+  if the stress there matters.
 - Other analyses (buckling, plasticity, EM, full-wave, CFD, topology) and models with an imported
   KiCad board use the plain voxel mesh, where curved surfaces are stair-stepped: global results stay
   accurate, peak values *on* a curved surface read high — refine there, or read a little away from
@@ -900,6 +903,37 @@ The results table marks the best feasible design ★ and designs that violate a 
 analyses with curved-surface fitting (§6), dimensions change smoothly; other analyses mesh in whole
 cubes, so dimensions change in steps of one element — use a finer element size for finer answers.
 
+### Tuning a FreeCAD part's own dimensions
+A study can vary the dimensions of a real CAD part, not just SimCraft's own boxes and cylinders: for each
+design FreeCAD rebuilds the part and SimCraft solves it. A rebuild takes about half a second.
+
+1. Import the part's STEP file and set it up as usual (material, supports, loads).
+2. **GEOMETRY ▸ Link CAD** (`link_cad` in the tools) and choose what builds the part:
+   - a **FreeCAD document** (`.FCStd`): spreadsheet cells with an alias, VarSets, named sketch constraints
+     and feature lengths become parameters. Computed values do not. Without a STEP import before, the part
+     is added to the model;
+   - a **build script** with a JSON or YAML file of numbers. It must find its files from its own place
+     (`Path(__file__).resolve().parent`). Over the tools, `command` runs another program than FreeCAD.
+3. In **Optimize** or **Parameter study** choose the parameters, named `cad.<name>`. **round to** keeps
+   values makeable: 0.5 for half millimetres, 1 for a count.
+4. **Apply** a design (`apply_design`): the part goes into the model and into a new folder, as STEP together
+   with the parameter file or FreeCAD document that has the new values.
+
+- **Your files are never changed.** Each design is built in a temporary copy of the part's folder. Put the
+  values you like into the source yourself.
+- **Loads stay on their faces**, also when the rebuild numbers them differently. If a face with a load or
+  support is gone or cannot be told apart, that design fails and says so. Loads placed by coordinates (remote
+  points) do not move with the part.
+- **A design that cannot be built is a failed design.** The optimiser goes on and stays away from it.
+- If the source changes after linking, the study asks you to link again.
+- **Small differences can be mesh noise.** All designs use the same element size, and mass is the CAD part's
+  own, but stress and movement can jump a few percent from one design to the next. Use elements no larger
+  than half the thinnest wall, and check the chosen part with a finer mesh.
+- **Scripts need your permission**, because they can do anything on your computer: choosing one in the window
+  gives it, and the command line needs `--allow-scripts`. A FreeCAD document needs none.
+- FreeCAD is found by itself (also as a Flatpak); `FREECADCMD` names another one. One linked source per
+  model, solid parts only.
+
 ### What-if (surrogates)
 Once a study has at least 3 solved designs, its window shows **🔮 What-if**: one slider per parameter
 and an **instant estimate** of every response with a ±2σ band, from Gaussian-process response surfaces
@@ -1244,6 +1278,23 @@ post:
 
 [`examples/gen_printed.yaml`](../examples/gen_printed.yaml) asks for a bracket that prints without supports
 under the optimised material, with no wall thinner than 6 mm.
+
+[`examples/tuned_bracket.yaml`](../examples/tuned_bracket.yaml) finds the lightest version of a FreeCAD
+bracket that is stiff and strong enough (§10, *Tuning a FreeCAD part's own dimensions*). `study` in
+`result.json` lists every design and `design` the chosen one; its files are in `<id>-design/`. Because it
+runs a build script, it needs `--allow-scripts`:
+
+```yaml
+steps:
+  - {op: import_step, path: tuned_bracket/bracket.step, name: Bracket}
+  # … mesh, supports, loads
+  - {op: link_cad, path: tuned_bracket/build.py, params: tuned_bracket/params.json}
+  - op: surrogate_optimize
+    parameters: [{target: cad.thickness, min: 3, max: 8, round_to: 0.5}]
+    objective: {response: mass}
+    constraints: [{response: "max:total_deformation", op: "<=", value: 0.1}]
+  - {op: apply_design}          # then solved and checked as the last step
+```
 
 The case format is the one robot-studio's `run_fea.py` uses. Its `value_from`, `excitation_from` and
 physics tags must be replaced by numbers first.

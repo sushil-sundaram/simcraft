@@ -584,6 +584,16 @@ impl SimApp {
                 }
             });
         }
+        let cad = st.parameters.iter().any(|p| p.target.starts_with(crate::cad::PREFIX));
+        if cad && let Some(i) = actions.iter().position(|(t, _)| t == "apply_design") {
+            // FreeCAD builds the part in the background; a solve asked for with it must wait for the new shape
+            let mut jobs = vec![actions.remove(i)];
+            if let Some(k) = actions.iter().position(|(t, _)| t == "__solve") {
+                actions.remove(k);
+                jobs.push(("solve".into(), json!({})));
+            }
+            self.start_jobs(jobs);
+        }
         for (t, a) in actions {
             if t == "__solve" {
                 self.solve();

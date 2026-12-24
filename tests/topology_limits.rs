@@ -210,7 +210,7 @@ fn a_batch_run_checks_the_limits() {
             "post": [{"op": "topology_optimize", "iterations": 12, "limits": {"displacement": [{"faces": [{"body": "D", "normal": [1, 0, 0]}], "max_mm": mm}]}}]});
         let p = d.path().join("c.json");
         std::fs::write(&p, case.to_string()).unwrap();
-        run(&Options { case: p, out: d.path().join("out"), root: d.path().into(), gpu: false })
+        run(&Options { case: p, out: d.path().join("out"), root: d.path().into(), gpu: false, scripts: false })
     };
     let (ok, bad) = (go(0.3), go(0.0001));
     assert_eq!((ok.exit_code, bad.exit_code), (0, 1), "{} {}", ok.result, bad.result);

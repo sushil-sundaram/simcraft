@@ -1,0 +1,26 @@
+# The lightest version of a FreeCAD bracket that is stiff and strong enough: FreeCAD rebuilds it for every design.
+#   simcraft run tuned_bracket.yaml --root . --out out --allow-scripts
+# The source keeps its numbers. The chosen part and its params.json are in out/tuned_bracket-design/.
+id: tuned_bracket
+title: L-bracket tuned through its own parameters
+steps:
+  - {op: import_step, path: tuned_bracket/bracket.step, name: Bracket, material: Aluminum 6061-T6}
+  - {op: set_mesh, element_size_mm: 1.5}
+  - {op: add_fixed_support, faces: [{body: Bracket, normal: [-1, 0, 0]}]}
+  - {op: add_force, faces: [{body: Bracket, normal: [1, 0, 0], centroid: [50, null, null]}], vector: [0, 0, -300]}
+  - {op: link_cad, path: tuned_bracket/build.py, params: tuned_bracket/params.json}
+  - op: surrogate_optimize
+    parameters:
+      - {target: cad.thickness, min: 3, max: 8, round_to: 0.5}
+      - {target: cad.rib_thickness, min: 2, max: 10, round_to: 0.5}
+      - {target: cad.rib_height, min: 5, max: 34, round_to: 1}
+    objective: {response: mass}
+    constraints:
+      - {response: "max:total_deformation", op: "<=", value: 0.1}
+      - {response: "min:safety_factor", op: ">=", value: 2}
+    max_solves: 20
+  - {op: apply_design}
+checks:
+  - {name: stiff enough, field: total_deformation, stat: max, op: "<=", value: 0.1}
+  - {name: strong enough, field: safety_factor, stat: min, op: ">=", value: 2}
+render: [von_mises]

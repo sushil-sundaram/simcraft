@@ -26,6 +26,31 @@ pub struct Parameter {
     /// Grid points for a parameter study (default 5).
     #[serde(default)]
     pub steps: Option<usize>,
+    /// Only use multiples of this, e.g. 0.5 mm, or 1 for a count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_to: Option<f64>,
+}
+
+impl Parameter {
+    /// The nearest allowed value.
+    fn allowed(&self, x: f64) -> f64 {
+        let x = x.clamp(self.min, self.max);
+        match self.round_to {
+            Some(r) => {
+                let (lo, hi) = ((self.min / r - 1e-9).ceil(), (self.max / r + 1e-9).floor());
+                let k = (x / r).round().clamp(lo, hi);
+                // 0.1 has no exact value: 3 × 0.1 should still read 0.3
+                let v = k * r;
+                (v * 1e9).round() / 1e9
+            }
+            // a CAD file with 5.199560035803942 in it helps nobody
+            None if self.target.trim().starts_with(crate::cad::PREFIX) => {
+                let r = 10f64.powi(4 - (self.max - self.min).log10().floor() as i32);
+                ((x * r).round() / r).clamp(self.min, self.max)
+            }
+            None => x,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -174,7 +199,7 @@ fn load_fields(l: &Load) -> Vec<String> {
 
 /// Every numeric target in the model, with its current value.
 pub fn list_targets(model: &Model) -> Vec<(String, f64)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(String, f64)> = model.cad.iter().flat_map(|c| &c.values).map(|(k, v)| (format!("{}{k}", crate::cad::PREFIX), *v)).collect();
     for b in &model.bodies {
         for f in shape_fields(&b.shape) {
             let t = format!("{}.{f}", b.name);
@@ -198,6 +223,12 @@ fn path_of(model: &Model, target: &str) -> Result<Vec<Value>> {
     let t = target.trim();
     if t.eq_ignore_ascii_case("element_size") {
         return Ok(vec![json!("element_size")]);
+    }
+    if let (Some(k), Some(link)) = (t.strip_prefix(crate::cad::PREFIX), &model.cad) {
+        if !link.values.contains_key(k) {
+            bail!("the linked part has no parameter '{k}'; it has: {}", link.values.keys().cloned().collect::<Vec<_>>().join(", "));
+        }
+        return Ok(vec![json!("cad"), json!("values"), json!(k)]);
     }
     let comp = |s: &str| -> Option<usize> {
         match s {
@@ -255,6 +286,30 @@ pub fn get_value(model: &Model, target: &str) -> Result<f64> {
 
 /// Copy of `model` with the parameters set to `values`.
 pub fn apply(model: &Model, params: &[Parameter], values: &[f64]) -> Result<Model> {
+    let mut m = set_values(model, params, values)?;
+    if m.cad != model.cad {
+        build_cad(&mut m, None, &fem::NEVER_CANCEL)?;
+    }
+    Ok(m)
+}
+
+/// Build the linked CAD part with the values the model asks for; with a folder, also write it there.
+pub fn build_cad(m: &mut Model, dir: Option<&std::path::Path>, cancel: &AtomicBool) -> Result<Vec<std::path::PathBuf>> {
+    let link = m.cad.clone().ok_or_else(|| anyhow!("no CAD part is linked"))?;
+    let built = link.build(&link.values, cancel)?;
+    let files = match dir {
+        Some(d) => link.export(&built, d)?,
+        None => vec![],
+    };
+    crate::cad::install(m, &built, dir, cancel)?;
+    if let Some(l) = &mut m.cad {
+        l.values = built.values;
+    }
+    Ok(files)
+}
+
+/// Copy of the model with the numbers changed; a linked CAD part still has its old shape.
+pub fn set_values(model: &Model, params: &[Parameter], values: &[f64]) -> Result<Model> {
     let mut v = serde_json::to_value(model)?;
     for (p, x) in params.iter().zip(values) {
         let path = path_of(model, &p.target)?;
@@ -371,12 +426,29 @@ pub fn evaluate(model: &Model, responses: &[String]) -> Result<Vec<Option<f64>>>
     evaluate_with(model, responses, &fem::NEVER_CANCEL)
 }
 
+/// Mass [kg] and volume [mm³] of a model with a linked CAD part, from the shapes themselves. The mesh is
+/// about 1 % off, which hides small changes of a dimension. None when bodies overlap or cut each other.
+fn cad_size(model: &Model, meshed: f64) -> Option<(f64, f64)> {
+    model.cad.as_ref()?;
+    let (mut mass, mut volume) = (0.0, 0.0);
+    for b in model.bodies.iter().filter(|b| b.role.is_solid()) {
+        if b.op != crate::geometry::Op::Add {
+            return None;
+        }
+        let v = b.shape.volume()?;
+        volume += v;
+        mass += v * 1e-9 * model.materials().iter().find(|m| m.name == b.material)?.density;
+    }
+    ((volume - meshed).abs() < 0.06 * meshed).then_some((mass, volume))
+}
+
 fn evaluate_detail_with(model: &Model, responses: &[String], cancel: &AtomicBool) -> Result<(usize, usize, Vec<Option<f64>>)> {
     let h = model.element_size.unwrap_or_else(|| mesh::auto_size(&model.bodies, model.mesh_with_enclosure()));
     let m = mesh::build_for_cancellable(model, h, mesh::max_cells_for(model), cancel)?;
     let res = fem::solve(model, &m, fem::Progress::cancel_only(cancel))?;
     let sum = res.summary(&m);
-    let vals = responses.iter().map(|k| response(&sum, res.info.mass_kg, m.volume_mm3(), k).ok()).collect();
+    let (mass, volume) = cad_size(model, m.volume_mm3()).unwrap_or((res.info.mass_kg, m.volume_mm3()));
+    let vals = responses.iter().map(|k| response(&sum, mass, volume, k).ok()).collect();
     Ok((res.info.elements.max(m.elems.len()), res.info.dofs.max(m.nodes.len()), vals))
 }
 
@@ -396,6 +468,14 @@ fn validate(model: &Model, params: &[Parameter]) -> Result<()> {
         if p.target.eq_ignore_ascii_case("element_size") && p.min <= 0.0 {
             bail!("element_size must be positive");
         }
+        if let Some(r) = p.round_to {
+            if !(r > 0.0) || !r.is_finite() {
+                bail!("parameter '{}': round_to must be positive", p.target);
+            }
+            if !(p.allowed(p.max) > p.allowed(p.min)) || p.allowed(p.min) < p.min - 1e-9 {
+                bail!("parameter '{}': fewer than two multiples of {r} lie between {} and {}", p.target, p.min, p.max);
+            }
+        }
     }
     Ok(())
 }
@@ -413,7 +493,14 @@ fn snap_note(model: &Model, params: &[Parameter]) -> String {
 }
 
 fn eval_run(model: &Model, params: &[Parameter], values: Vec<f64>, responses: &[String], phase: &str, cancel: &AtomicBool) -> Result<Run> {
-    match apply(model, params, &values).and_then(|m| evaluate_with(&m, responses, cancel)) {
+    let design = || {
+        let mut m = set_values(model, params, &values)?;
+        if m.cad != model.cad {
+            build_cad(&mut m, None, cancel)?;
+        }
+        evaluate_with(&m, responses, cancel)
+    };
+    match design() {
         Ok(r) => Ok(Run { values, responses: r, feasible: true, error: None, phase: phase.into() }),
         Err(e) if e.is::<fem::Cancelled>() => Err(e),
         Err(e) => Ok(Run { values, responses: vec![None; responses.len()], feasible: false, error: Some(format!("{e:#}")), phase: phase.into() }),
@@ -451,12 +538,31 @@ fn lhs(n: usize, m: usize, seed: u64) -> Vec<Vec<f64>> {
 }
 
 fn denorm(params: &[Parameter], u: &[f64]) -> Vec<f64> {
-    params.iter().zip(u).map(|(p, x)| p.min + (p.max - p.min) * x.clamp(0.0, 1.0)).collect()
+    params.iter().zip(u).map(|(p, x)| p.allowed(p.min + (p.max - p.min) * x.clamp(0.0, 1.0))).collect()
+}
+
+/// An automatic element size follows the size of the model. With a CAD part it stays the same for every
+/// design, so that a coarser mesh is not taken for a better part.
+fn fixed_mesh(model: &Model, params: &[Parameter]) -> Model {
+    let mut m = model.clone();
+    if m.element_size.is_none() && params.iter().any(|p| p.target.trim().starts_with(crate::cad::PREFIX)) {
+        m.element_size = Some(mesh::auto_size(&m.bodies, m.mesh_with_enclosure()));
+    }
+    m
+}
+
+/// Nothing to learn from more designs when none can be built or solved.
+fn all_failed(runs: &[Run]) -> Result<()> {
+    if !runs.is_empty() && runs.iter().all(|r| r.error.is_some()) {
+        bail!("none of the first {} designs could be solved. The first one: {}", runs.len(), runs[0].error.as_deref().unwrap_or(""));
+    }
+    Ok(())
 }
 
 /// Parameter study: full grid (≤ 400 designs) or Latin hypercube with `samples` designs.
 pub fn parameter_study(model: &Model, params: Vec<Parameter>, responses: Vec<String>, samples: Option<usize>, seed: u64, prog: StudyProg) -> Result<Study> {
     validate(model, &params)?;
+    let model = &fixed_mesh(model, &params);
     if responses.is_empty() {
         bail!("add at least one response (e.g. max:von_mises)");
     }
@@ -476,7 +582,11 @@ pub fn parameter_study(model: &Model, params: Vec<Parameter>, responses: Vec<Str
                     u.push((k % s) as f64 / (s - 1) as f64);
                     k /= s;
                 }
-                out.push(denorm(&params, &u));
+                // rounding can make neighbours equal
+                let d = denorm(&params, &u);
+                if !out.contains(&d) {
+                    out.push(d);
+                }
             }
             out
         }
@@ -516,6 +626,7 @@ fn violation(c: &[Constraint], vals: &[Option<f64>], offset: usize) -> Option<f6
 /// Design optimization with constraints.
 pub fn optimize(model: &Model, params: Vec<Parameter>, objective: Objective, constraints: Vec<Constraint>, max_evals: usize, seed: u64, prog: StudyProg) -> Result<Study> {
     validate(model, &params)?;
+    let model = &fixed_mesh(model, &params);
     for c in &constraints {
         if !matches!(c.op.as_str(), "<=" | ">=" | "<" | ">") {
             bail!("constraint operator must be <= or >=");
@@ -543,7 +654,10 @@ pub fn optimize(model: &Model, params: Vec<Parameter>, objective: Objective, con
     };
     let mut cache: Vec<(Vec<f64>, f64)> = Vec::new();
     let mut eval = |u: &[f64], phase: &str, runs: &mut Vec<Run>, scale: &mut Option<f64>| -> Result<f64> {
-        let u: Vec<f64> = u.iter().map(|x| x.clamp(0.0, 1.0)).collect();
+        let mut u: Vec<f64> = u.iter().map(|x| x.clamp(0.0, 1.0)).collect();
+        if params.iter().any(|p| p.round_to.is_some()) {
+            u = norm_values(&params, &denorm(&params, &u));
+        }
         if let Some((_, f)) = cache.iter().find(|(c, _)| c.iter().zip(&u).all(|(a, b)| (a - b).abs() < 1e-9)) {
             return Ok(*f);
         }
@@ -570,6 +684,7 @@ pub fn optimize(model: &Model, params: Vec<Parameter>, objective: Objective, con
             best = (u, f);
         }
     }
+    all_failed(&runs)?;
     // 2. bounded Nelder–Mead from the best sample
     let mut simplex: Vec<(Vec<f64>, f64)> = vec![best.clone()];
     for i in 0..n {
@@ -578,7 +693,10 @@ pub fn optimize(model: &Model, params: Vec<Parameter>, objective: Objective, con
         let f = eval(&u, "search", &mut runs, &mut scale)?;
         simplex.push((u, f));
     }
-    while runs.len() < budget {
+    // rounded parameters can lead back to known designs, which cost nothing: bound the steps too
+    let mut steps = 0;
+    while runs.len() < budget && steps < 4 * budget {
+        steps += 1;
         simplex.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         let size: f64 = simplex.iter().skip(1).map(|(u, _)| u.iter().zip(&simplex[0].0).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)).fold(0.0, f64::max);
         if size < 2e-3 {
@@ -709,6 +827,7 @@ impl SurrogateSet {
 pub fn surrogate_optimize(model: &Model, params: Vec<Parameter>, objective: Objective, constraints: Vec<Constraint>, max_solves: usize, prior: Vec<Run>, seed: u64, prog: StudyProg) -> Result<Study> {
     use crate::surrogate::{Gp, big_phi, expected_improvement, nelder_mead};
     validate(model, &params)?;
+    let model = &fixed_mesh(model, &params);
     for c in &constraints {
         if !matches!(c.op.as_str(), "<=" | ">=" | "<" | ">") {
             bail!("constraint operator must be <= or >=");
@@ -735,6 +854,10 @@ pub fn surrogate_optimize(model: &Model, params: Vec<Parameter>, objective: Obje
         *solved += 1;
         Ok(())
     };
+    let known = |runs: &[Run], u: &[f64]| {
+        let u = norm_values(&params, &denorm(&params, u));
+        runs.iter().any(|r| norm_values(&params, &r.values).iter().zip(&u).all(|(a, b)| (a - b).abs() < 1e-3))
+    };
     // initial design if there is too little data
     let ok_runs = |runs: &Vec<Run>| runs.iter().filter(|r| r.error.is_none()).count();
     if ok_runs(&runs) < n + 2 {
@@ -743,15 +866,18 @@ pub fn surrogate_optimize(model: &Model, params: Vec<Parameter>, objective: Obje
             if solved >= budget {
                 break;
             }
-            solve(&u, "doe", &mut runs, &mut solved)?;
+            if !known(&runs, &u) {
+                solve(&u, "doe", &mut runs, &mut solved)?;
+            }
         }
+        all_failed(&runs)?;
     }
     let mut note = String::new();
     while solved < budget {
         // fit surrogates to every verified design
         let data: Vec<&Run> = runs.iter().filter(|r| r.error.is_none() && r.responses.iter().all(|v| v.is_some())).collect();
         if data.len() < 3 {
-            let u: Vec<f64> = lhs(n, 1, mix(0xF00D + solved as u64, seed)).remove(0);
+            let Some(u) = lhs(n, 64, mix(0xF00D + solved as u64, seed)).into_iter().find(|u| !known(&runs, u)) else { break };
             solve(&u, "doe", &mut runs, &mut solved)?;
             continue;
         }
@@ -759,8 +885,10 @@ pub fn surrogate_optimize(model: &Model, params: Vec<Parameter>, objective: Obje
         let fobj = Gp::fit(x.clone(), &data.iter().map(|r| sign * r.responses[0].unwrap()).collect::<Vec<_>>())?;
         let fcon: Vec<Gp> = (0..constraints.len()).map(|k| Gp::fit(x.clone(), &data.iter().map(|r| r.responses[k + 1].unwrap()).collect::<Vec<_>>())).collect::<Result<_>>()?;
         let best_feasible = data.iter().filter(|r| feasible(r)).map(|r| sign * r.responses[0].unwrap()).fold(f64::INFINITY, f64::min);
+        // stay away from where a design could not be built or solved
+        let failed: Vec<Vec<f64>> = runs.iter().filter(|r| r.error.is_some()).map(|r| norm_values(&params, &r.values)).collect();
         let acq = |u: &[f64]| -> f64 {
-            let mut pof = 1.0;
+            let mut pof: f64 = failed.iter().map(|f| 1.0 - (-f.iter().zip(u).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / 0.02).exp()).product();
             for (c, g) in constraints.iter().zip(&fcon) {
                 let (m, s) = g.predict(u);
                 let s = s.max(1e-12);
@@ -795,8 +923,17 @@ pub fn surrogate_optimize(model: &Model, params: Vec<Parameter>, objective: Obje
             break;
         }
         // never re-solve (nearly) the same design
-        let dup = runs.iter().any(|r| norm_values(&params, &r.values).iter().zip(&best.0).all(|(a, b)| (a - b).abs() < 1e-3));
-        let u = if dup { cands.iter().find(|c| !runs.iter().any(|r| norm_values(&params, &r.values).iter().zip(&c.0).all(|(a, b)| (a - b).abs() < 1e-3))).map(|c| c.0.clone()).unwrap_or(best.0) } else { best.0 };
+        let u = if known(&runs, &best.0) {
+            match cands.iter().find(|c| !known(&runs, &c.0)) {
+                Some(c) => c.0.clone(),
+                None => {
+                    note = format!(" Every design the rounding allows was tried after {solved} solves.");
+                    break;
+                }
+            }
+        } else {
+            best.0
+        };
         solve(&u, "search", &mut runs, &mut solved)?;
     }
     let best_idx = runs
@@ -1003,7 +1140,7 @@ pub fn mesh_convergence(model: &Model, responses: Vec<String>, base_h: Option<f6
 
     Ok(Study {
         kind: "convergence".into(),
-        parameters: vec![Parameter { target: "element_size".into(), min: hs[2], max: hs[0], steps: Some(3) }],
+        parameters: vec![Parameter { target: "element_size".into(), min: hs[2], max: hs[0], steps: Some(3), round_to: None }],
         responses,
         runs,
         best: None,

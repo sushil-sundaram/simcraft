@@ -6,6 +6,7 @@ pub mod bench;
 pub mod broadband;
 pub mod brep;
 pub mod bridge;
+pub mod cad;
 pub mod cfd;
 pub mod design;
 pub mod dynamics;
