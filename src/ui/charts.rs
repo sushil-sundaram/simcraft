@@ -15,7 +15,8 @@ impl SimApp {
         match opt_finished {
             Some(Some(r)) => {
                 self.opt.error = r.err();
-                self.opt.show_results = self.opt.error.is_none();
+                // a stopped comparison keeps what is finished
+                self.opt.show_results = self.opt.error.is_none() || self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).study.as_ref().is_some_and(|s| !s.outcomes.is_empty());
                 self.opt.job = None;
                 if self.opt.show_results {
                     self.open_drawer(DrawerTab::Study);
@@ -24,7 +25,11 @@ impl SimApp {
             Some(None) => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
             None => {}
         }
-        let sig = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).study.as_ref().map(|st| format!("{}|{}|{}", st.kind, st.message, st.seconds));
+        let sig = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).study.as_ref().map(|st| match &st.terms {
+            // one table that grows: do not open it again for every row
+            Some(t) => format!("{}|{}", st.kind, t.folder),
+            None => format!("{}|{}|{}", st.kind, st.message, st.seconds),
+        });
         if let Some(sig) = sig
             && sig != self.opt.seen {
                 self.opt.seen = sig;
@@ -167,11 +172,13 @@ impl SimApp {
             let active = self.drawer.active;
             // the motor has a form, a picture and curves side by side, and nothing in the 3D view above
             let motor = active == DrawerTab::Motor;
+            // a table with a chart under it
+            let outcomes = active == DrawerTab::Study && self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).study.as_ref().is_some_and(|s| s.terms.is_some());
             let full = ctx.content_rect().height();
-            egui::Panel::bottom(if motor { "workbench-motor" } else { "workbench" })
+            egui::Panel::bottom(if motor { "workbench-motor" } else if outcomes { "workbench-outcomes" } else { "workbench" })
                 .frame(bar)
                 .resizable(true)
-                .default_size(if motor { full * 0.6 } else { 270.0 })
+                .default_size(if motor { full * 0.6 } else if outcomes { full * 0.55 } else { 270.0 })
                 .min_size(160.0)
                 .max_size((full * if motor { 0.72 } else { 0.62 }).max(240.0))
                 .show(ui, |ui| {
@@ -440,6 +447,8 @@ impl SimApp {
                     ui.add_space(4.0);
                 }
             }
+        } else if st.kind == "outcomes" {
+            self.draw_outcomes(ui, &st, &mut actions);
         } else if st.kind == "topology" {
             if !st.limits.is_empty() {
                 ui.label(RichText::new("Limits, checked on the finished shape").strong());

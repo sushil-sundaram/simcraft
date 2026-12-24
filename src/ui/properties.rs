@@ -1447,7 +1447,7 @@ impl SimApp {
                     }));
                 }
             }
-            Form::Study | Form::Optimize | Form::Convergence | Form::Topology => {
+            Form::Study | Form::Optimize | Form::Convergence | Form::Topology | Form::Outcomes => {
                 let f = self.form;
                 self.opt_form(ui, f);
             }

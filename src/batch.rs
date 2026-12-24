@@ -44,9 +44,9 @@ const WRITES: [(&str, &str, &str); 4] =
 /// Tools that only make sense with a window or a chat.
 const INTERACTIVE: [&str; 4] = ["screenshot_gui", "plan_simulation", "list_local_models", "cancel"];
 /// Tools that solve something (skipped by `--estimate`).
-const SOLVES: [&str; 6] = ["solve", "run_parameter_study", "optimize_design", "surrogate_optimize", "topology_optimize", "mesh_convergence"];
+const SOLVES: [&str; 7] = ["explore_outcomes", "solve", "run_parameter_study", "optimize_design", "surrogate_optimize", "topology_optimize", "mesh_convergence"];
 /// Read-only or model-building tools that need no solution; everything else is skipped by `--estimate`.
-const NEEDS_RESULT: [&str; 8] = ["get_results", "render_image", "probe", "plot_path", "export_vtk", "make_report", "fatigue_life", "fit_surrogate"];
+const NEEDS_RESULT: [&str; 9] = ["open_outcome", "get_results", "render_image", "probe", "plot_path", "export_vtk", "make_report", "fatigue_life", "fit_surrogate"];
 const SEEDED: [&str; 3] = ["run_parameter_study", "optimize_design", "surrogate_optimize"];
 
 const CASE_KEYS: [&str; 18] = [
@@ -185,7 +185,7 @@ fn parse_case(raw: Value, stem: &str) -> Result<Case> {
         Some(Value::Bool(b)) => *b,
         _ => bail!("'solve' must be true or false"),
     };
-    if checks.is_empty() && !raw.contains_key("excitation_hz") {
+    if checks.is_empty() && !raw.contains_key("excitation_hz") && !post.iter().any(|s| s.op == "explore_outcomes") {
         warnings.push("the case has no checks: it passes if it solves".into());
     }
     Ok(Case { id, raw, steps, post, checks, solve, seed, warnings })
@@ -403,6 +403,20 @@ impl Runner<'_> {
         } else {
             None
         };
+        let outcomes = if op == "explore_outcomes" {
+            let name = text(&args, "folder").unwrap_or_else(|| format!("{}-outcomes", self.id));
+            let p = self.output(&name)?;
+            self.files.pop(); // the files in it are listed instead
+            args.insert("folder".into(), json!(p.to_string_lossy()));
+            Some(name)
+        } else {
+            None
+        };
+        if op == "open_outcome"
+            && let Some(f) = text(&args, "folder")
+        {
+            args.insert("folder".into(), json!(self.opts.out.join(f).to_string_lossy()));
+        }
         if SEEDED.contains(&op) && !args.contains_key("seed") {
             args.insert("seed".into(), json!(self.seed));
         }
@@ -418,10 +432,18 @@ impl Runner<'_> {
                 args.insert(k.into(), json!(names));
             }
         }
-        // faces inside the limits of an optimisation
-        if let Some(limits) = args.get_mut("limits") {
+        // faces inside the limits of an optimisation, common ones and those of each mix
+        let mut limits: Vec<&mut Value> = vec![];
+        for (k, v) in args.iter_mut() {
+            match (k.as_str(), v) {
+                ("limits", v) => limits.push(v),
+                ("mixes", Value::Array(m)) => limits.extend(m.iter_mut().filter_map(|x| x.get_mut("limits"))),
+                _ => {}
+            }
+        }
+        for l in limits {
             let mut lists: Vec<&mut Value> = vec![];
-            if let Some(l) = limits.as_object_mut() {
+            if let Some(l) = l.as_object_mut() {
                 for (k, v) in l.iter_mut() {
                     match (k.as_str(), v) {
                         ("stress_away_from", v) => lists.push(v),
@@ -450,6 +472,12 @@ impl Runner<'_> {
         let reply: Option<Value> = serde_json::from_str(&out.text).ok().filter(|v: &Value| v.is_object());
         if let (Some(dir), Some(r)) = (&cad_dir, &reply) {
             for f in r["files"].as_array().into_iter().flatten().filter_map(|f| Path::new(f.as_str()?).file_name()) {
+                self.files.push(Path::new(dir).join(f).to_string_lossy().into());
+            }
+        }
+        if let (Some(dir), Some(r)) = (&outcomes, &reply) {
+            let of = |o: &Value| ["stl", "step", "density"].iter().filter_map(|k| o[k].as_str().map(String::from)).collect::<Vec<_>>();
+            for f in r["outcomes"].as_array().into_iter().flatten().flat_map(of).chain(["outcomes.json".to_string()]) {
                 self.files.push(Path::new(dir).join(f).to_string_lossy().into());
             }
         }
@@ -604,7 +632,7 @@ fn modal_check(raw: &Map<String, Value>, modes: &[f64]) -> Result<Option<Value>>
 fn drop_times(v: &mut Value) {
     match v {
         Value::Object(o) => {
-            o.retain(|k, _| k != "seconds" && !k.ends_with("_seconds"));
+            o.retain(|k, _| k != "seconds" && k != "reused" && !k.ends_with("_seconds"));
             o.values_mut().for_each(drop_times);
         }
         Value::Array(a) => a.iter_mut().for_each(drop_times),
@@ -699,6 +727,14 @@ fn execute(case: &Case, r: &mut Runner, result: &mut Value) -> Result<bool> {
             checks.push(json!({"name": format!("limit: {}", l["name"].as_str().unwrap_or("")), "op": if l["at_least"] == json!(true) { ">=" } else { "<=" }, "limit": l["limit"], "limit_source": "topology_optimize", "at_mm": null, "field": l["name"], "stat": "value", "value": l["value"], "pass": l["met"]}));
         }
         r.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).map(|w| format!("{}: {w}", s.op)));
+    }
+    for (i, (_, v)) in case.post.iter().zip(&post).filter(|(s, _)| s.op == "explore_outcomes").enumerate() {
+        // nothing to choose from is a failure, whatever else is checked
+        let valid = v["quantities"].as_array().into_iter().flatten().find(|q| q["name"] == json!("Valid outcomes")).and_then(|q| q["value"].as_f64());
+        checks.push(json!({"name": if i == 0 { "at least one valid outcome".to_string() } else { format!("at least one valid outcome ({})", i + 1) }, "op": ">=", "limit": 1.0, "limit_source": "explore_outcomes", "at_mm": null, "field": "Valid outcomes", "stat": "value", "value": valid, "pass": valid.is_some_and(|n| n >= 1.0)}));
+        for o in v["outcomes"].as_array().into_iter().flatten() {
+            r.warnings.extend(o["warnings"].as_array().into_iter().flatten().chain(o["mass_kg"].is_null().then(|| &o["reasons"][0])).filter_map(|w| w.as_str()).map(|w| format!("{}: {w}", o["name"].as_str().unwrap_or(""))));
+        }
     }
     for v in post.iter_mut().chain([&mut solved]) {
         drop_times(v);
@@ -863,9 +899,9 @@ pub fn estimate(opts: &Options) -> Result<Value> {
         notes.push("Designs of a study may need larger meshes than the starting one; they are not included.".into());
     }
     let (mut ram, vram) = memory_need(&s.model, &mesh, opts.gpu, refine);
-    if has("topology_optimize") {
+    if has("topology_optimize") || has("explore_outcomes") {
         // always assembles the matrix; member sizes add lists of the elements within reach
-        let size = |k: &str| case.post.iter().filter_map(|p| p.args.get("manufacturing")?.get(k)?.as_f64()).fold(0.0, f64::max) / mesh.h;
+        let size = |k: &str| case.post.iter().flat_map(|p| p.args.get("mixes").and_then(|m| m.as_array()).into_iter().flatten().filter_map(|m| m.get("manufacturing")).chain(p.args.get("manufacturing"))).filter_map(|m| m.get(k)?.as_f64()).fold(0.0, f64::max) / mesh.h;
         let near = 16.0 * 4.19 * size("min_member_mm").powi(3) + 4.0 * 4.19 * (0.5 * size("max_member_mm")).powi(3);
         ram = ram.max((9e3 + near) * mesh.nodes.len() as f64 / 1e9 + 0.1);
     }

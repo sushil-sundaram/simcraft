@@ -177,6 +177,7 @@ fn html_reports_escape_quotes_and_scripts() {
         results: None,
         display: &disp,
         study: None,
+        shapes: vec![],
         plan: None,
         checks: vec![],
         project: Some("/tmp/\"evil\".simcraft".into()),

@@ -115,7 +115,7 @@ pub struct ConvergenceReport {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct Study {
-    /// "parameter_study", "optimization", "surrogate_optimization", "topology" or "convergence"
+    /// "parameter_study", "optimization", "surrogate_optimization", "topology", "outcomes" or "convergence"
     pub kind: String,
     pub parameters: Vec<Parameter>,
     pub responses: Vec<String>,
@@ -148,6 +148,11 @@ pub struct Study {
     pub regions: Vec<crate::design::Region>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// One per mix of material and process.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<crate::explore::Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms: Option<crate::explore::Terms>,
     #[serde(default)]
     pub convergence_steps: Vec<ConvergenceStep>,
     #[serde(default)]

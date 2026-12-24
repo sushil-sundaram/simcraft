@@ -24,6 +24,8 @@ pub struct ReportInput<'a> {
     pub motor: Option<&'a crate::motor::MotorResult>,
     pub display: &'a Display,
     pub study: Option<&'a Study>,
+    /// Pictures of the best outcomes of a study, or why there is none.
+    pub shapes: Vec<(String, std::result::Result<Vec<u8>, String>)>,
     pub plan: Option<&'a Plan>,
     pub checks: Vec<Constraint>,
     pub project: Option<String>,
@@ -94,11 +96,11 @@ fn png_tag(png: &[u8], caption: &str) -> String {
     )
 }
 
-/// Minimal inline SVG line/scatter chart.
-pub fn svg_chart(series: &[(f64, f64)], xlabel: &str, ylabel: &str, lines: bool) -> String {
-    if series.len() < 2 {
-        return String::new();
-    }
+/// Position on the page of a value on an axis.
+type Place = Box<dyn Fn(f64) -> f64>;
+
+/// Axes, grid and labels around some points, still open, and where x and y values go.
+fn frame(series: &[(f64, f64)], xlabel: &str, ylabel: &str) -> (String, Place, Place) {
     let (w, h, l, r, t, b) = (640.0, 300.0, 70.0, 20.0, 16.0, 46.0);
     let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for (x, y) in series {
@@ -116,8 +118,8 @@ pub fn svg_chart(series: &[(f64, f64)], xlabel: &str, ylabel: &str, lines: bool)
     }
     let pad = (y1 - y0) * 0.06;
     let (y0, y1) = (y0 - pad, y1 + pad);
-    let px = |x: f64| l + (x - x0) / (x1 - x0) * (w - l - r);
-    let py = |y: f64| t + (1.0 - (y - y0) / (y1 - y0)) * (h - t - b);
+    let px = move |x: f64| l + (x - x0) / (x1 - x0) * (w - l - r);
+    let py = move |y: f64| t + (1.0 - (y - y0) / (y1 - y0)) * (h - t - b);
     let mut s = format!("<svg class=\"chart\" viewBox=\"0 0 {w} {h}\" role=\"img\" aria-label=\"{} vs {}\">", esc(ylabel), esc(xlabel));
     for i in 0..=4 {
         let fy = y0 + (y1 - y0) * i as f64 / 4.0;
@@ -128,6 +130,17 @@ pub fn svg_chart(series: &[(f64, f64)], xlabel: &str, ylabel: &str, lines: bool)
         let _ = write!(s, "<text x=\"{xx:.1}\" y=\"{}\" class=\"tick\" text-anchor=\"middle\">{}</text>", h - b + 16.0, num(fx));
     }
     let _ = write!(s, "<line x1=\"{l}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" class=\"axis\"/><line x1=\"{l}\" y1=\"{t}\" x2=\"{l}\" y2=\"{}\" class=\"axis\"/>", h - b, w - r, h - b, h - b);
+    let _ = write!(s, "<text x=\"{}\" y=\"{}\" class=\"label\" text-anchor=\"middle\">{}</text>", (l + w - r) / 2.0, h - 8.0, esc(xlabel));
+    let _ = write!(s, "<text x=\"14\" y=\"{}\" class=\"label\" text-anchor=\"middle\" transform=\"rotate(-90 14 {})\">{}</text>", (t + h - b) / 2.0, (t + h - b) / 2.0, esc(ylabel));
+    (s, Box::new(px), Box::new(py))
+}
+
+/// Minimal inline SVG line/scatter chart.
+pub fn svg_chart(series: &[(f64, f64)], xlabel: &str, ylabel: &str, lines: bool) -> String {
+    if series.len() < 2 {
+        return String::new();
+    }
+    let (mut s, px, py) = frame(series, xlabel, ylabel);
     let mut pts: Vec<(f64, f64)> = series.to_vec();
     if lines {
         pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -139,9 +152,92 @@ pub fn svg_chart(series: &[(f64, f64)], xlabel: &str, ylabel: &str, lines: bool)
             let _ = write!(s, "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3.2\" class=\"dot\"/>", px(*x), py(*y));
         }
     }
-    let _ = write!(s, "<text x=\"{}\" y=\"{}\" class=\"label\" text-anchor=\"middle\">{}</text>", (l + w - r) / 2.0, h - 8.0, esc(xlabel));
-    let _ = write!(s, "<text x=\"14\" y=\"{}\" class=\"label\" text-anchor=\"middle\" transform=\"rotate(-90 14 {})\">{}</text>", (t + h - b) / 2.0, (t + h - b) / 2.0, esc(ylabel));
     s + "</svg>"
+}
+
+/// Outcomes over two goals; the best ones are joined and named.
+fn svg_outcomes(rows: &[(&str, f64, f64, bool)], xlabel: &str, ylabel: &str) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let (mut s, px, py) = frame(&rows.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), xlabel, ylabel);
+    let front = front(rows);
+    let line: Vec<String> = front.iter().map(|r| format!("{:.1},{:.1}", px(r.1), py(r.2))).collect();
+    let _ = write!(s, "<polyline points=\"{}\" class=\"line\"/>", line.join(" "));
+    for (name, x, y, best) in rows {
+        let (x, y) = (px(*x), py(*y));
+        let _ = write!(s, "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"{}\" class=\"{}\"><title>{}</title></circle>", if *best { 5.0 } else { 3.2 }, if *best { "dot" } else { "other" }, esc(name));
+        if *best {
+            // to the left near the right edge
+            let left = x > 480.0;
+            let _ = write!(s, "<text x=\"{:.1}\" y=\"{:.1}\" class=\"tick\"{}>{}</text>", if left { x - 9.0 } else { x + 9.0 }, y - 6.0, if left { " text-anchor=\"end\"" } else { "" }, esc(name));
+        }
+    }
+    s + "</svg>"
+}
+
+/// Best outcomes that no other one beats on these two goals alone, from left to right.
+pub fn front<'a>(rows: &[(&'a str, f64, f64, bool)]) -> Vec<(&'a str, f64, f64, bool)> {
+    let mut v: Vec<_> = rows.iter().filter(|r| r.3 && !rows.iter().any(|o| o.1 <= r.1 && o.2 <= r.2 && (o.1 < r.1 || o.2 < r.2))).copied().collect();
+    v.sort_by(|a, b| a.1.total_cmp(&b.1));
+    v
+}
+
+fn outcomes_part(h: &mut String, st: &Study, t: &crate::explore::Terms, shapes: &[(String, std::result::Result<Vec<u8>, String>)]) {
+    use crate::explore::{goal_label, process_label};
+    let cell = |v: Option<f64>| v.map(num).unwrap_or_else(|| "—".into());
+    let heat = st.outcomes.iter().any(|o| o.temperature_c.is_some());
+    let _ = write!(h, "<table><tr><th>Outcome</th><th>Material</th><th>Made by</th><th>Mass [kg]</th>{}<th>Cost [{}]</th><th>Machine time [h]</th><th>Limits</th></tr>", if heat { "<th>Temperature [°C]</th>" } else { "<th>Movement [mm]</th>" }, esc(&t.currency));
+    for o in &st.outcomes {
+        let state = match (o.valid, &o.beaten_by) {
+            (false, _) => format!("<span class=\"fail\">not met</span>: {}", esc(&o.reasons.join("; "))),
+            (_, Some(b)) => format!("met; beaten by {}", esc(b)),
+            _ => "<span class=\"pass\">met</span>".into(),
+        };
+        let _ = write!(h, "<tr{}><td>{}{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{state}</td></tr>",
+            if o.best { " class=\"best\"" } else { "" }, if o.best { "★ " } else { "" }, esc(&o.name), esc(&o.material), process_label(&o.process), cell(o.mass_kg), cell(if heat { o.temperature_c } else { o.displacement_mm }), cell(o.goal("cost")), cell(o.goal("time")));
+    }
+    *h += "</table><p class=\"meta\">★ no other outcome that meets the limits is at least as good on every goal and better on one.</p>";
+    if let [x, y, ..] = &t.goals[..] {
+        let rows: Vec<_> = st.outcomes.iter().filter(|o| o.valid).filter_map(|o| Some((o.name.as_str(), o.goal(x)?, o.goal(y)?, o.best))).collect();
+        *h += &svg_outcomes(&rows, &goal_label(x, &t.currency), &goal_label(y, &t.currency));
+    }
+    let best: Vec<_> = st.outcomes.iter().filter(|o| o.best).collect();
+    if !best.is_empty() {
+        *h += "<h3>Best trade-offs</h3><div class=\"figs\">";
+        for o in &best {
+            match shapes.iter().find(|s| s.0 == o.name) {
+                Some((_, Ok(png))) => *h += &png_tag(png, &format!("{} — {}, {}", o.name, o.material, process_label(&o.process))),
+                Some((_, Err(e))) => {
+                    let _ = write!(h, "<p class=\"warn\">{}: {}</p>", esc(&o.name), esc(e));
+                }
+                None => {}
+            }
+        }
+        *h += "</div>";
+        for o in best.iter().filter(|o| !o.limits.is_empty()) {
+            let _ = write!(h, "<h3>Limits of {}</h3>", esc(&o.name));
+            limits_table(h, &o.limits);
+        }
+    }
+    if st.outcomes.iter().any(|o| o.cost.is_some()) {
+        let _ = write!(h, "<h3>Rates</h3><p class=\"warn\">Cost and time are rough: they compare mixes and are not quotes. Rates that were not given are guesses. {} part{} setup and fees; amounts in {}.</p><table><tr><th>Process</th><th>Rates</th></tr>", num(t.quantity), if t.quantity == 1.0 { " bears all" } else { "s share" }, esc(&t.currency));
+        if let Ok(serde_json::Value::Object(all)) = serde_json::to_value(&t.rates) {
+            for (p, r) in all.iter().filter(|(p, _)| st.outcomes.iter().any(|o| o.process == **p)) {
+                let list: Vec<String> = r.as_object().into_iter().flatten().map(|(k, v)| format!("{} {}", k.replace('_', " "), v.as_f64().map_or("by material".into(), num))).collect();
+                let _ = write!(h, "<tr><td>{}</td><td>{}</td></tr>", process_label(p), esc(&list.join(", ")));
+            }
+        }
+        *h += "</table>";
+    }
+}
+
+fn limits_table(h: &mut String, limits: &[crate::limits::LimitCheck]) {
+    *h += "<table><tr><th>Limit</th><th>Value</th><th></th><th>Allowed</th><th>Met</th></tr>";
+    for l in limits {
+        let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td>{}</td><td class=\"n\">{} {}</td><td>{}</td></tr>", esc(&l.name), l.value.map(num).unwrap_or_else(|| "—".into()), if l.at_least { "≥" } else { "≤" }, num(l.limit), esc(&l.unit), if l.met { "yes" } else { "<span class=\"warn\">NO</span>" });
+    }
+    *h += "</table>";
 }
 
 const CSS: &str = r#"
@@ -155,7 +251,7 @@ td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}.pass
 .best td{background:#eaf6ef;font-weight:600}figure{margin:0}.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:12px}
 img{width:100%;border:1px solid var(--line);border-radius:8px}figcaption{color:var(--weak);font-size:12.5px;margin-top:4px}
 .chart{width:100%;max-width:640px;height:auto}.chart .grid{stroke:#eef0f4}.chart .axis{stroke:#9aa1b0}.chart .tick{font-size:11px;fill:#5d6577}.chart .label{font-size:12px;fill:#1d2230}
-.chart .line{fill:none;stroke:var(--accent);stroke-width:2}.chart .dot{fill:var(--accent)}footer{margin-top:40px;color:var(--weak);font-size:12px}
+.chart .line{fill:none;stroke:var(--accent);stroke-width:2}.chart .dot{fill:var(--accent)}.chart .other{fill:#9aa1b0}footer{margin-top:40px;color:var(--weak);font-size:12px}
 @media print{main{padding:0}h2{break-after:avoid}figure,table,.chart{break-inside:avoid}}
 "#;
 
@@ -181,12 +277,11 @@ pub fn build_html(inp: &ReportInput) -> Result<String> {
             let comp: Vec<(f64, f64)> = st.history.iter().map(|(i, c, _)| (*i as f64, *c)).collect();
             h += &svg_chart(&comp, "iteration", if st.history_label.is_empty() { "Compliance [J]" } else { &st.history_label }, true);
             if !st.limits.is_empty() {
-                h += "<h3>Limits (finished shape)</h3><table><tr><th>Limit</th><th>Value</th><th></th><th>Allowed</th><th>Met</th></tr>";
-                for l in &st.limits {
-                    let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td>{}</td><td class=\"n\">{} {}</td><td>{}</td></tr>", esc(&l.name), l.value.map(num).unwrap_or_else(|| "—".into()), if l.at_least { "≥" } else { "≤" }, num(l.limit), esc(&l.unit), if l.met { "yes" } else { "<span class=\"warn\">NO</span>" });
-                }
-                h += "</table>";
+                h += "<h3>Limits (finished shape)</h3>";
+                limits_table(&mut h, &st.limits);
             }
+        } else if let Some(t) = &st.terms {
+            outcomes_part(&mut h, st, t, &inp.shapes);
         } else if !st.runs.is_empty() {
             h += "<table><tr><th>#</th>";
             for p in &st.parameters {

@@ -1163,6 +1163,45 @@ pub fn build_for_octree_adaptive_cancellable(
 }
 
 impl Mesh {
+    /// Faces where elements were taken away (plain voxel meshes), on a patch of their own, so that the
+    /// surface is closed. To look at; nothing is loaded there.
+    pub fn add_cut_faces(&mut self) {
+        let d = self.dims;
+        let id = |c: [usize; 3]| c[0] + d[0] * (c[1] + d[1] * c[2]);
+        let mut full = vec![false; d.iter().product()];
+        self.elem_cell.iter().for_each(|c| full[id(c.map(|v| v as usize))] = true);
+        let have: std::collections::HashSet<(u32, u8)> = self.faces.iter().map(|f| (f.elem, f.dir)).collect();
+        let patch = self.patches.len() as u32;
+        let mut cut = vec![];
+        for (e, c) in self.elem_cell.iter().enumerate() {
+            let c = c.map(|v| v as usize);
+            for dir in 0..6u8 {
+                let (a, plus) = ((dir / 2) as usize, dir % 2 == 1);
+                let mut o = c;
+                o[a] = if plus { c[a] + 1 } else { c[a].wrapping_sub(1) };
+                if have.contains(&(e as u32, dir)) || o[a] < d[a] && full[id(o)] {
+                    continue;
+                }
+                let mut nodes = [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(b, k)| {
+                    let mut q = [0usize; 3];
+                    (q[a], q[(a + 1) % 3], q[(a + 2) % 3]) = (plus as usize, b, k);
+                    self.elems[e][CORNER.iter().position(|&p| p == q).unwrap()]
+                });
+                if !plus {
+                    nodes.swap(1, 3);
+                }
+                let center = std::array::from_fn(|k| nodes.iter().map(|n| self.nodes[*n as usize][k]).sum::<f64>() / 4.0);
+                cut.push(BFace { elem: e as u32, nodes, dir, patch, center, outer: false });
+            }
+        }
+        if let (false, Some(like)) = (cut.is_empty(), self.patches.first()) {
+            let area: f64 = cut.len() as f64 * self.h * self.h;
+            self.patches.push(PatchInfo { name: "cut surface".into(), area_mm2: area, n_faces: cut.len(), ..like.clone() });
+            self.patch_src.push((u32::MAX, u32::MAX));
+            self.faces.extend(cut);
+        }
+    }
+
     /// Materials the elements are made of (`materials` lists the whole library).
     pub fn used_materials(&self) -> impl Iterator<Item = &Material> {
         let mut used = vec![false; self.materials.len()];

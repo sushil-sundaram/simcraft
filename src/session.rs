@@ -830,6 +830,22 @@ fn topology_limits(a: &Value) -> Result<crate::limits::Limits> {
     })
 }
 
+/// Arguments of topology_optimize that decide the shape.
+pub(crate) fn topology_settings(a: &Value) -> Result<crate::topo::TopoSettings> {
+    let limits = topology_limits(a)?;
+    let rules = design_rules(a)?;
+    Ok(crate::topo::TopoSettings {
+        volume_fraction: opt_num(a, "volume_fraction"),
+        iterations: opt_num(a, "iterations").map_or(if limits.any() || rules.making.any() { 80 } else { 40 }, |v| v as usize),
+        filter_radius_mm: opt_num(a, "filter_radius_mm"),
+        penal: 3.0,
+        rules,
+        cases: load_cases(a)?,
+        limits,
+        judge: false,
+    })
+}
+
 /// Design-space arguments of topology_optimize that are not bodies.
 fn design_rules(a: &Value) -> Result<crate::design::Rules> {
     let ax = |v: &Value, what: &str| match v["axis"].as_str() {
@@ -963,7 +979,7 @@ fn tool_may_mutate(tool: &str) -> bool {
         "new_model" | "add_box" | "add_cylinder" | "add_sphere" | "add_plate" | "add_cylinder_shell" | "import_stl" | "import_step" | "import_kicad" | "link_cad" | "unlink_cad"
             | "add_enclosure" | "remove_body" | "define_material" | "set_material"
             | "set_analysis" | "set_motor" | "set_mesh" | "edit_body" | "edit_load" | "transform_body"
-            | "remove_load" | "clear_loads" | "apply_design" | "open_project"
+            | "remove_load" | "clear_loads" | "apply_design" | "open_outcome" | "open_project"
             | "add_fixed_support" | "add_displacement" | "add_force" | "add_pressure"
             | "add_gravity" | "add_temperature" | "add_heat_flux" | "add_convection"
             | "add_radiation" | "add_heat_generation" | "add_compression_only_support"
@@ -1072,6 +1088,9 @@ impl Core {
         }
         if matches!(tool, "run_parameter_study" | "optimize_design" | "topology_optimize" | "surrogate_optimize" | "mesh_convergence") {
             return self.study_job(tool, a);
+        }
+        if tool == "explore_outcomes" {
+            return self.run_job(tool, || self.explore(a));
         }
         if tool == "plan_simulation" {
             return self.plan_simulation(a);
@@ -1315,6 +1334,12 @@ impl Core {
                 set("electrical_conductivity", &mut m.electrical_conductivity);
                 set("relative_permeability", &mut m.relative_permeability);
                 set("loss_tangent", &mut m.loss_tangent);
+                // an edited material keeps its price; that of the one it is based on would be a wrong guess for a new one
+                let known = s.model.materials().into_iter().find(|x| x.name == name).and_then(|x| x.price_per_kg);
+                m.price_per_kg = number(a, "price_per_kg", "define_material")?.or(known);
+                if m.price_per_kg.is_some_and(|p| !(p.is_finite() && p >= 0.0)) {
+                    bail!("price_per_kg must be 0 or more");
+                }
                 let table = |k: &str| -> Result<Option<Vec<[f64; 2]>>> {
                     let Some(v) = a.get(k) else { return Ok(None) };
                     let rows: Vec<[f64; 2]> = serde_json::from_value(v.clone()).map_err(|_| anyhow!("{k} must be [[temperature °C, value], …]"))?;
@@ -2564,6 +2589,24 @@ impl Core {
                     let name = s.project_path.as_deref().and_then(|p| std::path::Path::new(p).file_stem()).map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "SimCraft".into());
                     format!("{name} — {} report", s.model.analysis.kind.label())
                 });
+                let mut shapes = vec![];
+                if let Some((t, st)) = s.study.as_ref().and_then(|st| Some((st.terms.as_ref()?, st))) {
+                    // enough to choose from; the others stay in the table
+                    for o in st.outcomes.iter().filter(|o| o.best).take(8) {
+                        let png = crate::explore::shape(&s.model, s.element_size(), std::path::Path::new(&t.folder), o).and_then(|(m, mesh, _)| {
+                            // only what is kept
+                            let rho = crate::explore::read_density(std::path::Path::new(&t.folder), o)?;
+                            let mut part = crate::limits::finished_mesh(&mesh, &rho.iter().map(|r| *r >= 0.5).collect::<Vec<_>>());
+                            part.add_cut_faces();
+                            let d = Display { show_results: false, section: None, dark: false, ..s.display.clone() };
+                            let scene = render::build_scene(&part, &m, None, &d, &HashSet::new(), 1.0);
+                            let mut cam = Camera::default();
+                            cam.fit(scene.lo, scene.hi, 640.0, 440.0);
+                            render::render_png(&scene, &cam, 640, 440, false, "", false)
+                        });
+                        shapes.push((o.name.clone(), png.map_err(|e| format!("{e:#}"))));
+                    }
+                }
                 let html = crate::report::build_html(&crate::report::ReportInput {
                     title,
                     model: &s.model,
@@ -2572,6 +2615,7 @@ impl Core {
                     results: s.results.as_deref(),
                     display: &s.display,
                     study: s.study.as_ref(),
+                    shapes,
                     plan: s.plan.as_ref(),
                     checks,
                     project: s.project_path.clone(),
@@ -2681,8 +2725,45 @@ impl Core {
                 Some(st) => Ok(Output::json(study_json(st))),
                 None => Ok(Output::text("No study yet. Use run_parameter_study, optimize_design or topology_optimize.")),
             },
+            "open_outcome" => {
+                let name = opt_str(a, "name").ok_or_else(|| anyhow!("missing 'name' (of an outcome)"))?;
+                let (folder, rows) = match opt_str(a, "folder") {
+                    Some(f) => {
+                        let f = resolve_io_path(f, ws_ref, false, &[])?;
+                        let rows = crate::explore::read_folder(&f)?.1;
+                        (f, rows)
+                    }
+                    None => match s.study.as_ref().and_then(|st| Some((st.terms.as_ref()?, st))) {
+                        Some((t, st)) => (std::path::PathBuf::from(&t.folder), st.outcomes.clone()),
+                        None => bail!("no outcomes yet: run explore_outcomes, or give the folder of an earlier run"),
+                    },
+                };
+                let o = rows.iter().find(|o| o.name.eq_ignore_ascii_case(name)).ok_or_else(|| anyhow!("no outcome '{name}' (there are: {})", rows.iter().map(|o| o.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+                if o.density.is_none() {
+                    bail!("outcome '{}' has no shape: {}", o.name, o.reasons.join("; "));
+                }
+                let (m, mesh, r) = crate::explore::shape(&s.model, s.element_size(), &folder, o)?;
+                if m.bodies.iter().zip(&s.model.bodies).any(|(a, b)| a.material != b.material) {
+                    s.model = m;
+                    s.touch_geometry();
+                }
+                s.mesh_mode = (s.model.mesh_with_enclosure(), false);
+                s.mesh = Some(Arc::new(mesh));
+                s.mesh_rev = s.geom_rev;
+                s.results = Some(Arc::new(r));
+                s.results_stale = false;
+                s.display.field = Field::Density;
+                s.display.show_results = true;
+                s.display.deformation_scale = Some(0.0);
+                s.revision += 1;
+                s.log(format!("Opened outcome '{}' ({})", o.name, o.material));
+                Ok(Output::json(json!({"opened": o.name, "material": o.material, "outcome": o})))
+            }
             "apply_design" => {
                 let st = s.study.clone().ok_or_else(|| anyhow!("no study yet"))?;
+                if st.kind == "outcomes" {
+                    bail!("use open_outcome with the name of an outcome");
+                }
                 if st.kind == "topology" {
                     bail!("for topology results use the exported STL (import_stl {:?})", st.stl_path);
                 }
@@ -2851,38 +2932,10 @@ impl Core {
                     }
                 };
                 let step_path = a.get("step").and_then(|v| v.as_bool()).unwrap_or(false).then(|| std::path::Path::new(&path).with_extension("step").to_string_lossy().to_string());
-                for b in &model.bodies {
-                    let (Shape::Stl { path: from, .. } | Shape::Step { path: from, .. }) = &b.shape else { continue };
-                    let Ok(from) = std::fs::canonicalize(from) else { continue };
-                    if [Some(&path), step_path.as_ref()].into_iter().flatten().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == from)) {
-                        bail!("the export would overwrite {}, which body '{}' was imported from. Choose another export_path", from.display(), b.name);
-                    }
-                }
-                let limits = topology_limits(a)?;
-                let rules = design_rules(a)?;
-                let settings = crate::topo::TopoSettings {
-                    volume_fraction: opt_num(a, "volume_fraction"),
-                    iterations: opt_num(a, "iterations").map_or(if limits.any() || rules.making.any() { 80 } else { 40 }, |v| v as usize),
-                    filter_radius_mm: opt_num(a, "filter_radius_mm"),
-                    penal: 3.0,
-                    rules,
-                    cases: load_cases(a)?,
-                    limits,
-                };
-                let mut tr = crate::topo::run(&model, &mesh, &settings, prog)?;
-                let ntri = crate::topo::write_stl(&mesh, &tr.density, 0.5, &path)?;
-                let step_path = if let Some(p) = step_path {
-                    // never leave an older shape's file behind under this name
-                    match std::fs::remove_file(&p) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => bail!("cannot replace {p}: {e}"),
-                        _ => {}
-                    }
-                    crate::outcome::add_step(&model, &mesh, &settings, &mut tr, &p, prog)?.then_some(p)
-                } else {
-                    None
-                };
-                let mass = tr.results.quantities.iter().find(|q| q.name == "Mass of the kept shape").map_or(0.0, |q| q.value);
-                tr.results.info.mass_kg = mass;
+                let outputs: Vec<_> = [Some(&path), step_path.as_ref()].into_iter().flatten().map(std::path::PathBuf::from).collect();
+                crate::topo::spare_sources(&model, &outputs)?;
+                let settings = topology_settings(a)?;
+                let crate::topo::Made { tr, triangles: ntri, step_path, mass_kg: mass } = crate::topo::make(&model, &mesh, &settings, &path, step_path.as_deref(), prog)?;
                 let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if s.geom_rev != plain_rev {
                     bail!("geometry changed during the optimization; run it again (the shape found for the old geometry is in {path})");
@@ -2935,6 +2988,43 @@ impl Core {
         s.study = Some(study);
         s.revision += 1;
         Ok(Output::json(out))
+    }
+
+    /// Every mix of material and process in turn; the model stays as it is.
+    fn explore(&self, a: &Value) -> Result<Output> {
+        self.say(0.0, "starting");
+        let (model, h, project) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if s.is_motor() {
+                bail!("explore_outcomes works on 3D models; the analysis is a 2D motor section. Choose a structural or thermal analysis with set_analysis first");
+            }
+            (s.model.clone(), s.element_size(), s.project_path.clone())
+        };
+        let ws = self.workspace_dir();
+        let folder = match opt_str(a, "folder") {
+            Some(d) => resolve_io_path(d, ws.as_deref(), true, &[])?,
+            None => match project.as_deref().map(std::path::Path::new) {
+                Some(p) if ws.is_none() => p.with_file_name(format!("{}-outcomes", p.file_stem().map_or("model".into(), |n| n.to_string_lossy()))),
+                _ => {
+                    let base = ws.unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("SimCraft"));
+                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                    (0..).map(|i| base.join(if i == 0 { format!("outcomes-{stamp}") } else { format!("outcomes-{stamp}-{i}") })).find(|p| !p.exists()).unwrap_or_default()
+                }
+            },
+        };
+        let folder = std::path::absolute(folder)?;
+        let plan = crate::explore::plan(&model, a, &folder)?;
+        let cb = |f: f64, msg: &str| self.say(f, msg);
+        let show = |st: crate::study::Study| {
+            let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.study = Some(st);
+            s.revision += 1;
+            drop(s);
+            self.changed();
+        };
+        let st = crate::explore::run(&model, h, &plan, fem::Progress::new(&self.cancel, &cb), &show)?;
+        self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).log(st.message.clone());
+        Ok(Output::json(study_json(&st)))
     }
 
     fn plan_simulation(&self, a: &Value) -> Result<Output> {
@@ -3438,7 +3528,7 @@ pub fn tool_defs() -> Vec<Value> {
         t("redo", "Redo the last undone change.", json!({}), &[]),
         t("remove_body", "Delete a body by name.", json!({"name": {"type": "string"}}), &["name"]),
         t("list_materials", "List the engineering materials library with properties.", json!({}), &[]),
-        t("define_material", "Create or overwrite a custom material. Unspecified properties come from 'based_on' (default Structural Steel).", json!({"name": {"type": "string"}, "bh_curve": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Magnetisation curve [[H A/m, B T], …], both rising (motor analysis)"}, "iron_loss": {"type": "object", "description": "Loss of the steel sheet in W/kg = k_h·f·B^beta + k_e·(f·B)²: {k_h, beta, k_e}"}, "based_on": {"type": "string"}, "fatigue_strength_coefficient_mpa": {"type": "number", "description": "Basquin σf' (0 = estimate)"}, "fatigue_exponent": {"type": "number", "description": "Basquin b, negative (e.g. -0.09)"}, "endurance_limit_mpa": {"type": "number"}, "relative_permittivity": {"type": "number", "description": "εr"}, "electrical_conductivity": {"type": "number", "description": "S/m"}, "relative_permeability": {"type": "number", "description": "μr"}, "loss_tangent": {"type": "number", "description": "dielectric tan δ at the RF frequency (full-wave EM)"}, "youngs_modulus_gpa": {"type": "number"}, "poisson_ratio": {"type": "number"}, "density": {"type": "number", "description": "kg/m³"}, "yield_strength_mpa": {"type": "number"}, "ultimate_strength_mpa": {"type": "number"}, "thermal_conductivity": {"type": "number", "description": "W/(m·K)"}, "thermal_expansion": {"type": "number", "description": "1/K"}, "specific_heat": {"type": "number"}, "conductivity_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "k vs T: [[°C, W/(m·K)], …] (linear between points)"}, "specific_heat_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "c vs T: [[°C, J/(kg·K)], …]"}, "hyperelastic_model": {"type": "string", "enum": ["neo_hookean", "mooney_rivlin", "yeoh", "none"], "description": "Rubber / silicone strain-energy model for large-deflection analyses (none = remove). Give constants c10_mpa… or test data to fit; poisson_ratio sets the compressibility (0.49 typical for rubber); E is set to the initial modulus for linear analyses"}, "c10_mpa": {"type": "number"}, "c01_mpa": {"type": "number", "description": "Mooney–Rivlin C01"}, "c20_mpa": {"type": "number", "description": "Yeoh C20"}, "c30_mpa": {"type": "number", "description": "Yeoh C30"}, "uniaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Uniaxial tension/compression test: [[stretch λ = L/L0, nominal stress MPa], …]; fits hyperelastic_model (default yeoh) by least squares"}, "biaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Equibiaxial test: [[stretch, nominal stress MPa], …] (fitted together with uniaxial_data)"}}), &["name"]),
+        t("define_material", "Create or overwrite a custom material. Unspecified properties come from 'based_on' (default Structural Steel).", json!({"name": {"type": "string"}, "price_per_kg": {"type": "number", "description": "raw material price for explore_outcomes, in the currency of the rates"}, "bh_curve": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Magnetisation curve [[H A/m, B T], …], both rising (motor analysis)"}, "iron_loss": {"type": "object", "description": "Loss of the steel sheet in W/kg = k_h·f·B^beta + k_e·(f·B)²: {k_h, beta, k_e}"}, "based_on": {"type": "string"}, "fatigue_strength_coefficient_mpa": {"type": "number", "description": "Basquin σf' (0 = estimate)"}, "fatigue_exponent": {"type": "number", "description": "Basquin b, negative (e.g. -0.09)"}, "endurance_limit_mpa": {"type": "number"}, "relative_permittivity": {"type": "number", "description": "εr"}, "electrical_conductivity": {"type": "number", "description": "S/m"}, "relative_permeability": {"type": "number", "description": "μr"}, "loss_tangent": {"type": "number", "description": "dielectric tan δ at the RF frequency (full-wave EM)"}, "youngs_modulus_gpa": {"type": "number"}, "poisson_ratio": {"type": "number"}, "density": {"type": "number", "description": "kg/m³"}, "yield_strength_mpa": {"type": "number"}, "ultimate_strength_mpa": {"type": "number"}, "thermal_conductivity": {"type": "number", "description": "W/(m·K)"}, "thermal_expansion": {"type": "number", "description": "1/K"}, "specific_heat": {"type": "number"}, "conductivity_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "k vs T: [[°C, W/(m·K)], …] (linear between points)"}, "specific_heat_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "c vs T: [[°C, J/(kg·K)], …]"}, "hyperelastic_model": {"type": "string", "enum": ["neo_hookean", "mooney_rivlin", "yeoh", "none"], "description": "Rubber / silicone strain-energy model for large-deflection analyses (none = remove). Give constants c10_mpa… or test data to fit; poisson_ratio sets the compressibility (0.49 typical for rubber); E is set to the initial modulus for linear analyses"}, "c10_mpa": {"type": "number"}, "c01_mpa": {"type": "number", "description": "Mooney–Rivlin C01"}, "c20_mpa": {"type": "number", "description": "Yeoh C20"}, "c30_mpa": {"type": "number", "description": "Yeoh C30"}, "uniaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Uniaxial tension/compression test: [[stretch λ = L/L0, nominal stress MPa], …]; fits hyperelastic_model (default yeoh) by least squares"}, "biaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Equibiaxial test: [[stretch, nominal stress MPa], …] (fitted together with uniaxial_data)"}}), &["name"]),
         t("set_material", "Assign a material to bodies (all bodies if 'bodies' omitted).", json!({"material": {"type": "string"}, "bodies": {"type": "array", "items": {"type": "string"}}}), &["material"]),
         t("set_analysis", "Choose the analysis system and its settings. Structural: static_structural, modal, linear_buckling, transient_structural, nonlinear_structural (plasticity), harmonic_response (forces/pressures are amplitudes), response_spectrum and random_vibration (base excitation; supports only, give 'table' and 'direction'). Follow with fatigue_life for S-N fatigue. Thermal: steady_thermal, transient_thermal, thermal_stress. Electromagnetic: electrostatic, current_flow, thermal_electric, magnetostatic (needs enclosure), eddy_current (AC coil at ac_frequency_hz: induced currents, skin effect and time-averaged losses in solid conductors, coil inductance and AC resistance per turn²; coil windings are stranded; needs enclosure) and induction_heating (eddy_current + transient heating of the conductors over end_time; add convection / radiation for cooling). Full-wave EM: full_wave_em (FDTD at one frequency: E field, absorbed power, SAR; needs an enclosure = the cavity or air box, and an RF port via add_port), broadband_em (one pulse over freq_min_ghz..freq_max_ghz: S-parameters, input impedance, VSWR and resonances at lumped ports via add_lumped_port; with em_boundary open also the radiated-emissions spectrum at 3 m / 10 m vs FCC / CISPR limits, optionally over a ground plane) and microwave_heating (full_wave_em + transient heating of the solids over end_time). Fluids: fluid (needs enclosure) and conjugate_heat_transfer (flow + temperature in fluid and solids: electronics cooling, heat sinks; add_heat_generation in the parts, add_inlet with temperature, add_gravity for natural convection/buoyancy).", json!({"type": {"type": "string", "enum": AnalysisType::all().iter().map(|a| a.key()).collect::<Vec<_>>()}, "modes": {"type": "integer", "description": "Number of modes for modal / buckling (default 6)"}, "reference_temperature": {"type": "number", "description": "Stress-free temperature °C (default 22)"}, "end_time": {"type": "number", "description": "Transient end time [s] (default 1)"}, "time_steps": {"type": "integer", "description": "Transient time steps (default 50)"}, "initial_temperature": {"type": "number", "description": "Transient thermal start temperature °C"}, "damping_ratio": {"type": "number", "description": "Transient structural damping ratio (default 0.02)"}, "load_steps": {"type": "integer", "description": "Nonlinear / large-deflection load steps (default 10; increments are cut back automatically when Newton does not converge)"}, "large_deflection": {"type": "boolean", "description": "static_structural: large deflection (geometric nonlinearity): large rotations and strains, rubber / silicone hyperelastic materials, follower pressure that turns with the surface (pneumatic soft actuators, seals, snap fits, thin flexures). Solved by Newton iterations over load_steps; the load slider shows each load level at true scale. Default false"}, "max_iterations": {"type": "integer", "description": "CFD pseudo-time iterations (default 3000)"}, "boundary_fit": {"type": "boolean", "description": "Structural, thermal, modal and vibration analyses: move surface nodes onto the true curved/off-grid surfaces for accurate peak stresses, heat flows and frequencies (default true; buckling, plasticity, EM, CFD and PCB models use plain voxels)"}, "turbulence": {"type": "string", "enum": ["laminar", "lvel", "sst"], "description": "CFD turbulence model: laminar (default), lvel (algebraic wall-distance model, good for electronics enclosures) or sst (k-ω SST two-equation model with wall functions: separated and external flows)"}, "flow_time": {"type": "string", "enum": ["steady", "transient"], "description": "CFD: steady (default) or transient — implicit time stepping over end_time in time_steps steps: instantaneous frames (scrub with the time slider), time-averaged velocity / pressure / temperature, force history and shedding frequency"}, "inner_iterations": {"type": "integer", "description": "Transient CFD: max SIMPLE iterations per time step (default 25)"}, "average_from": {"type": "number", "description": "Transient CFD: time averaging starts at this fraction of end_time (default 0.5)"}, "cfd_scheme": {"type": "string", "enum": ["auto", "simple", "projection"], "description": "CFD solution scheme: auto (default: implicit SIMPLE, switching to the time-averaging projection method for flows that do not settle), simple (SIMPLE only), projection (explicit pseudo-time projection)"}, "freq_min": {"type": "number", "description": "Harmonic sweep start [Hz] (default 0.5·f1)"}, "freq_max": {"type": "number", "description": "Harmonic sweep end [Hz] (default 1.5·highest mode used)"}, "freq_steps": {"type": "integer", "description": "Harmonic frequency points (default 300; resonances are refined automatically)"}, "table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "[[Hz, value], ...] — response spectrum: acceleration in g; random vibration: acceleration PSD in g²/Hz (log-log interpolated)"}, "direction": {"type": "string", "enum": ["x", "y", "z"], "description": "Base-excitation direction for response spectrum / random vibration"}, "combination": {"type": "string", "enum": ["srss", "cqc"], "description": "Response spectrum modal combination (default srss)"}, "frequency_ghz": {"type": "number", "description": "Full-wave EM / microwave heating excitation frequency in GHz (default 2.45)"}, "ac_frequency_hz": {"type": "number", "description": "Eddy current / induction heating coil frequency in Hz (default 10000; frequency_hz is accepted too for these analyses)"}, "em_boundary": {"type": "string", "enum": ["pec", "open"], "description": "Full-wave EM outer boundary: pec = the enclosure is a closed metal cavity (oven), open = absorbing (radiation, EMI)"}, "max_periods": {"type": "integer", "description": "Full-wave EM: max RF periods to reach steady state (default 400); broadband EM: max periods of the band centre for the pulse to ring down"}, "freq_min_ghz": {"type": "number", "description": "Broadband EM band start in GHz (alternative to freq_min in Hz; default 0.5 × frequency_ghz)"}, "freq_max_ghz": {"type": "number", "description": "Broadband EM band end in GHz (default 1.5 × frequency_ghz)"}, "ground_plane": {"type": "boolean", "description": "Broadband EM emissions: metal ground plane under the model with a 1–4 m receive-antenna height scan (test-site estimate); default false = free space"}, "eut_height_m": {"type": "number", "description": "Broadband EM emissions: height of the model's base above the ground plane in m (default 0.8, table-top)"}, "compute": {"type": "string", "enum": ["auto", "cpu", "gpu"], "description": "Where linear solves run: auto = CPU direct for small models, GPU for large iterative solves; cpu; gpu = always GPU (falls back to CPU if unavailable)"}}), &[]),
         t("list_faces", "Mesh the geometry if needed and list selectable faces with area, centroid and outward normal. Call this before adding supports or loads.", json!({}), &[]),
@@ -3516,6 +3606,8 @@ pub fn tool_defs() -> Vec<Value> {
         t("topology_optimize", "SIMP topology optimization of the current Static Structural, Thermal Stress or Steady Thermal setup. Without limits: the stiffest material layout (Steady Thermal: the best heat path) at the given volume fraction. With limits: the lightest shape that meets them. Elements under loads/supports and bodies that make heat stay solid. Loads can be split into cases (the loads' 'case'): the shape must work in each. The finished shape is solved again on its own mesh and every limit is judged on that ('limits' in the answer, with 'met'). The design space comes from the bodies' roles: design (may be removed), keep (always solid), keep_out (always empty, with clearance_mm), start (where the first material goes). Reports mass, connected pieces and whether each region was respected. Shows the density field and exports the shape as an STL, and with 'step' as a STEP solid.", json!({"volume_fraction": {"type": "number", "description": "fraction to keep of the material that may be removed; keep regions come on top (default 0.4). Not together with limits"}, "iterations": {"type": "integer", "description": "default 40, with limits or manufacturing 80 (with limits plus up to 60 to correct the shape after checking it)"}, "load_cases": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "weight": {"type": "number", "description": "importance when looking for the stiffest shape (default 1)"}, "temperature_c": {"type": "number", "description": "uniform part temperature in this case (Static Structural)"}}, "required": ["name"]}, "description": "Weights and temperatures of load cases; only needed to change a default"}, "limits": {"type": "object", "properties": {"stress_mpa": {"type": "number", "description": "highest von Mises stress"}, "safety_factor": {"type": "number", "description": "instead of stress_mpa: yield strength / stress, per material"}, "stress_away_from": {"type": "array", "items": {"type": "string"}, "description": "faces near which stress is not judged (corners of a fixed support, where stress grows without end as elements shrink)"}, "stress_away_mm": {"type": "number", "description": "how near (default 2 elements)"}, "displacement": {"type": "array", "items": {"type": "object", "properties": {"faces": {"type": "array", "items": {"type": "string"}}, "max_mm": {"type": "number"}, "direction": {"description": "x, y, z or a vector: only movement along it (default: total movement)"}}, "required": ["faces", "max_mm"]}, "description": "largest movement of faces; the elements at these faces stay"}, "frequency_hz": {"type": "number", "description": "lowest allowed first natural frequency"}, "temperature_c": {"type": "number", "description": "highest temperature (Steady Thermal, Thermal Stress)"}}, "description": "Every limit holds in every load case. Finds the lightest shape that meets them"}, "filter_radius_mm": {"type": "number", "description": "default 1.6 × element size"}, "export_path": {"type": "string"}, "step": {"type": "boolean", "description": "also write the shape as a CAD solid for FreeCAD and others: a .step file next to the STL. Original flat faces and whole holes stay exact, extruded and sheet shapes get outlines of lines and arcs. The file is read back and solved again ('STEP: …' in the answer)"}, "manufacturing": {"type": "object", "properties": {"process": {"type": "string", "enum": ["fdm", "sls", "milling", "extrusion", "sheet"], "description": "fdm: printed layer by layer, nothing overhangs too far. sls: powder bed, no enclosed cavities. milling: a tool reaches all empty space. extrusion: one profile along an axis. sheet: one flat cut sheet (no bends)"}, "min_member_mm": {"type": "number", "description": "thinnest wall or strut (needs elements of half this size)"}, "max_member_mm": {"type": "number", "description": "thickest wall or strut, not counting keep regions"}, "direction": {"type": "string", "description": "fdm: from the bed upwards, \"+z\" (default), \"-z\", \"+x\", …"}, "max_overhang_deg": {"type": "number", "description": "fdm: largest overhang from the vertical (default 45; held to 27, 35, 45, 55 or 63)"}, "directions": {"type": "array", "items": {"type": "string"}, "description": "milling: the sides the tool comes from, e.g. [\"+z\", \"-z\"]"}, "tool_diameter_mm": {"type": "number", "description": "milling: smallest tool, so no pocket or inner corner is tighter (default: one element)"}, "axis": {"type": "string", "enum": ["x", "y", "z"], "description": "extrusion: along the profile; sheet: across its thickness"}, "thickness_mm": {"type": "number", "description": "sheet: a whole number of elements"}, "at_mm": {"type": "number", "description": "sheet: position of its lower face (default: where the loads are)"}}, "description": "How the part will be made. The optimiser only looks for shapes that can be made this way, and the finished shape is measured against each rule (in 'limits', with 'met')"}, "keep_faces": {"type": "array", "items": {"type": "string"}, "description": "Faces with a solid layer behind them (bearing seats, mating faces)"}, "keep_depth_mm": {"type": "number", "description": "Thickness of that layer (default 2 elements)"}, "mirror": {"type": "array", "items": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number"}}, "required": ["axis", "at"]}, "description": "Mirror planes, at most one per axis, e.g. [{\"axis\": \"y\", \"at\": 30}]"}, "repeat": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "center": v3s("A point on the axis, mm"), "count": {"type": "integer"}}, "required": ["axis", "center", "count"], "description": "Equal copies around an axis (not together with mirror). Exact for 2 and 4 when the elements line up, otherwise to within an element."}}), &[]),
         t("fatigue_life", "Stress-life (S-N) fatigue of the current stress result: adds Fatigue Life [cycles], Fatigue Damage and Fatigue Safety Factor fields. Static results: the solved load is cycled (fully_reversed, zero_based or stress ratio R) with a mean-stress correction. Harmonic / response spectrum results are amplitudes (fully reversed). Random vibration uses Steinberg's 3-band method over exposure_time_s. S-N data comes from the material (σf', b, endurance limit) or is estimated from the ultimate strength.", json!({"loading": {"type": "string", "enum": ["fully_reversed", "zero_based", "ratio"]}, "ratio": {"type": "number", "description": "stress ratio σmin/σmax for loading=ratio (e.g. 0.1)"}, "correction": {"type": "string", "enum": ["goodman", "gerber", "soderberg", "none"], "description": "mean-stress correction (default goodman)"}, "scale": {"type": "number", "description": "multiplier on the solved stresses (default 1)"}, "design_life": {"type": "number", "description": "required cycles for the safety factor (default 1e6)"}, "exposure_time_s": {"type": "number", "description": "random vibration exposure time in seconds (default 3600)"}}), &[]),
         t("make_report", "Write a self-contained HTML report (model, materials, loads, mesh, rendered views, results, pass/fail checks, study tables and charts). Default check: yield safety factor >= 1.", json!({"path": {"type": "string", "description": "default: next to the project, or ~/SimCraft/report-<time>.html"}, "title": {"type": "string"}, "checks": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}, "description": "e.g. [{response: 'max:von_mises', op: '<=', value: 150}]"}}), &[]),
+        t("explore_outcomes", "Run topology_optimize for every mix of material and process and compare the finished shapes: mass, largest movement, rough cost and machine time, and whether every limit is met. Marks the best trade-offs (Pareto set: no other valid outcome is as good on every goal and better on one). Mixes that fail stay listed with the reason. The mix's material goes to the design bodies and to keep bodies of the same material; other bodies keep theirs. Takes one full optimisation (seconds to minutes) per mix and strictness. The model stays as it is; open_outcome shows one. All other arguments of topology_optimize (limits, load_cases, keep_faces, mirror, repeat, iterations, step, …) hold for every mix. Cost and time compare mixes, they are not quotes: the default rates are guesses in rupees.", json!({"mixes": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "material": {"type": "string"}, "manufacturing": {"type": "object", "description": "as in topology_optimize; its process also decides cost and time"}, "limits": {"type": "object", "description": "laid over the common limits, e.g. {\"safety_factor\": 3} for plastics"}}, "required": ["material"]}}, "limits": {"type": "object", "description": "as in topology_optimize, for every mix"}, "strictness": {"type": "array", "items": {"type": "number"}, "description": "solve each mix once per number: 1.5 asks for 1.5 times the safety factor and frequency and 1/1.5 of the stress and movement (default [1])"}, "volume_fraction": {"description": "without limits: a number or a list"}, "goals": {"type": "array", "items": {"type": "string", "enum": ["mass", "cost", "time", "displacement", "temperature"]}, "description": "default mass, cost, displacement (Steady Thermal: temperature instead)"}, "quantity": {"type": "integer", "description": "parts that share setup and fees (default 1)"}, "rates": {"type": "object", "description": "changes to the default rates per process: fdm {per_hour, setup_hours, fixed_fee, deposit_mm3_s, layer_mm, layer_extra_s, material_factor}, sls {per_hour, setup_hours, fixed_fee, height_mm_per_hour, bed_mm2, material_factor}, milling {per_hour, setup_hours (per side), fixed_fee, removal_cm3_min, finish_cm2_min, stock_margin_mm}, extrusion {per_hour, setup_hours, fixed_fee, cut_s, material_factor}, sheet {per_hour, setup_hours, fixed_fee, cut_mm2_min, stock_margin_mm}. Material prices: define_material price_per_kg"}, "currency": {"type": "string", "description": "label only (default INR)"}, "folder": {"type": "string", "description": "for the STL, STEP and density files (default <project>-outcomes)"}, "resume": {"type": "boolean", "description": "take over outcomes in the folder that were made from exactly the same input (default true)"}, "step": {"type": "boolean", "description": "also write STEP solids"}, "iterations": {"type": "integer"}, "load_cases": {"type": "array", "items": {"type": "object"}}, "keep_faces": {"type": "array", "items": {"type": "string"}}, "keep_depth_mm": {"type": "number"}, "filter_radius_mm": {"type": "number"}, "mirror": {"type": "array", "items": {"type": "object"}}, "repeat": {"type": "object"}, "manufacturing": {"type": "object", "description": "for mixes without their own"}}), &["mixes"]),
+        t("open_outcome", "Show one outcome of explore_outcomes: puts its material on the model and shows its shape. One undo step.", json!({"name": {"type": "string"}, "folder": {"type": "string", "description": "of an earlier run (default: the last one)"}}), &["name"]),
         t("get_study", "Results of the last parameter study / optimization / topology run.", json!({}), &[]),
         t("apply_design", "Apply a study design to the model (default: the optimizer's best; 'run' = 1-based row; or 'values' {parameter target: value} for any design, e.g. one you explored with predict_surrogate). For a linked CAD part it builds that part and writes it (STEP, plus the parameter file or FreeCAD document with the new values) to a new folder.", json!({"run": {"type": "integer"}, "export_dir": {"type": "string", "description": "linked CAD part only: folder for the files"}, "values": {"type": "object", "additionalProperties": {"type": "number"}}}), &[]),
         t("plan_simulation", "Draft a step-by-step to-do list for simulating something in SimCraft (e.g. 'EMI on my PCB', 'food heating in a microwave') using a LOCAL model via Ollama. Marks each step ready / workaround / missing-in-SimCraft and lists inputs and missing capabilities. Takes 10-120 s.", json!({"goal": {"type": "string"}, "model": {"type": "string", "description": "Ollama model name (default: best installed)"}}), &["goal"]),
@@ -3611,6 +3703,24 @@ pub fn study_json(st: &crate::study::Study) -> Value {
         }
         let stride = (st.history.len() / 12).max(1);
         v["history"] = json!(st.history.iter().step_by(stride).map(|(i, c, f)| json!({"iteration": i, (history_key(&st.history_label)): crate::results::float(*c), "volume_fraction": crate::results::float(*f)})).collect::<Vec<_>>());
+    }
+    if let Some(t) = &st.terms {
+        fn short(v: &mut Value) {
+            match v {
+                Value::Object(o) => o.values_mut().for_each(short),
+                Value::Array(a) => a.iter_mut().for_each(short),
+                Value::Number(n) => *v = json!(crate::results::float(n.as_f64().unwrap_or(0.0))),
+                _ => {}
+            }
+        }
+        v["outcomes"] = json!(st.outcomes);
+        for o in v["outcomes"].as_array_mut().into_iter().flatten().filter_map(|o| o.as_object_mut()) {
+            for k in ["mass_kg", "displacement_mm", "temperature_c", "cost", "shape", "seconds"] {
+                o.get_mut(k).into_iter().for_each(short);
+            }
+        }
+        v["terms"] = json!(t);
+        v["quantities"] = json!(crate::explore::totals(st).into_iter().map(|(name, value, unit)| json!({"name": name, "value": value, "unit": unit})).collect::<Vec<_>>());
     }
     if !st.regions.is_empty() {
         v["regions"] = json!(st.regions);

@@ -99,7 +99,7 @@ Command-line options:
   Charts & Path, Studies, PCB DC, Copilot, and User Guide; every tab supports **↗ Pop out** / **⬇ Dock**),
   collapsible side-panel toggles (`📦`, `⚙`), **Unit system** (`mm·N·MPa`, `m·N·Pa`, `in·lbf·psi`),
   trackpad pan toggle, MCP status dot, and light/dark theme switch.
-- **OPTIMIZE** tab — parameter studies, design optimization and topology optimization (§10).
+- **OPTIMIZE** tab — parameter studies, design optimization, topology optimization and many outcomes (§10).
 - **Examples** menu — ready-made models for every kind of analysis; open one and press Solve.
 - **Status bar** — progress of the running solve or study with **■ Stop** (the SOLVE tab's Solve
   button also turns into Stop): the job stops at its next progress step and its results are discarded.
@@ -1107,11 +1107,47 @@ topology run, and so are contacts and bolt pretension together with limits or te
 
 The result is a stair-stepped shape: treat it as a guide for CAD, or import it and solve it again.
 
+### Many outcomes (**OPTIMIZE ▸ Outcomes**)
+Which material and which process? **Outcomes** runs a full topology optimisation for each mix you list and
+compares the finished shapes. The rest of the form is the same as **Topology** and holds for every mix.
+
+- **Mixes**: a material, how the part is made, and its own safety factor (often 3 for plastics, 2 for metals).
+- **Strictness**: `1, 1.5` solves each mix twice, the second time with 1.5 times the safety factor and frequency
+  and 1.5 times less stress and movement. Temperature limits are not scaled. With **Stiffest**, MCP and batch runs
+  take a list of `volume_fraction` instead.
+- **Best in**: mass, cost, time, movement (the largest movement anywhere) or temperature. An outcome gets a ★ when
+  it meets every limit and no other such outcome is at least as good on all of these and better on one.
+
+The **Studies** tab fills as outcomes finish. Click a heading to sort, and an outcome or its point on the chart to
+open it: that puts its material on the model and shows its shape (one undo step). A mix that fails stays in the list
+with the reason. Each outcome is a full optimisation of seconds to several minutes, and at most 40 run at once.
+
+- The mix's material goes to the design bodies, and to keep bodies made of the same material. A steel insert stays steel.
+- The STL, density and (if ticked) STEP files are in `<project>-outcomes/`. **Stop** keeps what is finished, and the
+  next run into the same folder goes on from there. Anything that changes a shape solves it again; a price or rate never does.
+- **PETG (printed)** and **ASA (printed)** use the strength between layers in every direction. That is safe and makes parts a
+  little heavy. For filled plastics such as PETG-CF, enter your supplier's values with `define_material`.
+
+**Cost and time are rough. Use them to compare mixes, not as quotes.** Cost = material × price + (machine time + setup) × hourly
+rate + fee, where `quantity` parts share the setup and the fee. Every default is a guess in rupees: put your own in
+`rates`, and prices in `define_material` (`price_per_kg`).
+
+| Process | Machine time | Material bought |
+|---|---|---|
+| `fdm` | volume / `deposit_mm3_s` + layers × `layer_extra_s` | volume × 1.1 |
+| `sls` | lowest height / `height_mm_per_hour`, times the share of the bed its box takes | volume × 1.5 |
+| `milling` | removed volume / `removal_cm3_min` + surface / `finish_cm2_min`; one setup per tool direction | box + 2 mm on each side |
+| `extrusion` | `cut_s` per part; the fee is the die | volume × 1.05 |
+| `sheet` | outline × thickness / `cut_mm2_min` | flat box + 5 mm on each side |
+
+Printed parts are priced as solid, supports under keep regions are not counted, and sloping surfaces are measured along the
+elements, which makes them up to 1.7 times too large.
+
 ### Mesh convergence (**OPTIMIZE ▸ Convergence**)
 Solves the current model at three mesh sizes ($h$, $h / 1.4$, $h / 2$), computes 3-grid **Richardson extrapolation** for each chosen response (e.g. `min:deformation_z`, `max:von_mises`, `max:hoop_stress`), reports the observed convergence order, estimated fine-mesh discretisation error, GCI, and recommends the element size needed to meet your target error (%). Press **Apply** (or MCP `apply_design`) to adopt the recommended element size in one click (and undo with `Ctrl+Z` / `undo`).
 
 MCP tools: `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`,
-`fit_surrogate`, `predict_surrogate`, `mesh_convergence`, `topology_optimize`, `get_study`, `apply_design`; for boards,
+`fit_surrogate`, `predict_surrogate`, `mesh_convergence`, `topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`; for boards,
 `pcb_dc` (DC drop and current density in a net).
 
 ---
@@ -1322,6 +1358,19 @@ post:
 
 [`examples/gen_printed.yaml`](../examples/gen_printed.yaml) asks for a bracket that prints without supports
 under the optimised material, with no wall thinner than 6 mm.
+
+[`examples/gen_outcomes.yaml`](../examples/gen_outcomes.yaml) compares a printed, a sintered and a milled bracket
+(§10, *Many outcomes*) in about two minutes. The case fails if no mix meets its limits. `Valid outcomes`, `Best trade-offs`, `Lowest mass`,
+`Lowest cost` and `Shortest time` can be used in checks, and the files are in `<id>-outcomes/`:
+
+```yaml
+post:
+  - op: explore_outcomes
+    mixes:
+      - {name: petg, material: PETG (printed), manufacturing: {process: fdm}, limits: {safety_factor: 3}}
+      - {name: aluminium, material: Aluminum 6061-T6, manufacturing: {process: milling, directions: [+y, -y]}, limits: {safety_factor: 2}}
+    limits: {stress_away_from: [Space.xmin]}
+```
 
 [`examples/tuned_bracket.yaml`](../examples/tuned_bracket.yaml) finds the lightest version of a FreeCAD
 bracket that is stiff and strong enough (§10, *Tuning a FreeCAD part's own dimensions*). `study` in
