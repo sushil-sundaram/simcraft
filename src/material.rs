@@ -64,7 +64,29 @@ pub struct Material {
     /// treated as compressible neo-Hookean with the shear and bulk moduli of E and ν.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hyperelastic: Option<Hyperelastic>,
+    /// Magnetisation curve [[H A/m, B T], …], both rising; empty = constant `relative_permeability`.
+    /// Used by the motor analysis.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bh_curve: Vec<[f64; 2]>,
+    /// Loss of the steel sheet in an alternating field; None = not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iron_loss: Option<IronLoss>,
 }
+
+/// Loss per mass [W/kg] in a field of frequency f [Hz] and peak B [T]: k_h·f·B^β + k_e·(f·B)².
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct IronLoss {
+    pub k_h: f64,
+    pub beta: f64,
+    pub k_e: f64,
+}
+
+/// Non-oriented silicon steel M-19, 0.36 mm (29 gauge), DC magnetisation. Our own smooth fit, within 0.03 T from
+/// 30 to 90 000 A/m, to the AK Steel Di-Max M-19 data in Lamination Steels, 3rd ed. (EMERF 2007), as excerpted by
+/// MIT OpenCourseWare 6.685.
+pub const M19_BH: [[f64; 2]; 15] = [[20.0, 0.099], [40.0, 0.323], [60.0, 0.584], [80.0, 0.803], [120.0, 1.072], [200.0, 1.274], [350.0, 1.375], [700.0, 1.441], [1500.0, 1.514], [3000.0, 1.609], [6000.0, 1.732], [12000.0, 1.855], [25000.0, 1.955], [50000.0, 2.030], [100000.0, 2.114]];
+/// The same sheet from 50 to 2000 Hz and 0.4 to 1.6 T: within 17 % (7 % typical) of the same source.
+pub const M19_LOSS: IronLoss = IronLoss { k_h: 0.0219, beta: 1.76, k_e: 5.90e-5 };
 
 /// Isotropic hyperelastic strain-energy function in the deviatoric invariants Ī₁, Ī₂ and J:
 /// W = Σᵢ Cᵢ₀ (Ī₁ − 3)ⁱ + C₀₁ (Ī₂ − 3) + κ/2 (J − 1)², κ from the initial shear modulus
@@ -290,6 +312,8 @@ fn m(name: &str, e: f64, nu: f64, rho: f64, sy: f64, su: f64, k: f64, a: f64, cp
         conductivity_table: Vec::new(),
         specific_heat_table: Vec::new(),
         hyperelastic: None,
+        bh_curve: Vec::new(),
+        iron_loss: None,
     }
 }
 
@@ -299,6 +323,11 @@ impl Material {
         self.relative_permittivity = eps;
         self.electrical_conductivity = sigma;
         self.relative_permeability = mu;
+        self
+    }
+    fn magnetic(mut self, bh: &[[f64; 2]], loss: IronLoss) -> Self {
+        self.bh_curve = bh.to_vec();
+        self.iron_loss = Some(loss);
         self
     }
     fn fluid(mut self, viscosity: f64) -> Self {
@@ -341,7 +370,7 @@ pub fn library() -> Vec<Material> {
         m("Copper C101", 115.0, 0.31, 8940.0, 69.0, 220.0, 391.0, 1.7e-5, 385.0).em(1.0, 5.8e7, 1.0).tangent(1.2),
         m("Brass C360", 97.0, 0.31, 8500.0, 310.0, 385.0, 115.0, 2.05e-5, 380.0).em(1.0, 1.5e7, 1.0),
         m("Gray Cast Iron", 110.0, 0.28, 7200.0, 170.0, 240.0, 52.0, 1.1e-5, 447.0).em(1.0, 1.5e6, 200.0),
-        m("Electrical Steel (M19)", 200.0, 0.30, 7650.0, 350.0, 450.0, 25.0, 1.2e-5, 460.0).em(1.0, 2.0e6, 4000.0),
+        m("Electrical Steel (M19)", 200.0, 0.30, 7650.0, 350.0, 450.0, 25.0, 1.2e-5, 460.0).em(1.0, 2.0e6, 4000.0).magnetic(&M19_BH, M19_LOSS),
         m("NdFeB Magnet (N42)", 160.0, 0.24, 7500.0, 75.0, 75.0, 9.0, 5.0e-6, 440.0).em(1.0, 6.7e5, 1.05),
         m("Concrete", 30.0, 0.18, 2300.0, 3.0, 3.0, 1.7, 1.0e-5, 880.0).em(4.5, 0.01, 1.0).loss(0.1),
         m("ABS Plastic", 2.2, 0.35, 1050.0, 40.0, 44.0, 0.17, 9.0e-5, 1400.0).em(3.0, 1e-14, 1.0).loss(0.005),
