@@ -21,6 +21,10 @@ use std::f64::consts::PI;
 /// Densities the curves hold for.
 pub const RANGE: (f64, f64) = (0.12, 0.8);
 
+/// Squeeze at which gyroid walls wrinkle, per density: buckling analyses of 1 to 2 cells pressed along an
+/// axis gave 0.46 to 0.54 for densities of 0.12 to 0.2 (32 elements per cell).
+const WRINKLE: f64 = 0.46;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Openings {
     pub faces: Vec<String>,
@@ -339,7 +343,7 @@ fn grade(job: &Job, s: &TopoSettings, spec: &Spec, space: &Space, share: Vec<f64
                     plain[i.check] = plain[i.check].max(u.plain);
                 }
                 if !fitted {
-                    (0..checks).for_each(|c| fit[c] = plain[c] / used[c].max(1e-300));
+                    (0..checks).for_each(|c| fit[c] = if used[c] > 0.0 { plain[c] / used[c] } else { 1.0 });
                 }
                 let scale: Vec<f64> = by_rho.iter().map(|m| 10.0 * m / full).collect();
                 (
@@ -481,6 +485,15 @@ pub fn make(model: &Model, mesh: &Mesh, s: &TopoSettings, spec: &Spec, stl: &str
     }
     if space.start.is_some() {
         warnings.push("The starting shape is not used with a lattice.".into());
+    }
+    // half the squeeze at which the thinnest walls wrinkle: the load may also come from a worse side
+    let limp = 0.5 * WRINKLE * range.0;
+    let inside = at(1.0);
+    let mut soft: Vec<&str> = mesh.elem_mat.iter().enumerate().filter(|(e, _)| inside.has_lattice(*e)).map(|(_, m)| &mesh.materials[*m as usize]).filter(|m| m.yield_strength_mpa > limp * m.youngs_modulus_gpa * 1e3).map(|m| m.name.as_str()).collect();
+    soft.sort_unstable();
+    soft.dedup();
+    if !soft.is_empty() {
+        warnings.push(format!("{} is so flexible that thin lattice walls may wrinkle before they break. That is not judged: use thicker walls (min_wall_mm) and try a printed sample.", soft.join(", ")));
     }
     let g = grade(&job, s, spec, &space, share.clone(), range, vf)?;
     let lattice = (0..share.len()).filter(|&e| g.lay.has_lattice(e)).count();

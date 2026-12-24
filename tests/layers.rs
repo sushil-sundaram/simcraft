@@ -129,7 +129,7 @@ fn the_optimiser_uses_the_print_direction() {
         call(&c, "set_mesh", json!({"element_size_mm": 3}));
         call(&c, "set_analysis", json!({"compute": "cpu"}));
         call(&c, "add_fixed_support", json!({"faces": ["D.xmin"]}));
-        call(&c, "add_force", json!({"faces": ["Pad.xmax"], "vector": [0, 0, -60]}));
+        call(&c, "add_force", json!({"faces": ["Pad.xmax"], "vector": [0, 0, -150]}));
         let d = tempfile::tempdir().unwrap();
         let v = call(&c, "topology_optimize", json!({"iterations": 40, "export_path": d.path().join("o.stl").to_string_lossy(), "limits": {"safety_factor": 3, "stress_away_from": ["D.xmin", "Pad.xmax"]}, "manufacturing": {"process": "fdm", "direction": dir, "max_overhang_deg": 63}}));
         assert_eq!(v["limits"][0]["met"], json!(true), "{v}");

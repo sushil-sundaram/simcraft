@@ -398,12 +398,22 @@ const ROUND: usize = 15;
 /// Finished shapes tried per round to find the lightest that passes.
 const CUTS: usize = 6;
 
+/// How far a limit is exceeded, for the optimiser, and the slope. Beyond the limit on a log scale: stress and
+/// buckling grow with a power of the thickness taken away, and steps from a straight line would go on
+/// thinning a part that is already a hundred times too weak.
+fn excess(used: f64) -> (f64, f64) {
+    if used > 1.0 { (used.ln(), 1.0 / used) } else { (used - 1.0, 1.0) }
+}
+
 /// Lightest shape within limits, or (without limits) the stiffest or best conducting one of a given size.
 fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate::design::Rules, cases: &[Case], prog: fem::Prog) -> Result<TopoResult> {
     crate::gpu::set_mode(model.analysis.compute);
     let ne = mesh.elems.len();
     let space = Space::new(model, mesh, rules)?;
     let design = designable(&space)?;
+    if s.limits.buckling_factor.is_some() && s.limits.stress_mpa.is_none() && s.limits.safety_factor.is_none() && s.limits.displacement.is_empty() {
+        bail!("buckling_factor needs safety_factor, stress_mpa or displacement beside it: a part that only must not buckle could be thinned until nothing is left to buckle");
+    }
     let mut phys = Physics::new(model, mesh, cases, &s.limits, &space.void)?;
     let shape = Shape::new(mesh, &space, s.filter_radius_mm);
     let lightest = s.limits.any();
@@ -434,10 +444,13 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
     let iters = s.iterations.clamp(10, 300);
     let total = iters + if lightest { ROUNDS * ROUND } else { 0 };
     let (mut warm, mut history, mut first) = (Warm::default(), Vec::new(), None);
-    let mut mma = Mma::new(design.len(), 0.15);
+    let mut longest = 0.15;
+    let mut mma = Mma::new(design.len(), longest);
     let mut beta = 1.0;
     let mut best: Option<(Vec<f64>, Finished, f64)> = None;
     let mut it = 0;
+    // last accepted point, its worst limit, and how often the step from it was halved
+    let mut back: Option<(Vec<f64>, f64, usize)> = None;
     'rounds: for round in 0..=if lightest { ROUNDS } else { 0 } {
         let mut worst_used = vec![0.0f64; n_checks];
         for k in 0..if round == 0 { iters } else { ROUND } {
@@ -446,7 +459,9 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
             let want = if round > 0 || share >= 0.85 { 16.0 } else if share >= 0.7 { 8.0 } else if share >= 0.55 { 4.0 } else if share >= 0.4 { 2.0 } else { 1.0 };
             if want != beta {
                 beta = want;
-                mma = Mma::new(design.len(), if beta > 4.0 { 0.08 } else { 0.12 });
+                longest = if beta > 4.0 { 0.08 } else { 0.12 };
+                mma = Mma::new(design.len(), longest);
+                back = None;
             }
             it += 1;
             let meant = shape.density(&x, beta, MEANT);
@@ -463,7 +478,9 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
                 if !calibrated {
                     for c in 0..n_checks {
                         let of = |f: &dyn Fn(&limits::Use) -> f64| phys.items.iter().zip(&ev.uses).filter(|(i, _)| i.check == c).map(|(_, u)| f(u)).fold(0.0, f64::max);
-                        let r = of(&|u| u.plain) / of(&|u| u.smooth).max(1e-300);
+                        // a limit nothing comes near yet (buckling of a pulled part) has no estimate to correct
+                        let smooth = of(&|u| u.smooth);
+                        let r = if smooth > 0.0 { of(&|u| u.plain) / smooth } else { 1.0 };
                         fit[c] = if it == 1 { r } else { 0.5 * (fit[c] + r) };
                     }
                 }
@@ -472,8 +489,8 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
                     worst_used[i.check] = worst_used[i.check].max(u.smooth);
                 }
                 let dm: Vec<f64> = elem_mass.iter().map(|m| 10.0 * m / full).collect();
-                let g = phys.items.iter().zip(&ev.uses).map(|(i, u)| fit[i.check] * u.smooth - 1.0).collect();
-                let dg = phys.items.iter().zip(&ev.uses).map(|(i, u)| take(&shape.back(&u.grad, seen)).into_iter().map(|v| v * fit[i.check]).collect()).collect();
+                let (g, slope): (Vec<f64>, Vec<f64>) = phys.items.iter().zip(&ev.uses).map(|(i, u)| excess(fit[i.check] * u.smooth)).unzip();
+                let dg = phys.items.iter().zip(&ev.uses).zip(&slope).map(|((i, u), s)| take(&shape.back(&u.grad, seen)).into_iter().map(|v| v * fit[i.check] * s).collect()).collect();
                 (take(&shape.back(&dm, &meant)), g, dg, mass)
             } else {
                 let e0 = *first.get_or_insert(ev.energy.abs().max(1e-300));
@@ -485,12 +502,30 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
                 g.push(v);
                 dg.push(take(&shape.back(&d, &meant)));
             }
+            if std::env::var("TT").is_ok() { eprintln!("it {it} b {beta} vol {volume:.4} max {:.2} g {:.3?} fit {fit:.2?}", design.iter().map(|&e| rho[e]).fold(0.0, f64::max), g); }
+            if lightest {
+                // a step that makes the worst limit twice as bad goes half-way back
+                let over = g.iter().fold(0.0f64, |m, v| m.max(*v));
+                if let Some((from, was, halved)) = &mut back
+                    && over > *was + 2f64.ln()
+                    && *halved < 3
+                {
+                    x.iter_mut().zip(from.iter()).for_each(|(x, f)| *x = 0.5 * (*x + f));
+                    *halved += 1;
+                    mma.step = (0.6 * mma.step).max(0.1 * longest);
+                    history.push((it, shown, volume));
+                    prog.report(it as f64 / total as f64, &format!("topology iteration {it}: too large a step, going half-way back"))?;
+                    continue;
+                }
+                mma.step = (1.15 * mma.step).min(longest);
+                back = Some((x.clone(), over, 0));
+            }
             history.push((it, shown, volume));
             let xd = take(&x);
             let new = mma.next(&xd, &vec![0.0; xd.len()], &vec![1.0; xd.len()], &df, &g, &dg);
             let change = new.iter().zip(&xd).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
             let over = g.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v));
-            prog.report(it as f64 / total as f64, &if lightest { format!("topology iteration {it}: {mass:.4} kg, limits used {:.0}%", (over + 1.0) * 100.0) } else { format!("topology iteration {it}/{iters}: {shown:.4e}, change {change:.3}") })?;
+            prog.report(it as f64 / total as f64, &if lightest { format!("topology iteration {it}: {mass:.4} kg, limits used {:.0}%", if over > 0.0 { over.exp() } else { over + 1.0 } * 100.0) } else { format!("topology iteration {it}/{iters}: {shown:.4e}, change {change:.3}") })?;
             for (&e, v) in design.iter().zip(new) {
                 x[e] = v;
             }
@@ -605,6 +640,7 @@ fn optimize_general(model: &Model, mesh: &Mesh, s: &TopoSettings, rules: &crate:
             break 'rounds;
         }
         calibrated = true;
+        back = None;
         for c in 0..n_checks {
             // half-way on a log scale: the two do not depend on each other smoothly
             fit[c] *= match meant.used.get(c) {
@@ -843,4 +879,17 @@ pub fn write_stl(mesh: &Mesh, density: &[f64], threshold: f64, path: &str) -> Re
         f.write_all(&[0, 0])?;
     }
     Ok(tris.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missed_limit_grows_on_a_log_scale_without_a_jump() {
+        assert_eq!(excess(0.25), (-0.75, 1.0));
+        let (v, s) = excess(1.0 + 1e-9);
+        assert!(v.abs() < 1e-8 && (s - 1.0).abs() < 1e-8);
+        assert!((excess(1000.0).0 - 1000f64.ln()).abs() < 1e-12 && excess(1000.0).1 == 1e-3);
+    }
 }

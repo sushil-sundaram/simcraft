@@ -297,3 +297,22 @@ fn the_link_example_passes_its_own_checks() {
     assert!(d.path().join("lattice_link-topology.section.png").exists() && o.result.to_string().contains("section.png"));
     assert!(std::fs::read_to_string(d.path().join("lattice_link-report.html")).unwrap().contains("Cut through the lattice"));
 }
+
+/// A pressed lattice column: denser where that keeps it from buckling, and a warning for soft walls.
+#[test]
+fn a_lattice_column_does_not_buckle() {
+    let run = |material: &str, limits: Value| {
+        let c = new_core();
+        call(&c, "add_box", json!({"name": "B", "size": [21, 21, 120], "material": material}));
+        call(&c, "set_mesh", json!({"element_size_mm": 3}));
+        call(&c, "set_analysis", json!({"compute": "cpu"}));
+        call(&c, "add_fixed_support", json!({"faces": ["B.zmin"]}));
+        call(&c, "add_force", json!({"faces": ["B.zmax"], "vector": [0, 0, -if material == "Natural Rubber" { 1 } else { 500 }]}));
+        topo(&c, json!({"lattice": {}, "iterations": 15, "limits": limits})).0
+    };
+    let v = run("PETG (printed)", json!({"buckling_factor": 6}));
+    let l = v["limits"].as_array().unwrap().iter().find(|l| l["name"] == json!("Load until buckling")).unwrap();
+    assert!(l["met"] == json!(true) && l["value"].as_f64().unwrap() < 7.0, "{l}");
+    assert!(!v["warnings"].to_string().contains("wrinkle"), "{}", v["warnings"]);
+    assert!(run("Natural Rubber", json!({"displacement": [{"faces": ["B.zmax"], "max_mm": 30}]}))["warnings"].to_string().contains("wrinkle"));
+}

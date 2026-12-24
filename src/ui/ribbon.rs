@@ -1092,6 +1092,7 @@ impl SimApp {
                                 ui.label(RichText::new(self.opt.lim_away.join(", ")).small().color(p.weak));
                             }
                             row(ui, &mut self.opt.lim_freq, "First natural frequency at least", " Hz", 0.001);
+                            row(ui, &mut self.opt.lim_buckle, "Buckles only above", " × load", 0.1);
                             let ls = self.units.len_scale();
                             let mut remove = None;
                             for (i, (faces, mx)) in self.opt.lim_move.iter_mut().enumerate() {
@@ -1218,6 +1219,7 @@ impl SimApp {
                     put(has_force && safety, "safety_factor", json!(self.opt.lim_safety.1));
                     put(stress && !self.opt.lim_away.is_empty(), "stress_away_from", json!(self.opt.lim_away));
                     put(has_force && self.opt.lim_freq.0, "frequency_hz", json!(self.opt.lim_freq.1));
+                    put(has_force && self.opt.lim_buckle.0, "buckling_factor", json!(self.opt.lim_buckle.1));
                     put(has_heat && self.opt.lim_temp.0, "temperature_c", json!(self.opt.lim_temp.1));
                     put(has_force && !self.opt.lim_move.is_empty(), "displacement", json!(self.opt.lim_move.iter().map(|(f, m)| json!({"faces": f, "max_mm": m})).collect::<Vec<_>>()));
                     l

@@ -1062,6 +1062,7 @@ An ordinary **Solve** still applies all loads together, and the pre-solve check 
 | `stress_away_from`, `stress_away_mm` | faces near which stress is not judged (default: within 2 elements). Use it for the edge of a fixed support, where stress grows without end as elements shrink |
 | `displacement` | how far chosen faces may move, in total or along one `direction` |
 | `frequency_hz` | lowest first natural frequency |
+| `buckling_factor` | how many times a case's loads the part must take before it buckles. Use it for slender parts under compression; 3 is a common start, because real parts are never perfectly straight. Needs one of the limits above beside it |
 | `temperature_c` | highest temperature (Steady Thermal, Thermal Stress) |
 
 - Every limit holds in every load case. There is no material percentage to choose.
@@ -1129,7 +1130,9 @@ supports, denser where the load is high.
   are not part of the strength check, so keep them away from high stress.
 - You get one closed STL and beside it a picture of a cut (`.section.png`). Files are large, about 80 MB for a part of
   100 × 60 × 40 mm; larger cells make smaller files.
-- Not judged: buckling of thin walls, fatigue, and weaker bonds between printed layers. Sharp outer edges may be
+- `buckling_factor` covers the part bending away as a whole. Its lattice walls themselves wrinkle only at a squeeze of
+  about 6 %, long after ordinary printed plastics have failed; for rubbery materials you get a warning instead.
+- Not judged: fatigue. Walls are judged with the strength between printed layers, the weakest one. Sharp outer edges may be
   rounded by up to about 0.5 mm. There is no STEP file, and `explore_outcomes` does not take a lattice.
 
 #### CAD solid (STEP)
@@ -1545,7 +1548,7 @@ mesh too, and check its licence terms before publishing comparisons.
 - Voxel meshes stair-step curved surfaces in buckling, plasticity, EM, CFD and topology optimisation;
   structural, thermal, modal and vibration analyses fit them (see §6).
 - Topology limits are judged on that stair-stepped mesh: re-solve the smoothed part before relying on a
-  stress. Limits do not cover buckling, fatigue or plasticity, and surfaces that appear inside a heat
+  stress. Limits do not cover fatigue or plasticity, buckling is judged for straight, elastic parts, and surfaces that appear inside a heat
   sink count as uncooled.
 - Magnetostatics and eddy currents use nodal elements (the A,v–A formulation): very high
   permeability contrasts and re-entrant iron corners are approximate. Eddy currents are linear and

@@ -181,7 +181,7 @@ fn stricter(limits: &mut Map<String, Value>, s: f64) {
     };
     for (k, v) in limits.iter_mut() {
         match k.as_str() {
-            "safety_factor" | "frequency_hz" => scale(v, s),
+            "safety_factor" | "frequency_hz" | "buckling_factor" => scale(v, s),
             "stress_mpa" => scale(v, 1.0 / s),
             "displacement" => v.as_array_mut().into_iter().flatten().filter_map(|d| d.get_mut("max_mm")).for_each(|m| scale(m, 1.0 / s)),
             _ => {}
@@ -603,10 +603,11 @@ mod tests {
 
     #[test]
     fn stricter_limits() {
-        let mut l = json!({"safety_factor": 2, "stress_mpa": 30, "frequency_hz": 100, "temperature_c": 60, "stress_away_mm": 3, "displacement": [{"faces": ["A"], "max_mm": 0.3}]});
+        let mut l = json!({"safety_factor": 2, "stress_mpa": 30, "frequency_hz": 100, "buckling_factor": 4, "temperature_c": 60, "stress_away_mm": 3, "displacement": [{"faces": ["A"], "max_mm": 0.3}]});
         stricter(l.as_object_mut().unwrap(), 1.5);
         assert_eq!(l["safety_factor"], json!(3.0));
         assert!((l["stress_mpa"].as_f64().unwrap() - 20.0).abs() < 1e-12 && (l["displacement"][0]["max_mm"].as_f64().unwrap() - 0.2).abs() < 1e-12);
+        assert_eq!(l["buckling_factor"], json!(6.0));
         assert_eq!((&l["frequency_hz"], &l["temperature_c"], &l["stress_away_mm"]), (&json!(150.0), &json!(60), &json!(3)));
     }
 
