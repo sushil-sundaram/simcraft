@@ -52,9 +52,11 @@ Calculated for one repeating cell on a 48³ grid with Poisson's ratio 0.35 (64³
 
 - Stiffness differs by direction by at most about 16 %, so the lattice is treated as equal in all directions.
 - Peak stress is the value that 99 % of the wall stays below. All-round pressure also stresses a lattice, unlike
-  a solid, so its strength measure gets a pressure term, calculated the same way.
+  a solid, so its strength measure gets a pressure term, calculated the same way. For random mixed loads the measure
+  is within about 15 % of the calculated peak.
 - Smooth curves through these values go into the code, with a test that recomputes points of the table.
-- An 8 mm cell with 0.8 mm walls is about 31 % dense at least; a 12 mm cell about 21 %.
+- Walls of a gyroid are thinner in some spots than in others. With 0.8 mm at the thinnest spot, an 8 mm cell is about
+  35 % dense at least and a 12 mm cell about 23 % (corrected while planning; first given as 31 and 21 %).
 
 ## How (`src/lattice.rs`)
 1. **Layout.** Each element is skin, lattice, solid or empty. Where an element is thicker than the skin it holds a
