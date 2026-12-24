@@ -26,6 +26,7 @@ the local-AI Planner and MCP setup.
   extrusion, flat sheet, member sizes), exported as STL and as a STEP solid for CAD.
 - **Many outcomes**: tries every mix of material and process (PETG printed, nylon SLS, aluminium milled, …) and
   marks the best trade-offs of mass, movement, rough cost and machine time (`examples/gen_outcomes.yaml`).
+  For printed parts that keep their outside: a solid skin with a graded lattice inside (`examples/gen_lattice.yaml`).
 - Tune a **FreeCAD part's own dimensions**: FreeCAD rebuilds it for every design, and loads stay on their faces.
 - **✨ Simulation Planner**: describe a goal ("simulate EMI on my PCB") and a local model (Ollama)
   drafts a SimCraft to-do list, flagging steps SimCraft can do, workarounds and missing physics.

@@ -1,0 +1,28 @@
+# A thick robot link, lighter inside, with its outside as drawn. An ordinary `simcraft run` case.
+#   simcraft run gen_lattice.yaml --out out
+# Writes lattice_link-topology.stl (closed, for the slicer) and a picture of a cut beside it.
+id: lattice_link
+title: Sintered robot link, solid skin with a lattice inside
+solve: false                      # only the optimisation below is wanted
+steps:
+  - {op: add_box, name: Link, size: [90, 30, 30], material: Nylon PA12}
+  - {op: add_cylinder, name: Bore, base: [78, -1, 15], axis: y, radius: 6, height: 32, operation: subtract}
+  - {op: set_mesh, element_size_mm: 3}
+  - {op: add_fixed_support, faces: [Link.xmin]}
+  - {op: add_force, faces: [Bore.side], vector: [0, 0, -220]}
+post:
+  - op: topology_optimize
+    lattice:
+      cell_mm: 9
+      skin_mm: 1.2
+      min_wall_mm: 0.8
+      openings: {faces: [Link.ymin, Link.ymax], diameter_mm: 5}   # lets the powder out
+    manufacturing: {process: sls}
+    limits:                       # the lightest lattice that holds these
+      displacement: [{faces: [Bore.side], max_mm: 0.8}]
+      safety_factor: 3
+      stress_away_from: [Link.xmin]
+  - {op: make_report}
+checks:
+  - {name: much lighter, quantity: Share of the solid part's mass, op: "<=", value: 65}
+render: [density]

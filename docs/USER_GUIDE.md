@@ -1075,7 +1075,39 @@ are, with any process or none.
 - A smallest member needs elements of half its size (a third works better), and a sheet needs a whole number of elements through
   its thickness.
 - If the rules need clearly more material than the percentage you asked for, the result says so.
-- Bent sheet metal, draft angles, tool length and holder, and lattice infill are not covered.
+- Bent sheet metal, draft angles, and tool length and holder are not covered.
+
+#### Lattice inside: lighter with the same outside
+For printed parts whose outside must stay as drawn (housings, grips, thick links). Tick **Lattice inside**, or pass
+`lattice: {}` to `topology_optimize`. You get a solid skin with a gyroid inside, a wavy wall that mostly prints without
+supports, denser where the load is high.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| **Cell size** (`cell_mm`) | one repeat of the lattice | 8 mm |
+| **Skin** (`skin_mm`) | solid skin | 1.2 mm |
+| **Thinnest wall** (`min_wall_mm`) | what your printer makes well; sets the lowest density | 0.8 mm |
+| **Densest lattice** (`max_density`) | at most 0.8 | 0.6 |
+| **Denser where the load is high** (`graded`) | off: the same everywhere | on |
+| **Openings** (`openings`) | faces to drill one hole each into, and `diameter_mm` | none |
+
+- **Stiffest** finds the stiffest part of a given weight. `volume_fraction` is then a share of the whole solid part
+  (default: the middle of what is possible). **Lightest within limits** works as usual.
+- The part must be thick: at least two cells between the skins, about 19 mm with the defaults. Thinner places are
+  reported, since the numbers are unreliable there.
+- A lattice saves weight but costs more stiffness and strength than its weight suggests: at 35 % density it has about
+  14 % of the solid's stiffness, and the peak stress in its walls is about 8 times the average. Compare with the
+  **Solid part** lines in the results. For one single load, a solid optimised shape is usually stiffer at the same weight.
+- Stress limits are judged on the peak in the walls, an estimate good to about 15 %: ask for a safety factor with some
+  margin. In tests against finely meshed walls, movement agreed within 7 %.
+- **Mirror** mirrors the densities; the gyroid's own pattern is not mirrored.
+- Behind loads, supports and keep regions the part stays solid for at least one element.
+- Powder printing (`sls`) needs openings: trapped powder fails the check. Two openings let you blow it out. Openings
+  are not part of the strength check, so keep them away from high stress.
+- You get one closed STL and beside it a picture of a cut (`.section.png`). Files are large, about 80 MB for a part of
+  100 × 60 × 40 mm; larger cells make smaller files.
+- Not judged: buckling of thin walls, fatigue, and weaker bonds between printed layers. Sharp outer edges may be
+  rounded by up to about 0.5 mm. There is no STEP file, and `explore_outcomes` does not take a lattice.
 
 #### CAD solid (STEP)
 Tick **Also write a CAD solid (STEP)**, or pass `step: true` to `topology_optimize`. Next to the
@@ -1359,6 +1391,7 @@ post:
 [`examples/gen_printed.yaml`](../examples/gen_printed.yaml) asks for a bracket that prints without supports
 under the optimised material, with no wall thinner than 6 mm.
 
+[`examples/gen_lattice.yaml`](../examples/gen_lattice.yaml) makes a thick robot link lighter with a lattice inside.
 [`examples/gen_outcomes.yaml`](../examples/gen_outcomes.yaml) compares a printed, a sintered and a milled bracket
 (§10, *Many outcomes*) in about two minutes. The case fails if no mix meets its limits. `Valid outcomes`, `Best trade-offs`, `Lowest mass`,
 `Lowest cost` and `Shortest time` can be used in checks, and the files are in `<id>-outcomes/`:

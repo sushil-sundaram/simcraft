@@ -1,5 +1,6 @@
 //! Desktop UI module shell: application state, dockable layout, lifecycle, examples, and entry point.
 
+mod lattice;
 mod outcomes;
 mod browser;
 mod charts;
@@ -578,6 +579,10 @@ pub(super) struct OptUi {
     pub making: outcomes::MakingUi,
     pub outcomes: outcomes::OutcomesUi,
     pub keep_depth: f64,
+    /// Topology: a lattice inside instead of removing material from outside.
+    pub lattice: lattice::LatticeUi,
+    /// Picture of the last cut through a lattice: its path, the study's age, the texture.
+    pub section: Option<(String, u64, Option<egui::TextureHandle>)>,
     /// Topology: also write a STEP solid.
     pub step: bool,
     pub conv_custom_h: bool,

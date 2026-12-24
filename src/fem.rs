@@ -2073,32 +2073,8 @@ pub fn structural_post_ex(model: &Model, mesh: &Mesh, u: &[f64], temps: Option<&
             }
             let eu = &units[mi];
             let h = mesh.elem_h_m(e);
-            let alpha: Vec<f64> = (0..9).map(|i| (0..24).map(|j| eu.r[i * 24 + j] * ue[j]).sum()).collect();
-            let ath = m.thermal_expansion * elem_dt(e);
-            let d = dmat(m.poisson_ratio);
             let e_pa = m.youngs_modulus_gpa * 1e9;
-            let mut sigs = [[0.0; 6]; 8];
-            for (corner, (bu, ba)) in cb.iter().enumerate() {
-                let mut eps = [0.0; 6];
-                for (c, col) in bu.iter().enumerate() {
-                    for r in 0..6 {
-                        eps[r] += col[r] * ue[c] / h;
-                    }
-                }
-                for (c, col) in ba.iter().enumerate() {
-                    for r in 0..6 {
-                        eps[r] += col[r] * alpha[c] / h;
-                    }
-                }
-                for r in 0..3 {
-                    eps[r] -= ath;
-                }
-                for r in 0..6 {
-                    for c in 0..6 {
-                        sigs[corner][r] += d[r][c] * eps[c] * e_pa * 1e-6;
-                    }
-                }
-            }
+            let sigs = corner_stress(eu, &cb, m, h, &ue, m.thermal_expansion * elem_dt(e));
             let mut fi = [0.0; 24];
             let ks = e_pa * h;
             let ts = e_pa * m.thermal_expansion * elem_dt(e) * h * h;
@@ -2179,6 +2155,62 @@ pub fn structural_post_ex(model: &Model, mesh: &Mesh, u: &[f64], temps: Option<&
     if let Some(cp) = couplings {
         crate::shell::post(mesh, &cp.shell, u, res);
     }
+}
+
+/// Corner stresses [MPa] of a cubic element of size `h` [m] with nodal movements `ue` [m].
+fn corner_stress(eu: &ElemUnit, cb: &[(Vec<[f64; 6]>, Vec<[f64; 6]>)], m: &crate::material::Material, h: f64, ue: &[f64], ath: f64) -> [[f64; 6]; 8] {
+    let alpha: Vec<f64> = (0..9).map(|i| (0..24).map(|j| eu.r[i * 24 + j] * ue[j]).sum()).collect();
+    let d = dmat(m.poisson_ratio);
+    let e_pa = m.youngs_modulus_gpa * 1e9;
+    let mut sigs = [[0.0; 6]; 8];
+    for (corner, (bu, ba)) in cb.iter().enumerate() {
+        let mut eps = [0.0; 6];
+        for (c, col) in bu.iter().enumerate() {
+            for r in 0..6 {
+                eps[r] += col[r] * ue[c] / h;
+            }
+        }
+        for (c, col) in ba.iter().enumerate() {
+            for r in 0..6 {
+                eps[r] += col[r] * alpha[c] / h;
+            }
+        }
+        for v in eps.iter_mut().take(3) {
+            *v -= ath;
+        }
+        for r in 0..6 {
+            for c in 0..6 {
+                sigs[corner][r] += d[r][c] * eps[c] * e_pa * 1e-6;
+            }
+        }
+    }
+    sigs
+}
+
+/// Corner stresses [MPa] of every element of a plain voxel mesh, from nodal movements [mm].
+pub fn corner_stresses(mesh: &Mesh, disp: &[V3], temps: Option<&[f64]>, tref: f64) -> Vec<[[f64; 6]; 8]> {
+    let mut units: Vec<(f64, ElemUnit)> = vec![];
+    let of: Vec<usize> = mesh
+        .materials
+        .iter()
+        .map(|m| {
+            units.iter().position(|u| u.0 == m.poisson_ratio).unwrap_or_else(|| {
+                units.push((m.poisson_ratio, hex_elastic_unit(m.poisson_ratio)));
+                units.len() - 1
+            })
+        })
+        .collect();
+    let cb = corner_bmats();
+    (0..mesh.elems.len())
+        .into_par_iter()
+        .map(|e| {
+            let (en, mi) = (&mesh.elems[e], mesh.elem_mat[e] as usize);
+            let ue: Vec<f64> = (0..24).map(|i| disp[en[i / 3] as usize][i % 3] * 1e-3).collect();
+            let dt = temps.map_or(0.0, |t| en.iter().map(|&n| t[n as usize]).sum::<f64>() / 8.0 - tref);
+            let m = &mesh.materials[mi];
+            corner_stress(&units[of[mi]].1, &cb, m, mesh.elem_h_m(e), &ue, m.thermal_expansion * dt)
+        })
+        .collect()
 }
 
 /// Corner stresses [MPa] and internal forces [N] of a boundary-fitted element.

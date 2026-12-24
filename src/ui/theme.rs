@@ -644,7 +644,7 @@ pub fn logo(ui: &mut egui::Ui, size: f32) {
     ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
-fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
+pub(super) fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().ok()?;

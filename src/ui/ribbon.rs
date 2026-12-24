@@ -1023,11 +1023,15 @@ impl SimApp {
                         ui.label(RichText::new("Finds the lightest shape that meets the limits below, and checks them on the finished shape.").color(p.weak));
                     } else {
                         ui.label(RichText::new("Keeps the best layout of material for your supports and loads. Regions under loads and supports stay solid.").color(p.weak));
-                        ui.horizontal(|ui| {
-                            ui.label("Keep");
-                            ui.add(egui::Slider::new(&mut self.opt.vf, 0.1..=0.8).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
-                            ui.label("of the material");
-                        });
+                        if self.opt.lattice.on && !outcomes {
+                            self.opt.lattice.weight_ui(ui);
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.label("Keep");
+                                ui.add(egui::Slider::new(&mut self.opt.vf, 0.1..=0.8).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                                ui.label("of the material");
+                            });
+                        }
                     }
                     ui.horizontal(|ui| {
                         ui.label("Iterations");
@@ -1175,12 +1179,16 @@ impl SimApp {
                     let (ls, suffix) = (self.units.len_scale(), self.units.len_suffix());
                     card(ui, &p, |ui| {
                         ui.label(RichText::new("Manufacturing").strong());
+                        self.opt.making.lattice = self.opt.lattice.on;
                         if self.opt.making.ui(ui, &p, 0, ls, suffix) && self.opt.iters == 40 {
                             self.opt.iters = 80;
                         }
                     });
+                    let selected = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).selection.clone();
+                    card(ui, &p, |ui| self.opt.lattice.ui(ui, &p, &selected, (ls, suffix)));
                     self.opt.making.json()
                 };
+                let latticed = self.opt.lattice.on && !outcomes;
                 let limits = {
                     let mut l = json!({});
                     let mut put = |on: bool, k: &str, v: Value| {
@@ -1218,8 +1226,13 @@ impl SimApp {
                         if !limits.as_object().is_none_or(|l| l.is_empty()) {
                             args["limits"] = limits.clone();
                         }
-                    } else {
+                    } else if !latticed {
                         args["volume_fraction"] = json!(self.opt.vf);
+                    } else if let Some(w) = self.opt.lattice.weight {
+                        args["volume_fraction"] = json!(w);
+                    }
+                    if latticed {
+                        args["lattice"] = self.opt.lattice.json();
                     }
                     if making.as_object().is_some_and(|m| !m.is_empty()) {
                         args["manufacturing"] = making;
@@ -1238,10 +1251,10 @@ impl SimApp {
                 if !ready {
                     ui.label(RichText::new("Set at least one limit.").small().color(p.warn));
                 }
-                ui.checkbox(&mut self.opt.step, "Also write a CAD solid (STEP)").on_hover_text("A solid for FreeCAD and other CAD programs, next to the STL. Original flat faces and whole holes stay exact; extruded and sheet shapes get outlines of lines and arcs. The file is read back and solved again.");
+                ui.add_enabled(!latticed, egui::Checkbox::new(&mut self.opt.step, "Also write a CAD solid (STEP)")).on_disabled_hover_text("A lattice has too many surfaces for a STEP file.").on_hover_text("A solid for FreeCAD and other CAD programs, next to the STL. Original flat faces and whole holes stay exact; extruded and sheet shapes get outlines of lines and arcs. The file is read back and solved again.");
                 if ui.add_enabled(!busy && ready, primary(&p, "Run topology")).clicked() {
                     let mut args = args;
-                    if self.opt.step {
+                    if self.opt.step && !latticed {
                         args["step"] = json!(true);
                     }
                     self.start_job("topology_optimize", args);

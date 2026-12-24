@@ -274,6 +274,9 @@ pub fn build_html(inp: &ReportInput) -> Result<String> {
     if let Some(st) = inp.study {
         let _ = write!(h, "<h2>Study — {}</h2><p>{}</p>", esc(&st.kind.replace('_', " ")), esc(&st.message));
         if st.kind == "topology" {
+            if let Some(png) = st.section_path.as_ref().filter(|p| p.ends_with(".section.png")).and_then(|p| std::fs::read(p).ok()) {
+                h += &png_tag(&png, "Cut through the lattice. Dark: solid. Blue: lattice walls, darker where denser");
+            }
             let comp: Vec<(f64, f64)> = st.history.iter().map(|(i, c, _)| (*i as f64, *c)).collect();
             h += &svg_chart(&comp, "iteration", if st.history_label.is_empty() { "Compliance [J]" } else { &st.history_label }, true);
             if !st.limits.is_empty() {
