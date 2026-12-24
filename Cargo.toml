@@ -30,6 +30,7 @@ monstertruck-io = { version = "0.4.3", default-features = false, features = ["st
 monstertruck-meshing = { version = "0.4.3", default-features = false, features = ["tessellation"] }
 monstertruck-topology = "0.4.3"
 step-p21 = "0.1"
+spade = "2.15.1"
 
 [dev-dependencies]
 monstertruck-modeling = "0.4.3"

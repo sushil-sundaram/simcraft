@@ -29,6 +29,7 @@ pub mod material;
 pub mod mcp;
 pub mod mesh;
 pub mod mma;
+pub mod motor;
 pub mod multigrid;
 pub mod model;
 pub mod octree;
