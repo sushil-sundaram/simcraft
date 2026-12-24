@@ -416,7 +416,7 @@ pub fn read_density(folder: &Path, o: &Outcome) -> Result<Vec<f64>> {
     if b.len() % 8 != 0 {
         bail!("{} is damaged", p.display());
     }
-    Ok(b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect())
+    Ok(b.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect())
 }
 
 /// The shape of a stored outcome on its model: the model in its material, the mesh and what to show.
@@ -490,7 +490,8 @@ fn why(l: &LimitCheck) -> String {
 pub fn run(model: &Model, h: f64, plan: &Plan, prog: fem::Prog, show: &dyn Fn(Study)) -> Result<Study> {
     let folder = Path::new(&plan.terms.folder);
     std::fs::create_dir_all(folder).with_context(|| format!("cannot create {}", folder.display()))?;
-    let old = if plan.resume { read_folder(folder).map_or(vec![], |x| x.1) } else { vec![] };
+    let before = read_folder(folder).map_or(vec![], |x| x.1);
+    let old: &[Outcome] = if plan.resume { &before } else { &[] };
     let t0 = std::time::Instant::now();
     let n = plan.runs.len();
     let mut rows: Vec<Outcome> = vec![];
@@ -514,7 +515,7 @@ pub fn run(model: &Model, h: f64, plan: &Plan, prog: fem::Prog, show: &dyn Fn(St
                 Some(o) => Outcome { reused: true, ..o.clone() },
                 None => {
                     // an older shape of this name must not be taken for the new one if this run fails
-                    if old.iter().any(|o| o.name == r.name) {
+                    if before.iter().any(|o| o.name == r.name) {
                         for x in ["stl", "step", "density"] {
                             let _ = std::fs::remove_file(folder.join(format!("{}.{x}", r.file)));
                         }

@@ -288,3 +288,15 @@ fn cut_faces_close_the_surface() {
         .sum();
     assert!((v - part.elems.len() as f64 * 64.0).abs() < 1e-6 * v, "{v}");
 }
+
+/// Files of an earlier shape must not stand beside a new one of the same name.
+#[test]
+fn a_new_shape_takes_its_old_files_away() {
+    let d = tempfile::tempdir().unwrap();
+    let c = block();
+    let a = with(base(d.path()), json!({"mixes": [printed()]}));
+    call(&c, "explore_outcomes", with(a.clone(), json!({"step": true})));
+    assert!(d.path().join("petg.step").is_file());
+    call(&c, "explore_outcomes", with(a, json!({"volume_fraction": 0.7, "resume": false})));
+    assert!(d.path().join("petg.stl").is_file() && !d.path().join("petg.step").exists());
+}
