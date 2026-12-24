@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+/// Targets that belong to the motor section.
+const MOTOR: &str = "motor.";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Parameter {
     pub target: String,
@@ -43,6 +46,7 @@ impl Parameter {
                 let v = k * r;
                 (v * 1e9).round() / 1e9
             }
+            None if self.target.trim().strip_prefix(MOTOR).is_some_and(|f| crate::motor::spec::COUNTS.contains(&f)) => x.round().clamp(self.min.ceil(), self.max.floor()),
             // a CAD file with 5.199560035803942 in it helps nobody
             None if self.target.trim().starts_with(crate::cad::PREFIX) => {
                 let r = 10f64.powi(4 - (self.max - self.min).log10().floor() as i32);
@@ -200,6 +204,14 @@ fn load_fields(l: &Load) -> Vec<String> {
 /// Every numeric target in the model, with its current value.
 pub fn list_targets(model: &Model) -> Vec<(String, f64)> {
     let mut out: Vec<(String, f64)> = model.cad.iter().flat_map(|c| &c.values).map(|(k, v)| (format!("{}{k}", crate::cad::PREFIX), *v)).collect();
+    if model.motor.is_some() {
+        for f in crate::motor::spec::NUMERIC {
+            let t = format!("{MOTOR}{f}");
+            if let Ok(v) = get_value(model, &t) {
+                out.push((t, v));
+            }
+        }
+    }
     for b in &model.bodies {
         for f in shape_fields(&b.shape) {
             let t = format!("{}.{f}", b.name);
@@ -229,6 +241,12 @@ fn path_of(model: &Model, target: &str) -> Result<Vec<Value>> {
             bail!("the linked part has no parameter '{k}'; it has: {}", link.values.keys().cloned().collect::<Vec<_>>().join(", "));
         }
         return Ok(vec![json!("cad"), json!("values"), json!(k)]);
+    }
+    if let (Some(f), Some(_)) = (t.strip_prefix(MOTOR), &model.motor) {
+        if !crate::motor::spec::NUMERIC.contains(&f) {
+            bail!("the motor has no numeric field '{f}'; it has: {}", crate::motor::spec::NUMERIC.join(", "));
+        }
+        return Ok(vec![json!("motor"), json!(f)]);
     }
     let comp = |s: &str| -> Option<usize> {
         match s {
@@ -348,6 +366,9 @@ pub fn suggested_responses(model: &Model) -> Vec<String> {
     use crate::model::AnalysisType::*;
     let mut r = vec!["mass".to_string(), "volume".into()];
     let k = model.analysis.kind;
+    if k == Motor {
+        r.pop(); // a section has no volume
+    }
     let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     r.extend(match k {
         StaticStructural | TransientStructural | NonlinearStructural | ThermalStress => f(&["max:von_mises", "min:safety_factor", "max:total_deformation", "min:deformation_z", "max:max_principal", "max:hoop_stress", "min:radial_stress", "max:axial_stress"]),
@@ -366,6 +387,7 @@ pub fn suggested_responses(model: &Model) -> Vec<String> {
         BroadbandEm => f(&["quantity:Minimum |S11|", "quantity:Worst emission margin", "max:electric_field"]),
         MicrowaveHeating => f(&["max:temperature", "min:temperature", "quantity:Absorbed power", "quantity:Temperature spread"]),
         ConjugateHeatTransfer => f(&["max:temperature", "quantity:Heat carried away by the flow", "max:velocity", "quantity:Inlet pressure"]),
+        Motor => f(&["quantity:Average torque", "quantity:Cogging torque", "quantity:Torque ripple", "quantity:Torque constant", "quantity:Copper loss", "quantity:Efficiency", "quantity:Back-EMF, first harmonic"]),
         Fluid => f(&["quantity:Force on solids X (drag)", "max:velocity", "max:fluid_pressure"]),
     });
     for l in model.loads.iter().filter(|l| l.load.is_support()) {
@@ -443,6 +465,12 @@ fn cad_size(model: &Model, meshed: f64) -> Option<(f64, f64)> {
 }
 
 fn evaluate_detail_with(model: &Model, responses: &[String], cancel: &AtomicBool) -> Result<(usize, usize, Vec<Option<f64>>)> {
+    if model.analysis.kind == crate::model::AnalysisType::Motor {
+        let spec = model.motor.as_ref().ok_or_else(|| anyhow!("no motor yet; describe it with set_motor"))?;
+        let r = crate::motor::run::run(spec, &model.materials(), fem::Progress::cancel_only(cancel))?;
+        let (sum, mass) = (r.summary(), r.get("Active mass").unwrap_or(f64::NAN));
+        return Ok((r.mesh.tris.len(), r.mesh.nodes.len(), responses.iter().map(|k| if k.trim() == "volume" { None } else { response(&sum, mass, 0.0, k).ok() }).collect()));
+    }
     let h = model.element_size.unwrap_or_else(|| mesh::auto_size(&model.bodies, model.mesh_with_enclosure()));
     let m = mesh::build_for_cancellable(model, h, mesh::max_cells_for(model), cancel)?;
     let res = fem::solve(model, &m, fem::Progress::cancel_only(cancel))?;
@@ -465,6 +493,9 @@ fn validate(model: &Model, params: &[Parameter]) -> Result<()> {
         if !(p.max > p.min) {
             bail!("parameter '{}': max must be greater than min", p.target);
         }
+        if p.target.trim().strip_prefix(MOTOR).is_some_and(|f| crate::motor::spec::COUNTS.contains(&f)) && p.min.ceil() > p.max.floor() {
+            bail!("parameter '{}' is a whole number; none lies between {} and {}", p.target, p.min, p.max);
+        }
         if p.target.eq_ignore_ascii_case("element_size") && p.min <= 0.0 {
             bail!("element_size must be positive");
         }
@@ -484,7 +515,7 @@ pub type StudyProg<'a> = fem::Progress<'a>;
 
 /// Geometry is meshed with cubes, so dimensions effectively change in whole-element steps.
 fn snap_note(model: &Model, params: &[Parameter]) -> String {
-    let geometric = params.iter().any(|p| !p.target.starts_with("load") && !p.target.eq_ignore_ascii_case("element_size"));
+    let geometric = model.analysis.kind != crate::model::AnalysisType::Motor && params.iter().any(|p| !p.target.starts_with("load") && !p.target.eq_ignore_ascii_case("element_size"));
     if !geometric || model.mesh_fitted() {
         return String::new();
     }
@@ -1063,6 +1094,9 @@ pub fn richardson_extrapolate(hs: [f64; 3], fs: [f64; 3], target_err_pct: f64, r
 
 /// Solve at `h`, `h / 1.4` and `h / 2.0`, Richardson-extrapolate responses and estimate accuracy.
 pub fn mesh_convergence(model: &Model, responses: Vec<String>, base_h: Option<f64>, target_error_pct: f64, prog: StudyProg) -> Result<Study> {
+    if model.analysis.kind == crate::model::AnalysisType::Motor {
+        bail!("mesh_convergence works on 3D models; for a motor, solve again with mesh_quality fine and compare");
+    }
     if let Some(h) = base_h
         && (!h.is_finite() || h <= 0.0) {
             bail!("base_element_size_mm must be finite and positive");

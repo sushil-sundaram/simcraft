@@ -172,7 +172,8 @@ fn html_reports_escape_quotes_and_scripts() {
     let html = simcraft::report::build_html(&simcraft::report::ReportInput {
         title: "<script>alert('xss')</script>\"".into(),
         model: &model,
-        mesh: &mesh,
+        mesh: Some(&mesh),
+        motor: None,
         results: None,
         display: &disp,
         study: None,

@@ -32,6 +32,8 @@ pub struct Session {
     pub geom_rev: u64,
     pub results: Option<Arc<Results>>,
     pub results_stale: bool,
+    /// Last solved motor section; it does not touch the 3D results.
+    pub motor: Option<Arc<crate::motor::MotorResult>>,
     /// Bumped on every change; the GUI uses it to refresh.
     pub revision: u64,
     pub display: Display,
@@ -59,6 +61,7 @@ impl Default for Session {
             geom_rev: 0,
             results: None,
             results_stale: false,
+            motor: None,
             revision: 1,
             display: Display::default(),
             view_request: None,
@@ -104,6 +107,12 @@ impl Session {
         }
         self.revision += 1;
         self.bump_model_rev();
+    }
+    pub fn motor_stale(&self) -> bool {
+        self.motor.as_ref().is_some_and(|r| r.stale(self.model.motor.as_ref(), &self.model.materials()))
+    }
+    fn is_motor(&self) -> bool {
+        self.model.analysis.kind == AnalysisType::Motor
     }
     pub fn mesh_key(&self) -> (u64, bool, bool, u64) {
         (self.geom_rev, self.model.mesh_with_enclosure(), self.model.mesh_fitted(), self.element_size().to_bits())
@@ -329,6 +338,8 @@ impl Session {
             "loads": loads,
             "mesh": mesh,
             "results": if self.results.is_some() { if self.results_stale { "available (stale: setup changed since solve)" } else { "available" } } else { "none" },
+            "motor": self.model.motor,
+            "motor_results": match (&self.motor, self.motor_stale()) { (None, _) => "none", (_, true) => "available (stale: the motor changed since the solve)", _ => "available" },
             "display": self.display,
             "gui_selection": self.selection,
             "project_path": self.project_path,
@@ -398,6 +409,7 @@ impl Session {
             }
         self.plan = v.get("plan").and_then(|p| serde_json::from_value(p.clone()).ok());
         self.mesh = None;
+        self.motor = None;
         self.touch_geometry();
         self.project_path = Some(resolved.to_string_lossy().to_string());
         self.view_request = Some("fit".into());
@@ -942,12 +954,15 @@ fn field_arg(a: &Value) -> Result<Option<Field>> {
     }
 }
 
+/// Tools that read the 3D mesh and its results.
+const THREE_D_TOOLS: [&str; 4] = ["probe", "plot_path", "export_vtk", "fatigue_life"];
+
 fn tool_may_mutate(tool: &str) -> bool {
     matches!(
         tool,
         "new_model" | "add_box" | "add_cylinder" | "add_sphere" | "add_plate" | "add_cylinder_shell" | "import_stl" | "import_step" | "import_kicad" | "link_cad" | "unlink_cad"
             | "add_enclosure" | "remove_body" | "define_material" | "set_material"
-            | "set_analysis" | "set_mesh" | "edit_body" | "edit_load" | "transform_body"
+            | "set_analysis" | "set_motor" | "set_mesh" | "edit_body" | "edit_load" | "transform_body"
             | "remove_load" | "clear_loads" | "apply_design" | "open_project"
             | "add_fixed_support" | "add_displacement" | "add_force" | "add_pressure"
             | "add_gravity" | "add_temperature" | "add_heat_flux" | "add_convection"
@@ -1068,6 +1083,9 @@ impl Core {
         if self.is_busy() && !matches!(tool, "get_model" | "get_help" | "get_results" | "list_faces" | "list_materials" | "list_tools" | "render_image" | "probe" | "plot_path" | "get_status" | "set_display" | "get_selection" | "get_plan" | "set_plan_step" | "get_study" | "list_parameter_targets" | "preflight") {
             bail!("a solve is running; wait for it to finish (use get_status)");
         }
+        if THREE_D_TOOLS.contains(&tool) && self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_motor() {
+            bail!("{tool} works on 3D results; the analysis is a 2D motor section. Use get_results, render_image or make_report, or choose a 3D analysis with set_analysis");
+        }
         if CASE_TOOLS.contains(&tool)
             && let Some(case) = case_arg(a)?
         {
@@ -1100,7 +1118,7 @@ impl Core {
             "new_model" => {
                 let rev = s.revision;
                 let next = s.next_model_rev;
-                let empty = s.model_rev == 0 && s.model.bodies.is_empty() && s.model.loads.is_empty() && s.model.contacts.is_empty() && s.model.custom_materials.is_empty() && s.model.element_size.is_none();
+                let empty = s.model_rev == 0 && s.model.bodies.is_empty() && s.model.loads.is_empty() && s.model.contacts.is_empty() && s.model.custom_materials.is_empty() && s.model.motor.is_none() && s.model.element_size.is_none();
                 // the theme and edge display are user preferences, not part of the model
                 let (dark, show_mesh) = (s.display.dark, s.display.show_mesh);
                 let plan = s.plan.take();
@@ -1314,6 +1332,16 @@ impl Core {
                 }
                 if let Some(t) = table("specific_heat_table")? {
                     m.specific_heat_table = t;
+                }
+                if let Some(v) = a.get("bh_curve") {
+                    m.bh_curve = serde_json::from_value(v.clone()).map_err(|_| anyhow!("bh_curve must be [[H in A/m, B in T], …]"))?;
+                    crate::motor::steel::Steel::new(&m, 1.0)?;
+                }
+                if let Some(v) = a.get("iron_loss") {
+                    m.iron_loss = serde_json::from_value(v.clone()).map_err(|e| anyhow!("iron_loss must be {{k_h, beta, k_e}}: {e}"))?;
+                    if m.iron_loss.is_some_and(|l| !(l.k_h >= 0.0 && l.k_e >= 0.0 && l.beta >= 0.5 && l.beta <= 4.0)) {
+                        bail!("iron_loss: k_h and k_e must not be negative and beta must be from 0.5 to 4");
+                    }
                 }
                 // rubber-like (hyperelastic) behaviour: constants, or a fit to test data
                 let mut fit_note = None;
@@ -1550,6 +1578,25 @@ impl Core {
                     note = " It needs an enclosure (air/fluid box): call add_enclosure.".into();
                 }
                 Ok(Output::json(json!({"analysis": l, "settings": s.model.analysis, "note": note})))
+            }
+            "set_motor" => {
+                let mut v = serde_json::to_value(s.model.motor.clone().unwrap_or_default())?;
+                for (k, x) in a.as_object().ok_or_else(|| anyhow!("set_motor needs named values"))? {
+                    if !x.is_null() {
+                        v[k] = x.clone();
+                    }
+                }
+                let m: crate::motor::MotorSpec = serde_json::from_value(v).map_err(|e| anyhow!("set_motor: {e}"))?;
+                m.check()?;
+                let steel = s.resolve_material(&m.steel)?;
+                crate::motor::steel::Steel::new(&steel, m.stacking_factor)?;
+                let m = crate::motor::MotorSpec { steel: steel.name, ..m };
+                let w = m.winding()?;
+                s.model.motor = Some(m.clone());
+                s.model.analysis.kind = AnalysisType::Motor;
+                s.touch_setup();
+                s.log(format!("Motor: {} slots, {} poles", m.slots, m.poles));
+                Ok(Output::json(json!({"motor": m, "winding_factor": crate::results::float(w.factor), "coils_per_phase": w.coils_per_phase, "slot_area_mm2": crate::results::float(m.coil_space()?), "next": "solve, then get_results and render_image"})))
             }
             "list_faces" => {
                 let m = s.ensure_mesh()?;
@@ -2259,6 +2306,13 @@ impl Core {
                 }
                 Ok(Output::json(out))
             }
+            "get_results" if s.is_motor() => {
+                let mut v = s.motor.as_ref().ok_or_else(|| anyhow!("no results yet; run solve"))?.summary();
+                if s.motor_stale() {
+                    v["stale"] = json!("the motor changed after this solve; run solve again");
+                }
+                Ok(Output::json(v))
+            }
             "get_results" => {
                 let r = s.results.clone().ok_or_else(|| anyhow!("no results yet; run solve"))?;
                 let m = s.mesh.clone().unwrap();
@@ -2364,6 +2418,33 @@ impl Core {
                 }
                 s.revision += 1;
                 Ok(Output::json(json!({"display": s.display})))
+            }
+            "render_image" if s.is_motor() => {
+                if let Some(f) = field_arg(a)?.filter(|f| *f != Field::MagneticFluxDensity) {
+                    bail!("a motor section shows magnetic_flux_density only, not {}", f.key());
+                }
+                let spec = s.model.motor.clone().ok_or_else(|| anyhow!("no motor yet; describe it with set_motor"))?;
+                let w = opt_num(a, "width").unwrap_or(900.0).clamp(200.0, 2000.0) as usize;
+                let h = opt_num(a, "height").unwrap_or(620.0).clamp(150.0, 2000.0) as usize;
+                let want = a.get("show_results").and_then(|v| v.as_bool()).unwrap_or(true);
+                let dark = s.display.dark;
+                let (picture, text) = match s.motor.as_ref().filter(|_| want) {
+                    Some(r) => {
+                        let n = r.fields.len();
+                        let k = opt_num(a, "position").map_or(1, |p| p as usize);
+                        if !(1..=n).contains(&k) {
+                            bail!("position must be from 1 to {n}");
+                        }
+                        let p = crate::motor::picture::draw(&r.spec, &r.mesh, Some((r, k - 1)), w, h, dark);
+                        let mut t = format!("Magnetic flux density [T] with flux lines; rotor position {k} of {n} ({:.1} electrical degrees); legend 0 to {:.1} T", 180.0 * (k - 1) as f64 / n as f64, p.top.unwrap_or(0.0));
+                        if s.motor_stale() {
+                            t += " (results are stale)";
+                        }
+                        (p, t)
+                    }
+                    None => (crate::motor::picture::draw(&spec, &crate::motor::mesh::build(&spec)?, None, w, h, dark), "Motor section: grey steel, red and blue magnets, coils coloured by phase".to_string()),
+                };
+                Ok(Output { text, image_png: Some(picture.png(dark)?) })
             }
             "render_image" => {
                 let mesh = s.ensure_mesh()?;
@@ -2476,7 +2557,8 @@ impl Core {
                     "note": "responses: mass, volume, max:<field>, min:<field>, frequency:N, load_multiplier:N, reaction:<load id>[:x|y|z], quantity:<name>"})))
             }
             "make_report" => {
-                let mesh = s.ensure_mesh()?;
+                let motor = s.is_motor();
+                let mesh = if motor { None } else { Some(s.ensure_mesh()?) };
                 let checks: Vec<crate::study::Constraint> = serde_json::from_value(a.get("checks").cloned().unwrap_or(json!([]))).map_err(|e| anyhow!("bad 'checks': {e}"))?;
                 let title = opt_str(a, "title").map(String::from).unwrap_or_else(|| {
                     let name = s.project_path.as_deref().and_then(|p| std::path::Path::new(p).file_stem()).map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "SimCraft".into());
@@ -2485,14 +2567,15 @@ impl Core {
                 let html = crate::report::build_html(&crate::report::ReportInput {
                     title,
                     model: &s.model,
-                    mesh: &mesh,
+                    mesh: mesh.as_deref(),
+                    motor: s.motor.as_deref(),
                     results: s.results.as_deref(),
                     display: &s.display,
                     study: s.study.as_ref(),
                     plan: s.plan.as_ref(),
                     checks,
                     project: s.project_path.clone(),
-                    stale: s.results_stale,
+                    stale: if motor { s.motor_stale() } else { s.results_stale },
                 })?;
                 let path = match opt_str(a, "path") {
                     Some(p) => resolve_io_path(p, ws_ref, true, &["html", "htm"])?.to_string_lossy().to_string(),
@@ -2679,6 +2762,9 @@ impl Core {
             self.changed();
         };
         let prog = fem::Progress::new(&self.cancel, &cb);
+        if tool == "topology_optimize" && self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_motor() {
+            bail!("topology_optimize works on 3D models; the analysis is a 2D motor section. Choose a structural analysis with set_analysis first");
+        }
         let mut plain_rev = 0;
         let (model, mesh, project) = if tool == "topology_optimize" {
             let (m, mesh, rev) = self.prepare_mesh(true, &cb)?;
@@ -3219,6 +3305,20 @@ impl Core {
             drop(p);
             self.changed();
         };
+        {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if s.is_motor() {
+                let (spec, materials) = (s.model.motor.clone().ok_or_else(|| anyhow!("no motor yet; describe it with set_motor"))?, s.model.materials());
+                drop(s);
+                let r = crate::motor::run::run(&spec, &materials, fem::Progress::new(&self.cancel, &cb))?;
+                let summary = r.summary();
+                let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.log(format!("Solved in {:.2} s — {} elements, {} rotor positions", r.seconds, r.mesh.tris.len(), r.mesh.steps));
+                s.motor = Some(Arc::new(r));
+                s.revision += 1;
+                return Ok(Output::json(summary));
+            }
+        }
         let (model, mut mesh, rev) = self.prepare_mesh(false, &cb)?;
         // the ZZ estimator is linear (small strain): not for large-deflection results
         let linear = !(model.analysis.kind == AnalysisType::StaticStructural && model.analysis.large_deflection);
@@ -3279,6 +3379,27 @@ fn load_out(id: u32) -> Output {
 
 // ---------- tool catalogue (MCP schemas) ----------
 
+/// Arguments of set_motor, with their defaults in the text.
+fn motor_props() -> Value {
+    let about = [
+        ("rotor", "inner or outer"), ("slots", "number of slots"), ("poles", "number of magnet poles (even)"), ("length", "length of the iron stack"), ("stacking_factor", "share of the stator stack that is steel"),
+        ("bore_diameter", "stator surface at the air gap"), ("air_gap", "clearance between stator and magnets"), ("magnet_thickness", "radial thickness"), ("magnet_arc", "share of a pole covered by its magnet, up to 1"),
+        ("magnetization", "parallel or radial"), ("remanence", "at 20 °C, T"), ("recoil_permeability", "relative"), ("magnet_temperature", "°C"), ("remanence_temp_coeff", "%/K"),
+        ("stator_yoke_diameter", "stator iron's edge away from the gap (outer diameter for an inner rotor)"), ("rotor_yoke_diameter", "rotor iron's edge away from the gap (shaft diameter for an inner rotor)"),
+        ("yoke_thickness", "stator iron behind the slots"), ("tooth_width", "width of a tooth"), ("slot_opening", "gap between tooth tips"), ("tip_height", "height of the tooth tip at the opening"), ("tip_angle", "slope of the tip's back, degrees"),
+        ("steel", "material with a bh_curve"), ("turns_per_coil", "turns"), ("coil_span", "slots a coil spans; 1 = around one tooth"), ("layers", "coil sides per slot, 1 or 2"), ("parallel_paths", "parallel wire paths per phase"),
+        ("slot_fill", "share of the coil space that is copper"), ("winding_temperature", "°C"), ("current", "peak current per phase, A"), ("advance_angle", "current ahead of the back-EMF, electrical degrees"), ("speed_rpm", "speed"),
+        ("steps", "rotor positions per half electrical turn"), ("mesh_quality", "coarse, normal or fine"),
+    ];
+    let d = serde_json::to_value(crate::motor::MotorSpec::default()).unwrap_or_default();
+    let mut out = serde_json::Map::new();
+    for (k, text) in about {
+        let kind = if d[k].is_string() { "string" } else if crate::motor::spec::COUNTS.contains(&k) { "integer" } else { "number" };
+        out.insert(k.into(), json!({"type": kind, "description": format!("{text} (default {})", d[k].as_str().map_or(d[k].to_string(), String::from))}));
+    }
+    Value::Object(out)
+}
+
 pub fn tool_defs() -> Vec<Value> {
     let v3s = |d: &str| json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": d});
     let faces = json!({"type": "array", "items": {"type": "string"}, "description": "Face names from list_faces (e.g. \"Plate.zmin\", \"Hole.side\"), a body name for all its faces, bbox.xmin..bbox.zmax for the extreme planar faces, or \"all\"."});
@@ -3317,7 +3438,7 @@ pub fn tool_defs() -> Vec<Value> {
         t("redo", "Redo the last undone change.", json!({}), &[]),
         t("remove_body", "Delete a body by name.", json!({"name": {"type": "string"}}), &["name"]),
         t("list_materials", "List the engineering materials library with properties.", json!({}), &[]),
-        t("define_material", "Create or overwrite a custom material. Unspecified properties come from 'based_on' (default Structural Steel).", json!({"name": {"type": "string"}, "based_on": {"type": "string"}, "fatigue_strength_coefficient_mpa": {"type": "number", "description": "Basquin σf' (0 = estimate)"}, "fatigue_exponent": {"type": "number", "description": "Basquin b, negative (e.g. -0.09)"}, "endurance_limit_mpa": {"type": "number"}, "relative_permittivity": {"type": "number", "description": "εr"}, "electrical_conductivity": {"type": "number", "description": "S/m"}, "relative_permeability": {"type": "number", "description": "μr"}, "loss_tangent": {"type": "number", "description": "dielectric tan δ at the RF frequency (full-wave EM)"}, "youngs_modulus_gpa": {"type": "number"}, "poisson_ratio": {"type": "number"}, "density": {"type": "number", "description": "kg/m³"}, "yield_strength_mpa": {"type": "number"}, "ultimate_strength_mpa": {"type": "number"}, "thermal_conductivity": {"type": "number", "description": "W/(m·K)"}, "thermal_expansion": {"type": "number", "description": "1/K"}, "specific_heat": {"type": "number"}, "conductivity_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "k vs T: [[°C, W/(m·K)], …] (linear between points)"}, "specific_heat_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "c vs T: [[°C, J/(kg·K)], …]"}, "hyperelastic_model": {"type": "string", "enum": ["neo_hookean", "mooney_rivlin", "yeoh", "none"], "description": "Rubber / silicone strain-energy model for large-deflection analyses (none = remove). Give constants c10_mpa… or test data to fit; poisson_ratio sets the compressibility (0.49 typical for rubber); E is set to the initial modulus for linear analyses"}, "c10_mpa": {"type": "number"}, "c01_mpa": {"type": "number", "description": "Mooney–Rivlin C01"}, "c20_mpa": {"type": "number", "description": "Yeoh C20"}, "c30_mpa": {"type": "number", "description": "Yeoh C30"}, "uniaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Uniaxial tension/compression test: [[stretch λ = L/L0, nominal stress MPa], …]; fits hyperelastic_model (default yeoh) by least squares"}, "biaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Equibiaxial test: [[stretch, nominal stress MPa], …] (fitted together with uniaxial_data)"}}), &["name"]),
+        t("define_material", "Create or overwrite a custom material. Unspecified properties come from 'based_on' (default Structural Steel).", json!({"name": {"type": "string"}, "bh_curve": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Magnetisation curve [[H A/m, B T], …], both rising (motor analysis)"}, "iron_loss": {"type": "object", "description": "Loss of the steel sheet in W/kg = k_h·f·B^beta + k_e·(f·B)²: {k_h, beta, k_e}"}, "based_on": {"type": "string"}, "fatigue_strength_coefficient_mpa": {"type": "number", "description": "Basquin σf' (0 = estimate)"}, "fatigue_exponent": {"type": "number", "description": "Basquin b, negative (e.g. -0.09)"}, "endurance_limit_mpa": {"type": "number"}, "relative_permittivity": {"type": "number", "description": "εr"}, "electrical_conductivity": {"type": "number", "description": "S/m"}, "relative_permeability": {"type": "number", "description": "μr"}, "loss_tangent": {"type": "number", "description": "dielectric tan δ at the RF frequency (full-wave EM)"}, "youngs_modulus_gpa": {"type": "number"}, "poisson_ratio": {"type": "number"}, "density": {"type": "number", "description": "kg/m³"}, "yield_strength_mpa": {"type": "number"}, "ultimate_strength_mpa": {"type": "number"}, "thermal_conductivity": {"type": "number", "description": "W/(m·K)"}, "thermal_expansion": {"type": "number", "description": "1/K"}, "specific_heat": {"type": "number"}, "conductivity_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "k vs T: [[°C, W/(m·K)], …] (linear between points)"}, "specific_heat_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "c vs T: [[°C, J/(kg·K)], …]"}, "hyperelastic_model": {"type": "string", "enum": ["neo_hookean", "mooney_rivlin", "yeoh", "none"], "description": "Rubber / silicone strain-energy model for large-deflection analyses (none = remove). Give constants c10_mpa… or test data to fit; poisson_ratio sets the compressibility (0.49 typical for rubber); E is set to the initial modulus for linear analyses"}, "c10_mpa": {"type": "number"}, "c01_mpa": {"type": "number", "description": "Mooney–Rivlin C01"}, "c20_mpa": {"type": "number", "description": "Yeoh C20"}, "c30_mpa": {"type": "number", "description": "Yeoh C30"}, "uniaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Uniaxial tension/compression test: [[stretch λ = L/L0, nominal stress MPa], …]; fits hyperelastic_model (default yeoh) by least squares"}, "biaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Equibiaxial test: [[stretch, nominal stress MPa], …] (fitted together with uniaxial_data)"}}), &["name"]),
         t("set_material", "Assign a material to bodies (all bodies if 'bodies' omitted).", json!({"material": {"type": "string"}, "bodies": {"type": "array", "items": {"type": "string"}}}), &["material"]),
         t("set_analysis", "Choose the analysis system and its settings. Structural: static_structural, modal, linear_buckling, transient_structural, nonlinear_structural (plasticity), harmonic_response (forces/pressures are amplitudes), response_spectrum and random_vibration (base excitation; supports only, give 'table' and 'direction'). Follow with fatigue_life for S-N fatigue. Thermal: steady_thermal, transient_thermal, thermal_stress. Electromagnetic: electrostatic, current_flow, thermal_electric, magnetostatic (needs enclosure), eddy_current (AC coil at ac_frequency_hz: induced currents, skin effect and time-averaged losses in solid conductors, coil inductance and AC resistance per turn²; coil windings are stranded; needs enclosure) and induction_heating (eddy_current + transient heating of the conductors over end_time; add convection / radiation for cooling). Full-wave EM: full_wave_em (FDTD at one frequency: E field, absorbed power, SAR; needs an enclosure = the cavity or air box, and an RF port via add_port), broadband_em (one pulse over freq_min_ghz..freq_max_ghz: S-parameters, input impedance, VSWR and resonances at lumped ports via add_lumped_port; with em_boundary open also the radiated-emissions spectrum at 3 m / 10 m vs FCC / CISPR limits, optionally over a ground plane) and microwave_heating (full_wave_em + transient heating of the solids over end_time). Fluids: fluid (needs enclosure) and conjugate_heat_transfer (flow + temperature in fluid and solids: electronics cooling, heat sinks; add_heat_generation in the parts, add_inlet with temperature, add_gravity for natural convection/buoyancy).", json!({"type": {"type": "string", "enum": AnalysisType::all().iter().map(|a| a.key()).collect::<Vec<_>>()}, "modes": {"type": "integer", "description": "Number of modes for modal / buckling (default 6)"}, "reference_temperature": {"type": "number", "description": "Stress-free temperature °C (default 22)"}, "end_time": {"type": "number", "description": "Transient end time [s] (default 1)"}, "time_steps": {"type": "integer", "description": "Transient time steps (default 50)"}, "initial_temperature": {"type": "number", "description": "Transient thermal start temperature °C"}, "damping_ratio": {"type": "number", "description": "Transient structural damping ratio (default 0.02)"}, "load_steps": {"type": "integer", "description": "Nonlinear / large-deflection load steps (default 10; increments are cut back automatically when Newton does not converge)"}, "large_deflection": {"type": "boolean", "description": "static_structural: large deflection (geometric nonlinearity): large rotations and strains, rubber / silicone hyperelastic materials, follower pressure that turns with the surface (pneumatic soft actuators, seals, snap fits, thin flexures). Solved by Newton iterations over load_steps; the load slider shows each load level at true scale. Default false"}, "max_iterations": {"type": "integer", "description": "CFD pseudo-time iterations (default 3000)"}, "boundary_fit": {"type": "boolean", "description": "Structural, thermal, modal and vibration analyses: move surface nodes onto the true curved/off-grid surfaces for accurate peak stresses, heat flows and frequencies (default true; buckling, plasticity, EM, CFD and PCB models use plain voxels)"}, "turbulence": {"type": "string", "enum": ["laminar", "lvel", "sst"], "description": "CFD turbulence model: laminar (default), lvel (algebraic wall-distance model, good for electronics enclosures) or sst (k-ω SST two-equation model with wall functions: separated and external flows)"}, "flow_time": {"type": "string", "enum": ["steady", "transient"], "description": "CFD: steady (default) or transient — implicit time stepping over end_time in time_steps steps: instantaneous frames (scrub with the time slider), time-averaged velocity / pressure / temperature, force history and shedding frequency"}, "inner_iterations": {"type": "integer", "description": "Transient CFD: max SIMPLE iterations per time step (default 25)"}, "average_from": {"type": "number", "description": "Transient CFD: time averaging starts at this fraction of end_time (default 0.5)"}, "cfd_scheme": {"type": "string", "enum": ["auto", "simple", "projection"], "description": "CFD solution scheme: auto (default: implicit SIMPLE, switching to the time-averaging projection method for flows that do not settle), simple (SIMPLE only), projection (explicit pseudo-time projection)"}, "freq_min": {"type": "number", "description": "Harmonic sweep start [Hz] (default 0.5·f1)"}, "freq_max": {"type": "number", "description": "Harmonic sweep end [Hz] (default 1.5·highest mode used)"}, "freq_steps": {"type": "integer", "description": "Harmonic frequency points (default 300; resonances are refined automatically)"}, "table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "[[Hz, value], ...] — response spectrum: acceleration in g; random vibration: acceleration PSD in g²/Hz (log-log interpolated)"}, "direction": {"type": "string", "enum": ["x", "y", "z"], "description": "Base-excitation direction for response spectrum / random vibration"}, "combination": {"type": "string", "enum": ["srss", "cqc"], "description": "Response spectrum modal combination (default srss)"}, "frequency_ghz": {"type": "number", "description": "Full-wave EM / microwave heating excitation frequency in GHz (default 2.45)"}, "ac_frequency_hz": {"type": "number", "description": "Eddy current / induction heating coil frequency in Hz (default 10000; frequency_hz is accepted too for these analyses)"}, "em_boundary": {"type": "string", "enum": ["pec", "open"], "description": "Full-wave EM outer boundary: pec = the enclosure is a closed metal cavity (oven), open = absorbing (radiation, EMI)"}, "max_periods": {"type": "integer", "description": "Full-wave EM: max RF periods to reach steady state (default 400); broadband EM: max periods of the band centre for the pulse to ring down"}, "freq_min_ghz": {"type": "number", "description": "Broadband EM band start in GHz (alternative to freq_min in Hz; default 0.5 × frequency_ghz)"}, "freq_max_ghz": {"type": "number", "description": "Broadband EM band end in GHz (default 1.5 × frequency_ghz)"}, "ground_plane": {"type": "boolean", "description": "Broadband EM emissions: metal ground plane under the model with a 1–4 m receive-antenna height scan (test-site estimate); default false = free space"}, "eut_height_m": {"type": "number", "description": "Broadband EM emissions: height of the model's base above the ground plane in m (default 0.8, table-top)"}, "compute": {"type": "string", "enum": ["auto", "cpu", "gpu"], "description": "Where linear solves run: auto = CPU direct for small models, GPU for large iterative solves; cpu; gpu = always GPU (falls back to CPU if unavailable)"}}), &[]),
         t("list_faces", "Mesh the geometry if needed and list selectable faces with area, centroid and outward normal. Call this before adding supports or loads.", json!({}), &[]),
@@ -3373,11 +3494,12 @@ pub fn tool_defs() -> Vec<Value> {
             &[],
         ),
         t("solve", "Mesh (if needed) and solve the current analysis. Returns min/max of every result, reactions and modal frequencies.", json!({}), &[]),
+        t("set_motor", "Describe a round three-phase motor with surface magnets as a 2D section and switch to the motor analysis: torque, cogging, ripple, back-EMF, inductance, copper and iron loss with saturating steel. The first call starts from a 12-slot, 10-pole example; give only what differs. Lengths in mm. In studies every number is a parameter 'motor.<field>', with responses such as 'quantity:Average torque', 'quantity:Cogging torque', 'quantity:Copper loss', mass. For motors you design; for bought ones use the datasheet.", motor_props(), &[]),
         t("get_results", "Summary of the last solution: min/max with locations, reaction forces / heat flows, natural frequencies.", json!({}), &[]),
         t("probe", "Result values at the node nearest to a point (mm), including radial/hoop/axial stresses around the cylindrical axis.", json!({"point": v3s("[x,y,z] mm"), "mode": {"type": "integer", "description": "1-based mode number for modal"}, "cylindrical_origin": v3s("Origin on cylindrical axis mm (optional)"), "cylindrical_axis": {"description": "'x', 'y', 'z' or [dx,dy,dz] (optional)"}}), &["point"]),
         t("plot_path", "Sample any result field along a straight line segment from 'from' to 'to' [x,y,z] mm, returning sample points, min/max/mean and CSV (optionally written to csv_path).", json!({"from": v3s("Start [x,y,z] mm"), "to": v3s("End [x,y,z] mm"), "field": {"type": "string", "enum": Field::all().iter().map(|f| f.key()).collect::<Vec<_>>()}, "samples": {"type": "integer", "description": "2..=500 points (default 50)"}, "mode": {"type": "integer"}, "cylindrical_origin": v3s("Cylindrical origin mm (optional)"), "cylindrical_axis": {"description": "'x', 'y', 'z' or [dx,dy,dz] (optional)"}, "csv_path": {"type": "string", "description": "optional .csv output file path"}}), &["from", "to"]),
         t("set_display", "Change what the GUI viewport shows (including cylindrical coordinate origin/axis, perspective projection, translucent enclosure walls, and per-body hidden/ghost visibility).", json!({"field": {"type": "string", "enum": Field::all().iter().map(|f| f.key()).collect::<Vec<_>>()}, "show_results": {"type": "boolean"}, "mode": {"type": "integer"}, "deformation_scale": {"description": "number, or \"auto\"; 0 = undeformed, 1 = true scale"}, "show_mesh": {"type": "boolean"}, "dark_mode": {"type": "boolean", "description": "Dark UI and viewport theme"}, "perspective": {"type": "boolean", "description": "Use 3D perspective camera (false = orthographic)"}, "translucent_enclosure": {"type": "boolean", "description": "Render enclosure walls as translucent glass"}, "hidden_bodies": {"type": "array", "items": {"type": "string"}, "description": "Body names to hide in the viewport"}, "ghost_bodies": {"type": "array", "items": {"type": "string"}, "description": "Body names to render as translucent click-through ghost"}, "show_all_bodies": {"type": "boolean", "description": "Clear all hidden and ghost body overrides"}, "section": {"type": "string", "enum": ["off", "x", "y", "z"], "description": "Cut-plane view through the domain (great for fields in air and fluid flow)"}, "section_position": {"type": "number", "description": "0..1 across the domain (default 0.5)"}, "cylindrical_origin": v3s("Origin [x,y,z] mm for radial/hoop/axial stresses (default [0,0,0])"), "cylindrical_axis": {"description": "'x', 'y', 'z' or direction [dx,dy,dz] for cylindrical stresses (default 'z')"}, "view": {"type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom", "iso_back", "fit"]}}), &[]),
-        t("render_image", "Render a PNG picture of the model or of a result contour so you can see it.", json!({"field": {"type": "string", "enum": Field::all().iter().map(|f| f.key()).collect::<Vec<_>>()}, "show_results": {"type": "boolean", "description": "false = show geometry with supports/loads"}, "mode": {"type": "integer"}, "view": {"type": "string", "enum": render::VIEWS}, "deformation_scale": {"type": "number"}, "perspective": {"type": "boolean"}, "translucent_enclosure": {"type": "boolean"}, "section": {"type": "string", "enum": ["off", "x", "y", "z"]}, "section_position": {"type": "number"}, "cylindrical_origin": v3s("Cylindrical origin mm (optional)"), "cylindrical_axis": {"description": "'x', 'y', 'z' or [dx,dy,dz] (optional)"}, "width": {"type": "integer"}, "height": {"type": "integer"}}), &[]),
+        t("render_image", "Render a PNG picture of the model or of a result contour so you can see it.", json!({"field": {"type": "string", "enum": Field::all().iter().map(|f| f.key()).collect::<Vec<_>>()}, "show_results": {"type": "boolean", "description": "false = show geometry with supports/loads"}, "position": {"type": "integer", "description": "Motor section: rotor position, 1 to the number of solved positions"}, "mode": {"type": "integer"}, "view": {"type": "string", "enum": render::VIEWS}, "deformation_scale": {"type": "number"}, "perspective": {"type": "boolean"}, "translucent_enclosure": {"type": "boolean"}, "section": {"type": "string", "enum": ["off", "x", "y", "z"]}, "section_position": {"type": "number"}, "cylindrical_origin": v3s("Cylindrical origin mm (optional)"), "cylindrical_axis": {"description": "'x', 'y', 'z' or [dx,dy,dz] (optional)"}, "width": {"type": "integer"}, "height": {"type": "integer"}}), &[]),
         t("export_vtk", "Write mesh + results to a legacy .vtk file for ParaView.", json!({"path": {"type": "string"}}), &["path"]),
         t("save_project", "Save the project (.simcraft JSON).", json!({"path": {"type": "string"}}), &[]),
         t("open_project", "Open a .simcraft project.", json!({"path": {"type": "string"}}), &["path"]),

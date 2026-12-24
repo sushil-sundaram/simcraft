@@ -77,13 +77,20 @@ magnets lose strength for good. STEP import or export of the motor's shape is no
 
    | Quantity | Published | Accepted |
    |---|---|---|
-   | EMF first harmonic at 400 rpm | 15.39 V (formula) | ± 5 % |
+   | EMF first harmonic at 400 rpm | 14.53 V measured (read from Fig. 12) | ± 5 % |
+   | EMF first harmonic, ideal steel | 15.39 V (formula) | ± 1 % |
    | Torque, two phases at 10 A, highest | about 6.3 N·m computed, 6.1 measured (read from a graph) | 5.8–6.6 N·m |
    | Cogging, peak | about 0.115 N·m computed, 0.09 measured (read from a graph) | 0.07–0.15 N·m |
    | Self inductance | 3.3 mH computed, 2.91 measured | 2.8–3.6 mH |
 
-   The papers do not give the steel, the tooth-tip shape or the magnets' recoil permeability. These are stated
-   assumptions, chosen before the comparison and not adjusted to fit it.
+   The papers do not give the steel or the magnets' recoil permeability. These are stated assumptions, chosen before
+   the comparison and not adjusted to fit it.
+
+   **Corrected after the first result (approved 2026-12-24).** The first run missed two ranges: EMF 14.58 V (14.62 to
+   16.16 accepted) and self inductance 2.55 mH. Two mistakes in the comparison were found. The 15.39 V is a formula
+   for ideal steel, not a measurement; it is now compared with ideal steel, and the measured curve is used for real
+   steel. The tooth tips had been assumed 1 mm high with a 20° slope, but Fig. 1(a) of the first paper is to scale and
+   shows about 2.6 mm with a flat back. The other ranges are unchanged.
 6. **Mesh:** `normal` against `fine`: average torque within 1 %, cogging within 10 %.
 
 **Speed target:** under 30 s for a `normal` solve on this computer. To be measured; if it is missed, I will say so.

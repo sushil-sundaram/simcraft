@@ -796,7 +796,7 @@ fn memory_need(model: &crate::model::Model, mesh: &crate::mesh::Mesh, gpu: bool,
         Magnetostatic => (10.5, 0.0),
         EddyCurrent | InductionHeating => (19.0, 0.0),
         Fluid | ConjugateHeatTransfer => (4.0, 0.0),
-        FullWaveEm | MicrowaveHeating | BroadbandEm => (0.0, 0.0),
+        FullWaveEm | MicrowaveHeating | BroadbandEm | Motor => (0.0, 0.0),
     };
     let em = matches!(kind, FullWaveEm | MicrowaveHeating | BroadbandEm);
     let mut ram = kb * 1e3 * nodes;
@@ -818,6 +818,9 @@ fn memory_need(model: &crate::model::Model, mesh: &crate::mesh::Mesh, gpu: bool,
     (gb(ram, 0.1), if gpu && vram > 0.0 { gb(vram, 0.3) } else { 0.0 })
 }
 
+/// Memory of one motor position while it is solved, measured with room to spare.
+const MOTOR_BYTES_PER_NODE: f64 = 3000.0;
+
 /// Build the model and mesh of a case and estimate the memory a run needs, without solving.
 pub fn estimate(opts: &Options) -> Result<Value> {
     let mut out = base(opts);
@@ -825,6 +828,23 @@ pub fn estimate(opts: &Options) -> Result<Value> {
     r.set_compute();
     r.steps("steps", &case.steps)?;
     r.steps("post", &case.post)?;
+    let motor = lock(&r.core).model.clone();
+    if motor.analysis.kind == crate::model::AnalysisType::Motor {
+        let spec = motor.motor.as_ref().ok_or_else(|| anyhow!("no motor yet; describe it with set_motor"))?;
+        let m = crate::motor::mesh::build(spec)?;
+        // each rotor position solved at the same time keeps its matrix and factor; the fields stay in memory
+        let at_once = rayon::current_num_threads().min(m.steps) as f64;
+        let ram = 0.15 + m.nodes.len() as f64 * (at_once * MOTOR_BYTES_PER_NODE + 2.0 * 8.0 * m.steps as f64) / 1e9;
+        out["analysis"] = json!(motor.analysis.kind.label());
+        out["elements"] = json!(m.tris.len());
+        out["nodes"] = json!(m.nodes.len());
+        out["ram_gb"] = json!((ram.max(peak_memory_gb().unwrap_or(0.0)) * 100.0).ceil() / 100.0);
+        out["gpu_gb"] = json!(0.0);
+        out["gpu_need"] = Value::Null;
+        out["notes"] = json!(["Upper estimate for this process; the motor analysis does not use the GPU."]);
+        out["warnings"] = json!(r.warnings);
+        return Ok(out);
+    }
     let mut s = lock(&r.core);
     let mesh = s.ensure_mesh()?;
     let mut notes = vec!["Upper estimate; runs usually need less. RAM is for this process, GPU memory is only used with --gpu.".to_string()];

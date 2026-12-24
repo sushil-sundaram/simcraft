@@ -139,6 +139,9 @@ pub const NUMERIC: [&str; 29] = [
     "slot_fill", "winding_temperature", "current", "advance_angle", "speed_rpm", "steps",
 ];
 
+/// Of these, the ones that are whole numbers.
+pub const COUNTS: [&str; 7] = ["slots", "poles", "turns_per_coil", "coil_span", "layers", "parallel_paths", "steps"];
+
 /// Corner points of half a slot [mm], slot axis along +x: P1 at the bore, P2 end of the opening, P3 where the
 /// tip's back meets the tooth, P4 at the yoke.
 #[derive(Clone, Copy, Debug)]

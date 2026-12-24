@@ -172,6 +172,8 @@ pub struct Curve {
 
 pub struct MotorResult {
     pub spec: MotorSpec,
+    /// The steel it was solved with.
+    pub steel: Material,
     pub mesh: MotorMesh,
     /// The solved positions over half an electrical turn, with current if there is any.
     pub fields: Vec<Field>,
@@ -184,6 +186,10 @@ pub struct MotorResult {
 }
 
 impl MotorResult {
+    /// Whether the motor or its steel changed after this solve.
+    pub fn stale(&self, spec: Option<&MotorSpec>, materials: &[Material]) -> bool {
+        spec != Some(&self.spec) || !materials.iter().any(|m| m.name == self.steel.name && serde_json::to_value(m).ok() == serde_json::to_value(&self.steel).ok())
+    }
     pub fn get(&self, name: &str) -> Option<f64> {
         self.quantities.iter().find(|q| q.name == name).map(|q| q.value)
     }
@@ -398,5 +404,5 @@ pub fn run(spec: &MotorSpec, materials: &[Material], prog: Progress) -> Result<M
         bail!("{} could not be calculated for this motor", b.name);
     }
     drop(m);
-    Ok(MotorResult { spec: spec.clone(), mesh, fields, quantities: q, curves, emf_harmonics, warnings, seconds: t0.elapsed().as_secs_f64() })
+    Ok(MotorResult { spec: spec.clone(), steel: steel.clone(), mesh, fields, quantities: q, curves, emf_harmonics, warnings, seconds: t0.elapsed().as_secs_f64() })
 }

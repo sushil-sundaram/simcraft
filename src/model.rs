@@ -30,6 +30,8 @@ pub enum AnalysisType {
     MicrowaveHeating,
     Fluid,
     ConjugateHeatTransfer,
+    /// 2D section of a brushless motor (`Model::motor`), beside the 3D model.
+    Motor,
 }
 
 impl AnalysisType {
@@ -58,6 +60,7 @@ impl AnalysisType {
             MicrowaveHeating => "Microwave Heating",
             Fluid => "Fluid Flow (CFD)",
             ConjugateHeatTransfer => "Conjugate Heat Transfer (CFD + thermal)",
+            Motor => "Motor (2D section)",
         }
     }
     pub fn group(self) -> &'static str {
@@ -65,13 +68,13 @@ impl AnalysisType {
         match self {
             StaticStructural | Modal | LinearBuckling | TransientStructural | NonlinearStructural | HarmonicResponse | ResponseSpectrum | RandomVibration => "Structural",
             SteadyThermal | TransientThermal | ThermalStress => "Thermal",
-            Electrostatic | CurrentFlow | ThermalElectric | Magnetostatic | EddyCurrent | InductionHeating | FullWaveEm | BroadbandEm | MicrowaveHeating => "Electromagnetic",
+            Electrostatic | CurrentFlow | ThermalElectric | Magnetostatic | EddyCurrent | InductionHeating | FullWaveEm | BroadbandEm | MicrowaveHeating | Motor => "Electromagnetic",
             Fluid | ConjugateHeatTransfer => "Fluids",
         }
     }
-    pub fn all() -> [AnalysisType; 22] {
+    pub fn all() -> [AnalysisType; 23] {
         use AnalysisType::*;
-        [StaticStructural, Modal, LinearBuckling, TransientStructural, NonlinearStructural, HarmonicResponse, ResponseSpectrum, RandomVibration, SteadyThermal, TransientThermal, ThermalStress, Electrostatic, CurrentFlow, ThermalElectric, Magnetostatic, EddyCurrent, InductionHeating, FullWaveEm, BroadbandEm, MicrowaveHeating, Fluid, ConjugateHeatTransfer]
+        [StaticStructural, Modal, LinearBuckling, TransientStructural, NonlinearStructural, HarmonicResponse, ResponseSpectrum, RandomVibration, SteadyThermal, TransientThermal, ThermalStress, Electrostatic, CurrentFlow, ThermalElectric, Magnetostatic, EddyCurrent, InductionHeating, FullWaveEm, BroadbandEm, MicrowaveHeating, Motor, Fluid, ConjugateHeatTransfer]
     }
     pub fn key(self) -> String {
         serde_json::to_value(self).unwrap().as_str().unwrap().to_string()
@@ -102,7 +105,7 @@ impl AnalysisType {
     }
     /// Finite-element analyses that support 2:1-balanced octree local refinement (CFD and FDTD stay uniform).
     pub fn supports_octree(self) -> bool {
-        !matches!(self, AnalysisType::Fluid | AnalysisType::ConjugateHeatTransfer | AnalysisType::FullWaveEm | AnalysisType::BroadbandEm | AnalysisType::MicrowaveHeating)
+        !matches!(self, AnalysisType::Fluid | AnalysisType::ConjugateHeatTransfer | AnalysisType::FullWaveEm | AnalysisType::BroadbandEm | AnalysisType::MicrowaveHeating | AnalysisType::Motor)
     }
 }
 
@@ -734,6 +737,7 @@ impl Load {
     pub fn applies_to(&self, kind: AnalysisType) -> bool {
         use AnalysisType::*;
         match kind {
+            Motor => false,
             StaticStructural | NonlinearStructural | TransientStructural | LinearBuckling => self.is_structural(),
             Modal | ResponseSpectrum | RandomVibration => {
                 self.is_support() || matches!(self, Load::Spring { .. } | Load::PointMass { .. } | Load::BoltPretension { .. })
@@ -920,6 +924,9 @@ pub struct Model {
     /// What builds the imported STEP parts, so that studies can vary their dimensions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cad: Option<crate::cad::CadLink>,
+    /// Motor section, solved by the analysis `motor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor: Option<crate::motor::MotorSpec>,
 }
 
 impl Default for Model {
@@ -934,6 +941,7 @@ impl Default for Model {
             mesh: MeshSettings::default(),
             next_id: 1,
             cad: None,
+            motor: None,
         }
     }
 }
@@ -1008,6 +1016,17 @@ pub fn preflight_check(model: &Model, mesh: Option<&crate::mesh::Mesh>, elem_siz
         status,
         target_tab: target_tab.into(),
     };
+
+    if model.analysis.kind == Motor {
+        let (label, message, status) = match &model.motor {
+            None => ("Needs a Motor", "Describe the motor with set_motor or in the Motor tab.".to_string(), PreflightStatus::Fail),
+            Some(m) => match m.check() {
+                Err(e) => ("Impossible Motor", format!("{e:#}"), PreflightStatus::Fail),
+                Ok(()) => ("Motor", format!("{} slots, {} poles", m.slots, m.poles), PreflightStatus::Pass),
+            },
+        };
+        return vec![item("motor", label, message, status, "setup")];
+    }
 
     let solids: Vec<&crate::geometry::Body> = model.bodies.iter().filter(|b| b.role.is_solid() && b.op == Op::Add).collect();
     if solids.is_empty() {
@@ -1093,6 +1112,7 @@ pub fn preflight_check(model: &Model, mesh: Option<&crate::mesh::Mesh>, elem_siz
     let has_thermal_src = has(&|l| matches!(l, Load::HeatFlux { .. } | Load::HeatGeneration { .. } | Load::Temperature { .. }));
 
     match kind {
+        Motor => {} // answered above
         StaticStructural | NonlinearStructural | LinearBuckling | TransientStructural => {
             if !has_support {
                 out.push(item("support", "Needs Support", "Add a Fixed Support, Displacement, or Symmetry restraint.".into(), PreflightStatus::Fail, "setup"));
