@@ -1315,6 +1315,11 @@ impl Core {
                 set("electrical_conductivity", &mut m.electrical_conductivity);
                 set("relative_permeability", &mut m.relative_permeability);
                 set("loss_tangent", &mut m.loss_tangent);
+                // a price of the material it is based on would be a wrong guess for a new one
+                m.price_per_kg = number(a, "price_per_kg", "define_material")?;
+                if m.price_per_kg.is_some_and(|p| !(p.is_finite() && p >= 0.0)) {
+                    bail!("price_per_kg must be 0 or more");
+                }
                 let table = |k: &str| -> Result<Option<Vec<[f64; 2]>>> {
                     let Some(v) = a.get(k) else { return Ok(None) };
                     let rows: Vec<[f64; 2]> = serde_json::from_value(v.clone()).map_err(|_| anyhow!("{k} must be [[temperature °C, value], …]"))?;

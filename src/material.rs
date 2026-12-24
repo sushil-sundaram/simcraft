@@ -71,6 +71,9 @@ pub struct Material {
     /// Loss of the steel sheet in an alternating field; None = not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iron_loss: Option<IronLoss>,
+    /// Raw material price for rough costs, in the currency of the rates (the library's: rupees, rough guesses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_per_kg: Option<f64>,
 }
 
 /// Loss per mass [W/kg] in a field of frequency f [Hz] and peak B [T]: k_h·f·B^β + k_e·(f·B)².
@@ -314,6 +317,7 @@ fn m(name: &str, e: f64, nu: f64, rho: f64, sy: f64, su: f64, k: f64, a: f64, cp
         hyperelastic: None,
         bh_curve: Vec::new(),
         iron_loss: None,
+        price_per_kg: None,
     }
 }
 
@@ -323,6 +327,10 @@ impl Material {
         self.relative_permittivity = eps;
         self.electrical_conductivity = sigma;
         self.relative_permeability = mu;
+        self
+    }
+    fn price(mut self, per_kg: f64) -> Self {
+        self.price_per_kg = Some(per_kg);
         self
     }
     fn magnetic(mut self, bh: &[[f64; 2]], loss: IronLoss) -> Self {
@@ -362,23 +370,26 @@ impl Material {
 
 pub fn library() -> Vec<Material> {
     vec![
-        m("Structural Steel", 200.0, 0.30, 7850.0, 250.0, 460.0, 60.5, 1.2e-5, 434.0).em(1.0, 1.45e6, 100.0).tangent(1.45),
-        m("Stainless Steel 304", 193.0, 0.29, 8000.0, 215.0, 505.0, 16.2, 1.73e-5, 500.0).em(1.0, 1.39e6, 1.008).tangent(2.0),
-        m("Aluminum 6061-T6", 68.9, 0.33, 2700.0, 276.0, 310.0, 167.0, 2.36e-5, 896.0).em(1.0, 2.5e7, 1.0).tangent(0.7),
-        m("Aluminum 7075-T6", 71.7, 0.33, 2810.0, 503.0, 572.0, 130.0, 2.34e-5, 960.0).em(1.0, 1.9e7, 1.0).tangent(0.7),
-        m("Titanium Ti-6Al-4V", 113.8, 0.342, 4430.0, 880.0, 950.0, 6.7, 8.6e-6, 526.0).em(1.0, 5.8e5, 1.0).tangent(1.1),
-        m("Copper C101", 115.0, 0.31, 8940.0, 69.0, 220.0, 391.0, 1.7e-5, 385.0).em(1.0, 5.8e7, 1.0).tangent(1.2),
-        m("Brass C360", 97.0, 0.31, 8500.0, 310.0, 385.0, 115.0, 2.05e-5, 380.0).em(1.0, 1.5e7, 1.0),
-        m("Gray Cast Iron", 110.0, 0.28, 7200.0, 170.0, 240.0, 52.0, 1.1e-5, 447.0).em(1.0, 1.5e6, 200.0),
+        m("Structural Steel", 200.0, 0.30, 7850.0, 250.0, 460.0, 60.5, 1.2e-5, 434.0).em(1.0, 1.45e6, 100.0).tangent(1.45).price(90.0),
+        m("Stainless Steel 304", 193.0, 0.29, 8000.0, 215.0, 505.0, 16.2, 1.73e-5, 500.0).em(1.0, 1.39e6, 1.008).tangent(2.0).price(300.0),
+        m("Aluminum 6061-T6", 68.9, 0.33, 2700.0, 276.0, 310.0, 167.0, 2.36e-5, 896.0).em(1.0, 2.5e7, 1.0).tangent(0.7).price(450.0),
+        m("Aluminum 7075-T6", 71.7, 0.33, 2810.0, 503.0, 572.0, 130.0, 2.34e-5, 960.0).em(1.0, 1.9e7, 1.0).tangent(0.7).price(900.0),
+        m("Titanium Ti-6Al-4V", 113.8, 0.342, 4430.0, 880.0, 950.0, 6.7, 8.6e-6, 526.0).em(1.0, 5.8e5, 1.0).tangent(1.1).price(5000.0),
+        m("Copper C101", 115.0, 0.31, 8940.0, 69.0, 220.0, 391.0, 1.7e-5, 385.0).em(1.0, 5.8e7, 1.0).tangent(1.2).price(1000.0),
+        m("Brass C360", 97.0, 0.31, 8500.0, 310.0, 385.0, 115.0, 2.05e-5, 380.0).em(1.0, 1.5e7, 1.0).price(700.0),
+        m("Gray Cast Iron", 110.0, 0.28, 7200.0, 170.0, 240.0, 52.0, 1.1e-5, 447.0).em(1.0, 1.5e6, 200.0).price(120.0),
         m("Electrical Steel (M19)", 200.0, 0.30, 7650.0, 350.0, 450.0, 25.0, 1.2e-5, 460.0).em(1.0, 2.0e6, 4000.0).magnetic(&M19_BH, M19_LOSS),
         m("NdFeB Magnet (N42)", 160.0, 0.24, 7500.0, 75.0, 75.0, 9.0, 5.0e-6, 440.0).em(1.0, 6.7e5, 1.05),
         m("Concrete", 30.0, 0.18, 2300.0, 3.0, 3.0, 1.7, 1.0e-5, 880.0).em(4.5, 0.01, 1.0).loss(0.1),
-        m("ABS Plastic", 2.2, 0.35, 1050.0, 40.0, 44.0, 0.17, 9.0e-5, 1400.0).em(3.0, 1e-14, 1.0).loss(0.005),
-        m("PLA Plastic", 3.5, 0.36, 1240.0, 50.0, 60.0, 0.13, 6.8e-5, 1800.0).em(3.0, 1e-14, 1.0).loss(0.01),
-        m("Nylon PA12", 1.7, 0.39, 1010.0, 48.0, 50.0, 0.25, 1.0e-4, 1700.0).em(3.5, 1e-12, 1.0).loss(0.02),
-        m("PTFE (Teflon)", 0.5, 0.46, 2200.0, 12.0, 25.0, 0.25, 1.2e-4, 1000.0).em(2.1, 1e-16, 1.0).loss(0.0002),
+        m("ABS Plastic", 2.2, 0.35, 1050.0, 40.0, 44.0, 0.17, 9.0e-5, 1400.0).em(3.0, 1e-14, 1.0).loss(0.005).price(1100.0),
+        m("PLA Plastic", 3.5, 0.36, 1240.0, 50.0, 60.0, 0.13, 6.8e-5, 1800.0).em(3.0, 1e-14, 1.0).loss(0.01).price(1000.0),
+        m("Nylon PA12", 1.7, 0.39, 1010.0, 48.0, 50.0, 0.25, 1.0e-4, 1700.0).em(3.5, 1e-12, 1.0).loss(0.02).price(7000.0),
+        // printed parts are weakest between layers; that strength is used in every direction, which is safe
+        m("PETG (printed)", 2.0, 0.38, 1270.0, 22.0, 22.0, 0.20, 6.0e-5, 1200.0).em(3.0, 1e-14, 1.0).loss(0.01).price(1000.0),
+        m("ASA (printed)", 2.0, 0.35, 1070.0, 20.0, 20.0, 0.18, 9.5e-5, 1300.0).em(3.2, 1e-14, 1.0).loss(0.01).price(1600.0),
+        m("PTFE (Teflon)", 0.5, 0.46, 2200.0, 12.0, 25.0, 0.25, 1.2e-4, 1000.0).em(2.1, 1e-16, 1.0).loss(0.0002).price(2500.0),
         m("FR-4 (PCB laminate)", 22.0, 0.14, 1850.0, 300.0, 300.0, 0.3, 1.4e-5, 1100.0).em(4.4, 1e-14, 1.0).loss(0.02),
-        m("Carbon Fiber (quasi-iso)", 70.0, 0.10, 1600.0, 600.0, 600.0, 5.0, 2.0e-6, 1000.0).em(10.0, 1e4, 1.0),
+        m("Carbon Fiber (quasi-iso)", 70.0, 0.10, 1600.0, 600.0, 600.0, 5.0, 2.0e-6, 1000.0).em(10.0, 1e4, 1.0).price(8000.0),
         m("Wood (Oak, along grain)", 11.0, 0.35, 750.0, 50.0, 90.0, 0.17, 5.0e-6, 2000.0).em(2.5, 1e-10, 1.0).loss(0.05),
         m("Glass", 70.0, 0.22, 2500.0, 50.0, 50.0, 1.0, 9.0e-6, 840.0).em(6.0, 1e-12, 1.0).loss(0.005),
         m("Air", 1e-4, 0.3, 1.204, 0.0, 0.0, 0.026, 3.4e-3, 1006.0).em(1.0006, 0.0, 1.0).fluid(1.81e-5),
