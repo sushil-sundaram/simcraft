@@ -884,11 +884,9 @@ pub fn plasticity(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog, res: &mut
     let mut acc = vec![[0.0f64; 6]; nn];
     let mut pacc = vec![0.0; nn];
     let mut cnt = vec![0u32; nn];
-    let mut yld = vec![f64::INFINITY; nn];
     for (e, en) in mesh.elems.iter().enumerate() {
         let sa = &last[e].savg;
         let eq: f64 = committed[e].iter().map(|s| s.alpha).sum::<f64>() / 8.0;
-        let ys = mesh.materials[mesh.elem_mat[e] as usize].yield_strength_mpa;
         for &nd in en {
             let nd = nd as usize;
             for q in 0..6 {
@@ -896,13 +894,12 @@ pub fn plasticity(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog, res: &mut
             }
             pacc[nd] += eq;
             cnt[nd] += 1;
-            yld[nd] = yld[nd].min(ys);
         }
     }
     let stress: Vec<[f64; 6]> = acc.iter().zip(&cnt).map(|(s, &c)| s.map(|v| v / c.max(1) as f64)).collect();
     let vm: Vec<f64> = stress.iter().map(von_mises).collect();
     let pr: Vec<(f64, f64)> = stress.par_iter().map(principal).collect();
-    res.safety = Some(vm.iter().zip(&yld).map(|(v, y)| crate::results::safety_factor(*v, *y)).collect());
+    res.safety = Some(crate::strength::safety(model, mesh, &stress, &vm, false, |m| m.yield_strength_mpa));
     res.s1 = Some(pr.iter().map(|p| p.0).collect());
     res.s3 = Some(pr.iter().map(|p| p.1).collect());
     res.vm = Some(vm);

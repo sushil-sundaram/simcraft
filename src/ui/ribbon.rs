@@ -734,6 +734,21 @@ impl SimApp {
                 });
             });
         }
+        let printed = r.stress.is_some() && {
+            let s = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let lib = s.model.materials();
+            s.model.bodies.iter().any(|b| b.op == crate::geometry::Op::Add && lib.iter().any(|m| m.name == b.material && m.strength_along_layers_mpa.is_some()))
+        };
+        if printed {
+            group(ui, &p, "PRINTING", |ui| {
+                if tool(ui, &p, "🖨", "Way up", None, true) {
+                    self.toast = Some(match self.core.call("compare_build_directions", &json!({})) {
+                        Ok(o) => (serde_json::from_str::<Value>(&o.text).ok().and_then(|v| v["summary"].as_str().map(String::from)).unwrap_or_default(), false, 12.0),
+                        Err(e) => (format!("{e:#}"), true, 8.0),
+                    });
+                }
+            });
+        }
         group(ui, &p, "TOOLS", |ui| {
             let charts_open = self.drawer.is_showing(DrawerTab::Charts);
             if tool(ui, &p, "📈", "History", Some(if charts_open && self.path.tab == 0 { p.accent } else { p.weak }), !r.history.is_empty()) {

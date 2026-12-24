@@ -608,6 +608,7 @@ pub(super) struct BodyDraft {
     pub op: crate::geometry::Op,
     pub role: crate::geometry::Role,
     pub clearance_mm: f64,
+    pub build_direction: Option<crate::geometry::V3>,
     pub material: String,
     pub shape: crate::geometry::Shape,
 }

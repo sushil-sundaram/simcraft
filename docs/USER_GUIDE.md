@@ -338,6 +338,27 @@ app, **✏ New / edit material…** shows `hyperelastic model` (`neo_hookean`, `
 
 ---
 
+### Printed parts: strength by layer direction
+
+A printed part holds less where a load pulls its layers apart. **PETG (printed)** and **ASA (printed)** carry two strengths:
+the yield strength is the one between layers (22 and 20 MPa), and `strength_along_layers_mpa` the one along them (38 and 35 MPa).
+
+1. Give the body such a material and set **Printed** to the side that is up on the print bed (**GEOMETRY**, the body's
+   form; MCP: `build_direction` of `edit_body`, `"+x"` to `"-z"` or a vector).
+2. Solve. The safety factor now uses the full strength for stress along the layers and the lower one for stress across them.
+3. **RESULTS ▸ PRINTING ▸ Way up** (MCP: `compare_build_directions`) tells you the strongest way to print it, without
+   solving again. A fixed edge concentrates stress, so leave it out with `stress_away_from` if it decides the answer.
+
+Without a build direction the lower strength counts everywhere, which is safe and a little heavy. Shape optimisation with
+`process: fdm` uses the print `direction` you give there, unless the body has its own.
+
+- The values are typical ones. Print and pull a few test bars, and enter yours in the material editor or with
+  `define_material`: `yield_strength_mpa` between layers, `strength_along_layers_mpa`, and `layer_shear_strength_mpa` for
+  sliding between layers (without it, the strength between layers divided by √3, which is an estimate).
+- A layer fails where (pull across / strength between)² + (slide / shear strength)² reaches 1; pressing layers together does
+  not part them. Along the layers the von Mises stress counts.
+- Stiffness is the same in every direction. Fatigue, plasticity, sheet bodies and lattice walls use the lower strength.
+
 ## 6. Meshing
 
 SimCraft fills the model with equal cubes ("voxels") of the **element size** you choose.
@@ -889,6 +910,8 @@ are ignored — that exchange is computed; use them on the enclosure's outer fac
 - **🎯 Probe** (RESULTS ▸ TOOLS) — click the model to pin the value of the shown field at the nearest
   node; up to 8 markers, cleared with **✖ Clear** or when you solve again. MCP: `probe`.
 - **📏 Path** (RESULTS ▸ TOOLS) — plot any result field along a straight segment between two points **A** and **B** (type coordinates, click **🎯 Pick 2 points** in 3D, or **Use last 2 probes**); export via **💾 Export CSV…** or **📋 Copy CSV**. Points outside the mesh or across holes are omitted cleanly without interpolating over voids. MCP: `plot_path` (with optional `csv_path`).
+- **🖨 Way up** (RESULTS ▸ PRINTING) — shown for printed materials: the lowest safety factor with the layers across X, Y
+  and Z. MCP: `compare_build_directions`.
 - **📈 History** (RESULTS ▸ TOOLS) — chart of the result's history: transient response over time,
   harmonic frequency response, load–displacement steps, heating curves; hover for values. Studies
   with one parameter show each response against it in the study window (**📈 Chart**).
@@ -1157,8 +1180,9 @@ with the reason. Each outcome is a full optimisation of seconds to several minut
 - The mix's material goes to the design bodies, and to keep bodies made of the same material. A steel insert stays steel.
 - The STL, density and (if ticked) STEP files are in `<project>-outcomes/`. **Stop** keeps what is finished, and the
   next run into the same folder goes on from there. Anything that changes a shape solves it again; a price or rate never does.
-- **PETG (printed)** and **ASA (printed)** use the strength between layers in every direction. That is safe and makes parts a
-  little heavy. For filled plastics such as PETG-CF, enter your supplier's values with `define_material`.
+- **PETG (printed)** and **ASA (printed)** are weaker between layers than along them. A mix with `process: fdm` is judged by
+  its print `direction` (see [Printed parts](#printed-parts-strength-by-layer-direction)). For filled plastics such as PETG-CF,
+  enter your supplier's values with `define_material`.
 
 **Cost and time are rough. Use them to compare mixes, not as quotes.** Cost = material × price + (machine time + setup) × hourly
 rate + fee, where `quantity` parts share the setup and the fee. Every default is a guess in rupees: put your own in

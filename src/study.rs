@@ -137,6 +137,9 @@ pub struct Study {
     /// Picture of a cut through a lattice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_path: Option<String>,
+    /// How the optimised shape is to be printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_direction: Option<[f64; 3]>,
     /// Topology optimization: (iteration, `history_label`, volume fraction).
     #[serde(default)]
     pub history: Vec<(usize, f64, f64)>,

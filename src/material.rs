@@ -74,6 +74,13 @@ pub struct Material {
     /// Raw material price for rough costs, in the currency of the rates (the library's: rupees, rough guesses).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_per_kg: Option<f64>,
+    /// Printed materials: strength along the layers [MPa]. `yield_strength_mpa` is then the weakest one, between them.
+    /// Counts on bodies with a build direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength_along_layers_mpa: Option<f64>,
+    /// Shear strength between layers [MPa]; None = strength between layers / √3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_shear_strength_mpa: Option<f64>,
 }
 
 /// Loss per mass [W/kg] in a field of frequency f [Hz] and peak B [T]: k_h·f·B^β + k_e·(f·B)².
@@ -318,10 +325,16 @@ fn m(name: &str, e: f64, nu: f64, rho: f64, sy: f64, su: f64, k: f64, a: f64, cp
         bh_curve: Vec::new(),
         iron_loss: None,
         price_per_kg: None,
+        strength_along_layers_mpa: None,
+        layer_shear_strength_mpa: None,
     }
 }
 
 impl Material {
+    fn along_layers(mut self, mpa: f64) -> Self {
+        self.strength_along_layers_mpa = Some(mpa);
+        self
+    }
     /// Electromagnetic properties: εr, σ [S/m], μr.
     fn em(mut self, eps: f64, sigma: f64, mu: f64) -> Self {
         self.relative_permittivity = eps;
@@ -384,9 +397,10 @@ pub fn library() -> Vec<Material> {
         m("ABS Plastic", 2.2, 0.35, 1050.0, 40.0, 44.0, 0.17, 9.0e-5, 1400.0).em(3.0, 1e-14, 1.0).loss(0.005).price(1100.0),
         m("PLA Plastic", 3.5, 0.36, 1240.0, 50.0, 60.0, 0.13, 6.8e-5, 1800.0).em(3.0, 1e-14, 1.0).loss(0.01).price(1000.0),
         m("Nylon PA12", 1.7, 0.39, 1010.0, 48.0, 50.0, 0.25, 1.0e-4, 1700.0).em(3.5, 1e-12, 1.0).loss(0.02).price(7000.0),
-        // printed parts are weakest between layers; that strength is used in every direction, which is safe
-        m("PETG (printed)", 2.0, 0.38, 1270.0, 22.0, 22.0, 0.20, 6.0e-5, 1200.0).em(3.0, 1e-14, 1.0).loss(0.01).price(1000.0),
-        m("ASA (printed)", 2.0, 0.35, 1070.0, 20.0, 20.0, 0.18, 9.5e-5, 1300.0).em(3.2, 1e-14, 1.0).loss(0.01).price(1600.0),
+        // printed parts are weakest between layers; that strength is used in every direction, which is safe,
+        // unless the body has a build direction. Along the layers: the strength between them is 55-60 % of it
+        m("PETG (printed)", 2.0, 0.38, 1270.0, 22.0, 22.0, 0.20, 6.0e-5, 1200.0).em(3.0, 1e-14, 1.0).loss(0.01).price(1000.0).along_layers(38.0),
+        m("ASA (printed)", 2.0, 0.35, 1070.0, 20.0, 20.0, 0.18, 9.5e-5, 1300.0).em(3.2, 1e-14, 1.0).loss(0.01).price(1600.0).along_layers(35.0),
         m("PTFE (Teflon)", 0.5, 0.46, 2200.0, 12.0, 25.0, 0.25, 1.2e-4, 1000.0).em(2.1, 1e-16, 1.0).loss(0.0002).price(2500.0),
         m("FR-4 (PCB laminate)", 22.0, 0.14, 1850.0, 300.0, 300.0, 0.3, 1.4e-5, 1100.0).em(4.4, 1e-14, 1.0).loss(0.02),
         m("Carbon Fiber (quasi-iso)", 70.0, 0.10, 1600.0, 600.0, 600.0, 5.0, 2.0e-6, 1000.0).em(10.0, 1e4, 1.0).price(8000.0),

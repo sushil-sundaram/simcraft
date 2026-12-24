@@ -326,6 +326,9 @@ pub struct Body {
     /// Keep-out bodies: extra empty space on every side [mm].
     #[serde(default, skip_serializing_if = "is_zero")]
     pub clearance_mm: f64,
+    /// Printed parts: normal of the layers, from the bed upwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_direction: Option<V3>,
 }
 fn is_zero(v: &f64) -> bool {
     *v == 0.0

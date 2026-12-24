@@ -524,7 +524,7 @@ mod app {
         assert!(img.text.contains("position 3 of") && img.image_png.unwrap().len() > 5000);
         assert!(refused(&c, "render_image", json!({"position": 99})).contains("position"));
         assert!(refused(&c, "render_image", json!({"field": "von_mises"})).contains("magnetic_flux_density"));
-        for tool in ["probe", "plot_path", "export_vtk", "fatigue_life", "topology_optimize", "mesh_convergence"] {
+        for tool in ["probe", "compare_build_directions", "plot_path", "export_vtk", "fatigue_life", "topology_optimize", "mesh_convergence"] {
             let e = refused(&c, tool, json!({"point": [0, 0, 0]}));
             assert!(e.contains("3D"), "{tool}: {e}");
         }

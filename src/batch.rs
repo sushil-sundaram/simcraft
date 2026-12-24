@@ -46,7 +46,7 @@ const INTERACTIVE: [&str; 4] = ["screenshot_gui", "plan_simulation", "list_local
 /// Tools that solve something (skipped by `--estimate`).
 const SOLVES: [&str; 7] = ["explore_outcomes", "solve", "run_parameter_study", "optimize_design", "surrogate_optimize", "topology_optimize", "mesh_convergence"];
 /// Read-only or model-building tools that need no solution; everything else is skipped by `--estimate`.
-const NEEDS_RESULT: [&str; 9] = ["open_outcome", "get_results", "render_image", "probe", "plot_path", "export_vtk", "make_report", "fatigue_life", "fit_surrogate"];
+const NEEDS_RESULT: [&str; 10] = ["open_outcome", "compare_build_directions", "get_results", "render_image", "probe", "plot_path", "export_vtk", "make_report", "fatigue_life", "fit_surrogate"];
 const SEEDED: [&str; 3] = ["run_parameter_study", "optimize_design", "surrogate_optimize"];
 
 const CASE_KEYS: [&str; 18] = [

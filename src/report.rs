@@ -466,7 +466,8 @@ fn model_part(h: &mut String, inp: &ReportInput, mesh: &Mesh) -> Result<()> {
             (_, Op::Subtract) => "cut",
             _ => "solid",
         };
-        let _ = write!(h, "<tr><td>{}</td><td>{role}</td><td>{}</td><td>{}</td></tr>", esc(&b.name), shape_desc(&b.shape), if b.op == Op::Add { esc(&b.material) } else { "—".into() });
+        let up = b.build_direction.filter(|_| b.op == Op::Add).map_or(String::new(), |d| format!(", printed with ({}, {}, {}) up", num(d[0]), num(d[1]), num(d[2])));
+        let _ = write!(h, "<tr><td>{}</td><td>{role}</td><td>{}</td><td>{}{up}</td></tr>", esc(&b.name), shape_desc(&b.shape), if b.op == Op::Add { esc(&b.material) } else { "—".into() });
     }
     *h += "</table>";
     let lib = m.materials();
@@ -474,7 +475,7 @@ fn model_part(h: &mut String, inp: &ReportInput, mesh: &Mesh) -> Result<()> {
     if !used.is_empty() {
         *h += "<h2>Materials</h2><table><tr><th>Material</th><th>E (GPa)</th><th>ν</th><th>ρ (kg/m³)</th><th>Yield (MPa)</th><th>k (W/m·K)</th><th>α (1/K)</th></tr>";
         for mat in used {
-            let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>", esc(&mat.name), num(mat.youngs_modulus_gpa), num(mat.poisson_ratio), num(mat.density), num(mat.yield_strength_mpa), num(mat.thermal_conductivity), num(mat.thermal_expansion));
+            let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>", esc(&mat.name), num(mat.youngs_modulus_gpa), num(mat.poisson_ratio), num(mat.density), mat.strength_along_layers_mpa.map_or(num(mat.yield_strength_mpa), |a| format!("{} between layers, {} along", num(mat.yield_strength_mpa), num(a))), num(mat.thermal_conductivity), num(mat.thermal_expansion));
         }
         *h += "</table>";
     }

@@ -277,7 +277,7 @@ fn mesh_convergence_cantilever_extrapolates_within_half_percent_and_cancels() {
 
     // Cooperative cancellation stops convergence cleanly before solving
     let mut m = Model::default();
-    m.bodies.push(Body { name: "Beam".into(), shape: Shape::Box { min: [0.0; 3], size: [120.0, 12.0, 10.0] }, op: Op::Add, material: "Structural Steel".into(), role: Role::Solid, clearance_mm: 0.0 });
+    m.bodies.push(Body { name: "Beam".into(), shape: Shape::Box { min: [0.0; 3], size: [120.0, 12.0, 10.0] }, op: Op::Add, material: "Structural Steel".into(), role: Role::Solid, clearance_mm: 0.0, build_direction: None });
     let cancel = AtomicBool::new(true);
     let err = study::mesh_convergence(&m, vec!["mass".into()], Some(4.0), 1.0, fem::Progress::cancel_only(&cancel)).unwrap_err();
     assert!(err.is::<fem::Cancelled>(), "unexpected error: {err:#}");

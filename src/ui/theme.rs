@@ -239,7 +239,7 @@ pub fn save_dark_pref(dark: bool) {
 
 /// Material fields editable in the app (the ones define_material accepts).
 pub const MAT_KEYS: &[&str] = &[
-    "youngs_modulus_gpa", "poisson_ratio", "density", "yield_strength_mpa", "ultimate_strength_mpa", "thermal_conductivity", "thermal_expansion", "specific_heat",
+    "youngs_modulus_gpa", "poisson_ratio", "density", "yield_strength_mpa", "strength_along_layers_mpa", "layer_shear_strength_mpa", "ultimate_strength_mpa", "thermal_conductivity", "thermal_expansion", "specific_heat",
     "relative_permittivity", "electrical_conductivity", "relative_permeability", "loss_tangent", "fatigue_strength_coefficient_mpa", "fatigue_exponent", "endurance_limit_mpa",
     "conductivity_table", "specific_heat_table",
 ];
@@ -252,6 +252,8 @@ pub fn material_edit_json(m: &crate::material::Material, name: String) -> Value 
     for k in MAT_KEYS {
         if let Some(x) = full.get(*k) {
             v[*k] = x.clone();
+        } else if k.contains("layer") {
+            v[*k] = json!(0.0);
         } else if k.ends_with("_table") {
             v[*k] = json!([]);
         }

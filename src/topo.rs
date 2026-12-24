@@ -716,14 +716,31 @@ pub struct Made {
     pub section_path: Option<String>,
 }
 
+/// Bodies without a build direction of their own are printed the way the process says.
+fn printed(model: &Model, s: &TopoSettings) -> Model {
+    let mut m = model.clone();
+    if let Some(crate::manufacture::Process::Fdm { direction: d, .. }) = &s.rules.making.process {
+        let mut up = [0.0; 3];
+        up[d.axis] = if d.positive { 1.0 } else { -1.0 };
+        for b in m.bodies.iter_mut().filter(|b| b.op == crate::geometry::Op::Add) {
+            b.build_direction.get_or_insert(up);
+        }
+    }
+    m
+}
+
 /// Optimise, then write the shape as an STL and, if asked for, as a STEP solid.
 pub fn make(model: &Model, mesh: &Mesh, s: &TopoSettings, stl: &str, step: Option<&str>, prog: fem::Prog) -> Result<Made> {
     if let Some(spec) = &s.lattice {
         if step.is_some() {
             bail!("a lattice has too many surfaces for a STEP file: leave out step");
         }
-        return crate::lattice::make(model, mesh, s, spec, stl, prog);
+        // lattice walls run at every angle to the layers, so the weakest strength counts in all of them
+        let mut m = model.clone();
+        m.bodies.iter_mut().for_each(|b| b.build_direction = None);
+        return crate::lattice::make(&m, mesh, s, spec, stl, prog);
     }
+    let model = &printed(model, s);
     let mut tr = run(model, mesh, s, prog)?;
     let triangles = write_stl(mesh, &tr.density, SOLID, stl)?;
     let step_path = if let Some(p) = step {

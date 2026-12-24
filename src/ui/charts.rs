@@ -520,7 +520,7 @@ impl SimApp {
                     if st.section_path.is_none() && ui.add(primary(&p, "Open optimized shape")).on_hover_text(path).clicked() {
                         let mat = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.bodies.iter().find(|b| b.role.is_solid()).map(|b| b.material.clone()).unwrap_or_default();
                         actions.push(("new_model".into(), json!({})));
-                        actions.push(("import_stl".into(), json!({"path": path, "name": "Optimized"})));
+                        actions.push(("import_stl".into(), json!({"path": path, "name": "Optimized", "build_direction": st.build_direction})));
                         if !mat.is_empty() {
                             actions.push(("set_material".into(), json!({"material": mat})));
                         }

@@ -713,6 +713,7 @@ impl SimApp {
                     op: b.op,
                     role: b.role,
                     clearance_mm: b.clearance_mm,
+                    build_direction: b.build_direction,
                     material: b.material.clone(),
                     shape: b.shape.clone(),
                 }),
@@ -789,6 +790,24 @@ impl SimApp {
                                 })
                                 .response
                                 .on_hover_text("What topology optimization may do here. Keep-out and starting shapes are not meshed and do not affect ordinary solves.");
+                            });
+                        }
+                        if bd.op == Op::Add && !bd.shape.is_sheet() && !bd.role.is_marker() {
+                            const SIDES: [(&str, [f64; 3]); 6] = [("+X up", [1.0, 0.0, 0.0]), ("-X up", [-1.0, 0.0, 0.0]), ("+Y up", [0.0, 1.0, 0.0]), ("-Y up", [0.0, -1.0, 0.0]), ("+Z up", [0.0, 0.0, 1.0]), ("-Z up", [0.0, 0.0, -1.0])];
+                            let now = match bd.build_direction {
+                                None => "Not set".to_string(),
+                                Some(d) => SIDES.iter().find(|s| s.1 == d).map_or_else(|| format!("{:.2}, {:.2}, {:.2}", d[0], d[1], d[2]), |s| s.0.into()),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label("Printed");
+                                egui::ComboBox::from_id_salt("eb-build").width(180.0).selected_text(now).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut bd.build_direction, None, "Not set");
+                                    for (t, d) in SIDES {
+                                        ui.selectable_value(&mut bd.build_direction, Some(d), t);
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Which way up the part is printed. With a printed material, the safety factor then uses the full strength along the layers and the lower one between them. Not set: the lower one counts everywhere.");
                             });
                         }
                         if bd.role == Role::KeepOut {
@@ -935,7 +954,7 @@ impl SimApp {
                         }
                     }
                     ui.label(RichText::new("Tip: drag X/Y/Z arrows in the 3D viewport to move.").small().color(p.weak));
-                    let differs = bd.name != orig.name || bd.role != orig.role || bd.clearance_mm != orig.clearance_mm || bd.op != orig.op || bd.material != orig.material || serde_json::to_value(&bd.shape).ok() != serde_json::to_value(&orig.shape).ok();
+                    let differs = bd.name != orig.name || bd.role != orig.role || bd.clearance_mm != orig.clearance_mm || bd.build_direction != orig.build_direction || bd.op != orig.op || bd.material != orig.material || serde_json::to_value(&bd.shape).ok() != serde_json::to_value(&orig.shape).ok();
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.add_enabled(differs, primary(&p, "Apply")).clicked() {
@@ -1093,6 +1112,7 @@ impl SimApp {
                 a["operation"] = json!(if bd.op == Op::Add { "add" } else { "subtract" });
                 a["role"] = json!(bd.role.label());
                 a["clearance_mm"] = json!(bd.clearance_mm);
+                a["build_direction"] = bd.build_direction.map_or(json!("none"), |d| json!(d));
             }
             if let Ok(Value::Object(map)) = serde_json::to_value(&bd.shape) {
                 for (k, v) in map {

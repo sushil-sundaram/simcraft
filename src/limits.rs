@@ -320,6 +320,8 @@ pub struct Physics<'a> {
     heat: Vec<HeatCase>,
     /// Stress limit per element [Pa] (infinite: not judged).
     allow: Vec<f64>,
+    /// Printed elements with their own strength along and between layers.
+    layers: Vec<Option<crate::strength::Layers>>,
     /// Displacement limits: nodes looked at.
     watch: Vec<Vec<u32>>,
 }
@@ -339,7 +341,7 @@ fn von_mises(s: &[f64; 6]) -> f64 {
 }
 
 /// Nodes within `d` mm of the faces.
-fn near_faces(mesh: &Mesh, faces: &[String], d: f64) -> Result<Vec<bool>> {
+pub(crate) fn near_faces(mesh: &Mesh, faces: &[String], d: f64) -> Result<Vec<bool>> {
     if faces.is_empty() {
         return Ok(vec![false; mesh.nodes.len()]);
     }
@@ -438,10 +440,12 @@ impl<'a> Physics<'a> {
             bail!("the temperature limit of {t} °C is not above the surroundings ({} °C)", c.base);
         }
         let mut allow = vec![f64::INFINITY; ne];
+        // a stress limit in MPa is a von Mises stress, whatever the direction
+        let layers: Vec<_> = (0..ne).map(|e| limits.stress_mpa.is_none().then(|| crate::strength::layers_of(model, mesh, e)).flatten()).collect();
         if limits.stress() {
             let near = near_faces(mesh, &limits.stress_away_from, limits.stress_away_mm.unwrap_or(2.0 * mesh.h))?;
             for e in (0..ne).filter(|&e| !void[e] && !mesh.elems[e].iter().all(|&n| near[n as usize])) {
-                let y = mesh.materials[mesh.elem_mat[e] as usize].yield_strength_mpa;
+                let y = layers[e].map_or(mesh.materials[mesh.elem_mat[e] as usize].yield_strength_mpa, |l| l.along);
                 allow[e] = 1e6 * limits.stress_mpa.unwrap_or_else(|| y / limits.safety_factor.unwrap_or(1.0));
             }
             if allow.iter().all(|a| a.is_infinite()) {
@@ -493,6 +497,7 @@ impl<'a> Physics<'a> {
             gravity,
             heat,
             allow,
+            layers,
             watch,
         };
         if structural && limits.frequency_hz.is_none() {
@@ -670,7 +675,7 @@ impl<'a> Physics<'a> {
                                 let eps: [f64; 6] = std::array::from_fn(|r| (0..24).map(|i| self.b0[i][r] * ue[i]).sum::<f64>() / self.h - if r < 3 { ath } else { 0.0 });
                                 let d = &self.d[self.mesh.elem_mat[e] as usize];
                                 let s: [f64; 6] = std::array::from_fn(|r| self.young(e) * (0..6).map(|c| d[r][c] * eps[c]).sum::<f64>());
-                                Some((s, von_mises(&s)))
+                                Some((s, self.layers[e].map_or_else(|| von_mises(&s), |l| l.judged2(&s).0.sqrt())))
                             })
                             .collect();
                         let trace = |e: usize, s: &[f64; 6]| (1.0 - 2.0 * self.mesh.materials[self.mesh.elem_mat[e] as usize].poisson_ratio) * (s[0] + s[1] + s[2]);
@@ -697,7 +702,10 @@ impl<'a> Physics<'a> {
                             let w = dv[e] / self.allow[e] * self.young(e) / q;
                             let mean = (s[0] + s[1] + s[2]) / 3.0;
                             let push = c * tr * (1.0 - 2.0 * self.mesh.materials[self.mesh.elem_mat[e] as usize].poisson_ratio);
-                            let dev: [f64; 6] = std::array::from_fn(|r| if r < 3 { a * 1.5 * (s[r] - mean) + push } else { a * 3.0 * s[r] });
+                            let dev: [f64; 6] = match self.layers[e] {
+                                Some(l) => l.judged2(&s).1.map(|v| a * v),
+                                None => std::array::from_fn(|r| if r < 3 { a * 1.5 * (s[r] - mean) + push } else { a * 3.0 * s[r] }),
+                            };
                             let mi = self.mesh.elem_mat[e] as usize;
                             let dd: [f64; 6] = std::array::from_fn(|c| (0..6).map(|r| self.d[mi][r][c] * dev[r]).sum());
                             let en = &self.mesh.elems[e];
@@ -1112,14 +1120,16 @@ fn check_inner(model: &Model, mesh: &Mesh, cases: &[Case], limits: &Limits, wall
                 judge(out, c.of("Highest stress"), v, l, "MPa", false, v / l);
             }
             if let Some(l) = limits.safety_factor {
-                let mut strength = vec![f64::INFINITY; vm.len()];
-                for (e, en) in mesh.elems.iter().enumerate() {
-                    let y = mesh.materials[mesh.elem_mat[e] as usize].yield_strength_mpa;
-                    for &n in en {
-                        strength[n as usize] = strength[n as usize].min(y);
+                let sf = match (walls, &res.safety) {
+                    (None, Some(s)) if s.len() == vm.len() => s.clone(),
+                    // inside lattice walls layers cross the load at every angle: the weakest strength counts
+                    _ => {
+                        let mut plain = model.clone();
+                        plain.bodies.iter_mut().for_each(|b| b.build_direction = None);
+                        crate::strength::safety(&plain, mesh, &[], vm, false, |m| m.yield_strength_mpa)
                     }
-                }
-                let v = (0..vm.len()).filter(|&n| !near[n]).map(|n| if vm[n].is_nan() { f64::NAN } else { (strength[n] / vm[n].max(1e-12)).min(15.0) }).fold(15.0, |m: f64, v| if v.is_nan() || m.is_nan() { f64::NAN } else { m.min(v) });
+                };
+                let v = (0..vm.len()).filter(|&n| !near[n]).map(|n| sf[n]).fold(15.0, |m: f64, v| if v.is_nan() || m.is_nan() { f64::NAN } else { m.min(v) });
                 judge(out, c.of("Lowest safety factor"), v, l, "", true, l / v);
             }
             // a case without loads (only a vibration limit) has nothing to tell
@@ -1243,6 +1253,24 @@ mod tests {
             ],
         );
         gradients(&m, &mesh, &[CaseSpec { name: "warm".into(), weight: Some(2.0), temperature_c: Some(60.0) }], &all_limits());
+    }
+
+    /// Printed bodies, judged along and between tilted layers.
+    #[test]
+    fn gradients_with_layers() {
+        let (mut m, mut mesh) = setup("static_structural", &[("add_fixed_support", json!({"faces": ["A.xmin"]})), ("add_force", json!({"faces": ["B.xmax"], "vector": [30, 30, -50]}))]);
+        let mesh = std::sync::Arc::make_mut(&mut mesh);
+        for x in &mut mesh.materials {
+            (x.yield_strength_mpa, x.strength_along_layers_mpa) = (22.0, Some(38.0));
+        }
+        let cs = cases(&m, &[]).unwrap();
+        let limits = Limits { safety_factor: Some(2.0), ..Default::default() };
+        let plain = Physics::new(&m, mesh, &cs, &limits, &vec![false; mesh.elems.len()]).unwrap();
+        assert!(plain.layers.iter().all(|l| l.is_none()));
+        for d in [[0.0, 0.0, 1.0], [0.8, 0.0, 0.6], [1.0, 0.0, 0.0]] {
+            m.bodies.iter_mut().for_each(|b| b.build_direction = Some(d));
+            gradients_of(&Physics::new(&m, mesh, &cs, &limits, &vec![false; mesh.elems.len()]).unwrap(), mesh);
+        }
     }
 
     #[test]

@@ -48,6 +48,7 @@ pub mod shell;
 pub mod skin;
 pub mod sparse;
 pub mod step;
+pub mod strength;
 pub mod study;
 pub mod surrogate;
 pub mod topo;

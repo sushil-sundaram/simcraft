@@ -261,7 +261,7 @@ impl Session {
                 .map(|b| b.material.clone())
                 .unwrap_or_else(default_material),
         };
-        self.model.bodies.push(Body { name: name.clone(), shape, op, material, role, clearance_mm: 0.0 });
+        self.model.bodies.push(Body { name: name.clone(), shape, op, material, role, clearance_mm: 0.0, build_direction: None });
         self.touch_geometry();
         self.log(format!("Added body '{name}' ({})", if op == Op::Add { "add" } else { "subtract" }));
         Ok(name)
@@ -271,7 +271,9 @@ impl Session {
         let (op, role, clearance_mm) = (op(a)?, role(a)?.unwrap_or_default(), opt_num(a, "clearance_mm").unwrap_or(0.0));
         check_role(&shape, op, role, clearance_mm)?;
         let n = self.add_body_role(name, kind, shape, op, opt_str(a, "material"), role)?;
-        self.model.bodies.last_mut().unwrap().clearance_mm = clearance_mm;
+        let up = build_direction(a)?.flatten();
+        let b = self.model.bodies.last_mut().unwrap();
+        (b.clearance_mm, b.build_direction) = (clearance_mm, up);
         Ok(n)
     }
     pub fn resolve_material(&self, name: &str) -> Result<Material> {
@@ -310,7 +312,7 @@ impl Session {
             .model
             .bodies
             .iter()
-            .map(|b| json!({"name": b.name, "operation": b.op, "role": b.role.label(), "clearance_mm": b.clearance_mm, "material": b.material, "shape": b.shape}))
+            .map(|b| json!({"name": b.name, "operation": b.op, "role": b.role.label(), "clearance_mm": b.clearance_mm, "build_direction": b.build_direction, "material": b.material, "shape": b.shape}))
             .collect();
         let loads: Vec<Value> = self
             .model
@@ -974,6 +976,25 @@ fn role(a: &Value) -> Result<Option<Role>> {
         Some(r) => bail!("role must be design, keep, keep_out or start, got '{r}'"),
     }))
 }
+/// `build_direction` of a tool call: a side, a vector, or "none".
+fn build_direction(a: &Value) -> Result<Option<Option<V3>>> {
+    match a.get("build_direction") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s == "none" => Ok(Some(None)),
+        Some(Value::String(s)) => {
+            let d = crate::manufacture::Dir::parse(s).or_else(|| crate::manufacture::Dir::parse(&format!("+{s}"))).ok_or_else(|| anyhow!("build_direction must be \"+x\" to \"-z\", a vector [x, y, z] or \"none\", got \"{s}\""))?;
+            Ok(Some(Some(std::array::from_fn(|i| if i != d.axis { 0.0 } else if d.positive { 1.0 } else { -1.0 }))))
+        }
+        Some(_) => {
+            let v = v3(a, "build_direction")?;
+            let l = crate::geometry::norm(v);
+            if !(l.is_finite() && l > 1e-9) {
+                bail!("build_direction must not be zero");
+            }
+            Ok(Some(Some(v.map(|x| x / l))))
+        }
+    }
+}
 fn check_role(shape: &Shape, op: Op, role: Role, clearance_mm: f64) -> Result<()> {
     if op == Op::Subtract && !matches!(role, Role::Solid) {
         bail!("only added bodies have a role: a '{}' body cannot also subtract", role.label());
@@ -1007,7 +1028,7 @@ fn field_arg(a: &Value) -> Result<Option<Field>> {
 }
 
 /// Tools that read the 3D mesh and its results.
-const THREE_D_TOOLS: [&str; 4] = ["probe", "plot_path", "export_vtk", "fatigue_life"];
+const THREE_D_TOOLS: [&str; 5] = ["probe", "compare_build_directions", "plot_path", "export_vtk", "fatigue_life"];
 
 fn tool_may_mutate(tool: &str) -> bool {
     matches!(
@@ -1350,6 +1371,7 @@ impl Core {
                 let base = opt_str(a, "based_on").map(|b| s.resolve_material(b)).transpose()?.unwrap_or_else(|| material::library()[0].clone());
                 let mut m = base;
                 m.name = name.to_string();
+                let old_yield = m.yield_strength_mpa;
                 let set = |k: &str, f: &mut f64| {
                     if let Some(v) = opt_num(a, k) {
                         *f = v;
@@ -1370,6 +1392,21 @@ impl Core {
                 set("electrical_conductivity", &mut m.electrical_conductivity);
                 set("relative_permeability", &mut m.relative_permeability);
                 set("loss_tangent", &mut m.loss_tangent);
+                // 0 takes a layer strength away; a new weakest strength without them makes those of the base wrong
+                if opt_num(a, "yield_strength_mpa").is_some_and(|y| y != old_yield) {
+                    (m.strength_along_layers_mpa, m.layer_shear_strength_mpa) = (None, None);
+                }
+                for (k, f) in [("strength_along_layers_mpa", &mut m.strength_along_layers_mpa), ("layer_shear_strength_mpa", &mut m.layer_shear_strength_mpa)] {
+                    if let Some(v) = number(a, k, "define_material")? {
+                        if v < 0.0 {
+                            bail!("{k} must be 0 (not known) or more");
+                        }
+                        *f = (v > 0.0).then_some(v);
+                    }
+                }
+                if m.strength_along_layers_mpa.is_some_and(|v| v < m.yield_strength_mpa) {
+                    bail!("strength_along_layers_mpa must be at least yield_strength_mpa, which is the strength between layers (the weakest one)");
+                }
                 // an edited material keeps its price; that of the one it is based on would be a wrong guess for a new one
                 let known = s.model.materials().into_iter().find(|x| x.name == name).and_then(|x| x.price_per_kg);
                 m.price_per_kg = number(a, "price_per_kg", "define_material")?.or(known);
@@ -2102,6 +2139,9 @@ impl Core {
                 if let Some(c) = opt_num(a, "clearance_mm") {
                     b.clearance_mm = c;
                 }
+                if let Some(d) = build_direction(a)? {
+                    b.build_direction = d;
+                }
                 check_role(&b.shape, b.op, b.role, b.clearance_mm)?;
                 if b.role.is_marker() && !old.role.is_marker() {
                     let prefix = format!("{}.", b.name.to_lowercase());
@@ -2170,7 +2210,7 @@ impl Core {
                 }
                 s.touch_geometry();
                 s.log(format!("Edited body '{}'", b.name));
-                Ok(Output::json(json!({"edited": b.name, "shape": b.shape, "material": b.material, "operation": b.op, "role": b.role.label(), "clearance_mm": b.clearance_mm})))
+                Ok(Output::json(json!({"edited": b.name, "shape": b.shape, "material": b.material, "operation": b.op, "role": b.role.label(), "clearance_mm": b.clearance_mm, "build_direction": b.build_direction})))
             }
             "edit_load" => {
                 let id = num(a, "id")? as u32;
@@ -2264,6 +2304,10 @@ impl Core {
                         let ax = axis(a)?.idx();
                         let at = opt_num(a, "at").unwrap_or(0.0);
                         let shape = mirror_shape(&src.shape, ax, at)?;
+                        let mut src = src.clone();
+                        if let Some(d) = &mut src.build_direction {
+                            d[ax] = -d[ax];
+                        }
                         if a.get("copy").and_then(|v| v.as_bool()).unwrap_or(true) {
                             let n = s.unique_name(&format!("{}_mirror", src.name));
                             s.model.bodies.push(Body { name: n.clone(), shape, ..src.clone() });
@@ -2271,6 +2315,7 @@ impl Core {
                         } else {
                             let b = s.model.bodies.iter_mut().find(|b| b.name == src.name).unwrap();
                             b.shape = shape;
+                            b.build_direction = src.build_direction;
                             made.push(src.name.clone());
                         }
                     }
@@ -2398,6 +2443,14 @@ impl Core {
                     }
                 }
                 Ok(Output::json(json!({"requested_point_mm": p, "nearest_node_mm": m.nodes[n], "values": vals})))
+            }
+            "compare_build_directions" => {
+                if s.results_stale {
+                    bail!("the setup changed since the last solve: solve again first");
+                }
+                let (Some(r), Some(m)) = (s.results.clone(), s.mesh.clone()) else { bail!("no results yet; run solve") };
+                let away: Vec<String> = a.get("stress_away_from").map(|v| serde_json::from_value(v.clone())).transpose().map_err(|_| anyhow!("stress_away_from must be a list of faces"))?.unwrap_or_default();
+                Ok(Output::json(crate::strength::compare(&s.model, &m, &r, opt_str(a, "body"), &away, number(a, "stress_away_mm", "compare_build_directions")?)?))
             }
             "plot_path" => {
                 let r = s.results.clone().ok_or_else(|| anyhow!("no results yet; run solve"))?;
@@ -2972,6 +3025,14 @@ impl Core {
                 crate::topo::spare_sources(&model, &outputs)?;
                 let settings = topology_settings(a)?;
                 let latticed = settings.lattice.is_some();
+                let build_direction = match &settings.rules.making.process {
+                    _ if latticed => None,
+                    Some(crate::manufacture::Process::Fdm { direction: d, .. }) => {
+                        let own = model.bodies.iter().find(|b| b.role.is_solid() && b.op == Op::Add).and_then(|b| b.build_direction);
+                        Some(own.unwrap_or(std::array::from_fn(|i| if i != d.axis { 0.0 } else if d.positive { 1.0 } else { -1.0 })))
+                    }
+                    _ => None,
+                };
                 let crate::topo::Made { tr, triangles: ntri, step_path, mass_kg: mass, section_path } = crate::topo::make(&model, &mesh, &settings, &path, step_path.as_deref(), prog)?;
                 let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if s.geom_rev != plain_rev {
@@ -3003,6 +3064,7 @@ impl Core {
                     stl_path: Some(path),
                     step_path,
                     section_path,
+                    build_direction,
                     regions: tr.regions,
                     history_label: tr.history_label.clone(),
                     limits: tr.limits,
@@ -3530,6 +3592,7 @@ pub fn tool_defs() -> Vec<Value> {
     let v3s = |d: &str| json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": d});
     let faces = json!({"type": "array", "items": {"type": "string"}, "description": "Face names from list_faces (e.g. \"Plate.zmin\", \"Hole.side\"), a body name for all its faces, bbox.xmin..bbox.zmax for the extreme planar faces, or \"all\"."});
     let op = json!({"type": "string", "enum": ["add", "subtract"], "description": "add = union material, subtract = cut a hole/pocket. Bodies are applied in order."});
+    let build = json!({"description": "Printed bodies: the way up on the print bed, \"+x\" to \"-z\", a vector, or \"none\". With a material that knows its strength along the layers, safety factors then judge each direction on its own"});
     let role = json!({"type": "string", "enum": ["design", "keep", "keep_out", "start"], "description": "What topology_optimize may do here. design (default): material it may remove. keep: material that always stays. keep_out: space that stays empty (another part, a cable, a tool path). start: where the first material is placed. keep_out and start bodies are not meshed and do not affect ordinary solves."});
     let clear = json!({"type": "number", "description": "keep_out only: extra empty space on every side, mm (default 0)"});
     let mat = json!({"type": "string", "description": "Material name (see list_materials). Default: previous body's material or Structural Steel."});
@@ -3546,17 +3609,17 @@ pub fn tool_defs() -> Vec<Value> {
         t("get_status", "Solver progress, last error and recent log lines.", json!({}), &[]),
         t("preflight", "Pre-solve readiness check against physics solver requirements (supports, loads, enclosures, mesh wavelength).", json!({}), &[]),
         t("new_model", "Discard everything and start an empty model.", json!({}), &[]),
-        t("add_box", "Add a rectangular block (mm). Faces: <name>.xmin/xmax/ymin/ymax/zmin/zmax.", json!({"name": name, "min": v3s("Min corner [x,y,z] mm (default origin)"), "size": v3s("Size [dx,dy,dz] mm"), "operation": op, "role": role, "clearance_mm": clear, "material": mat}), &["size"]),
-        t("add_cylinder", "Add a cylinder (mm) or, with operation=subtract, drill a hole. Faces: <name>.side/bottom/top.", json!({"name": name, "base": v3s("Centre of the bottom cap [x,y,z] mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number", "description": "Length along the axis from base"}, "operation": op, "role": role, "clearance_mm": clear, "material": mat}), &["radius", "height"]),
+        t("add_box", "Add a rectangular block (mm). Faces: <name>.xmin/xmax/ymin/ymax/zmin/zmax.", json!({"name": name, "min": v3s("Min corner [x,y,z] mm (default origin)"), "size": v3s("Size [dx,dy,dz] mm"), "operation": op, "role": role, "clearance_mm": clear, "build_direction": build, "material": mat}), &["size"]),
+        t("add_cylinder", "Add a cylinder (mm) or, with operation=subtract, drill a hole. Faces: <name>.side/bottom/top.", json!({"name": name, "base": v3s("Centre of the bottom cap [x,y,z] mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number", "description": "Length along the axis from base"}, "operation": op, "role": role, "clearance_mm": clear, "build_direction": build, "material": mat}), &["radius", "height"]),
         t("add_plate", "Add a flat sheet body meshed with shell elements (MITC4): the parallelogram corner 'origin' + s·u + t·v, with 'thickness' mm. For thin walls, panels and sheet metal (thickness ≪ width). Selectors: <name>.face (surface, normal u × v; pressure pushes against the normal), <name>.edge0 (t = 0, along u), edge1 (s = 1), edge2 (t = 1), edge3 (s = 0), <name>.corner0..3 at (0,0), (1,0), (1,1), (0,1). On edges: fixed support = clamped, displacement 0 = simply supported (rotation free), symmetry = edge in a symmetry plane. Overlap or touch a solid to bond the sheet to it. Static structural and modal only.", json!({"name": name, "origin": v3s("Corner [x,y,z] mm"), "u": v3s("First edge vector mm, e.g. [100,0,0]"), "v": v3s("Second edge vector mm, e.g. [0,50,0]"), "thickness": {"type": "number", "description": "Shell thickness mm"}, "material": mat}), &["u", "v", "thickness"]),
         t("add_cylinder_shell", "Add a cylindrical sheet (shell elements, MITC4): mid-surface radius 'radius' around 'axis' from 'base', 'length' long, spanning span_deg degrees from start_deg (360 = closed tube; the angle is measured from the next axis: z→x, x→y, y→z). For pipes, tanks, curved panels. Selectors: <name>.face; edge0 (base arc), edge1 (end line), edge2 (far arc), edge3 (start line), corner0..3 (open panels only; a closed tube has edge0 and edge2). Static structural and modal only.", json!({"name": name, "base": v3s("Centre of the base circle [x,y,z] mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number", "description": "Mid-surface radius mm"}, "length": {"type": "number"}, "start_deg": {"type": "number"}, "span_deg": {"type": "number", "description": "Angular extent (default 360)"}, "thickness": {"type": "number", "description": "Shell thickness mm"}, "material": mat}), &["radius", "length", "thickness"]),
-        t("add_sphere", "Add a sphere (mm). Face: <name>.surface.", json!({"name": name, "center": v3s("Centre mm"), "radius": {"type": "number"}, "operation": op, "role": role, "clearance_mm": clear, "material": mat}), &["radius"]),
+        t("add_sphere", "Add a sphere (mm). Face: <name>.surface.", json!({"name": name, "center": v3s("Centre mm"), "radius": {"type": "number"}, "operation": op, "role": role, "clearance_mm": clear, "build_direction": build, "material": mat}), &["radius"]),
         t("import_kicad", "Import a KiCad PCB (.kicad_pcb, KiCad 5–10): board outline and stack-up become a 'Board' body whose copper (tracks, pads, filled zones, vias) is homogenised per cell into orthotropic thermal conductivity; footprints larger than min_component_area_mm2 become component boxes named by reference (U1, Q2…). 'power' {reference: watts} adds heat sources. Then add convection/temperature boundaries (thermal) or an air enclosure + inlet (conjugate_heat_transfer). Board lies in XY, z from 0 to the thickness; top parts above, bottom parts below. Save the board in KiCad with zones filled.", json!({"path": {"type": "string"}, "name": {"type": "string", "description": "board body name (default Board)"}, "power": {"type": "object", "additionalProperties": {"type": "number"}, "description": "e.g. {\"U1\": 1.5, \"Q1\": 0.8} watts"}, "heights": {"type": "object", "additionalProperties": {"type": "number"}, "description": "component heights in mm by reference"}, "components": {"type": "boolean", "description": "create component boxes (default true)"}, "component_height_mm": {"type": "number", "description": "default component height (1 mm)"}, "min_component_area_mm2": {"type": "number", "description": "skip footprints smaller than this unless listed in power/heights (default 4)"}, "offset": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, "material": {"type": "string", "description": "laminate (default FR-4)"}}), &["path"]),
         t("pcb_nets", "List the nets of a KiCad board with their pads (REFERENCE.PAD), to choose 'from' / 'to' for pcb_dc. Uses the imported board unless 'path' is given.", json!({"path": {"type": "string"}}), &[]),
         t("pcb_dc", "DC current in one net of a KiCad board: resistance and voltage drop between two pads, Joule power, peak current density and where it occurs, current and IPC-2221 temperature rise of the tracks that carry it, and via currents. Pads are REFERENCE.PAD (e.g. U1.3 → J2.1). Uses the imported board's file unless 'path' is given.", json!({"path": {"type": "string", "description": ".kicad_pcb (default: the imported board)"}, "net": {"type": "string", "description": "net name (default: the net of 'from')"}, "from": {"type": "string", "description": "source pad, e.g. U1.3"}, "to": {"type": "string", "description": "sink pad, e.g. J2.1"}, "current": {"type": "number", "description": "amps (default 1)"}, "temperature_c": {"type": "number", "description": "copper temperature for resistivity (default 20 °C)"}}), &["from", "to"]),
-        t("import_stl", "Import a closed STL solid (e.g. exported from SolidCraft / Fusion 360). Smooth regions become faces <name>.face0, face1 …", json!({"path": {"type": "string", "description": "Absolute path to .stl"}, "scale": {"type": "number", "description": "Multiply coordinates (use 1000 if the STL is in metres)"}, "offset": v3s("Translation mm"), "name": name, "operation": op, "role": role, "clearance_mm": clear, "material": mat}), &["path"]),
-        t("import_step", "Import a STEP CAD solid or multi-part assembly (.step / .stp). Open surfaces (surface models, sheet metal mid-surfaces) become sheet bodies meshed with shell elements of the given 'thickness'; their boundary loops are <name>.edge0, edge1, … (longest first). Automatically converts STEP length units (mm, m, in…) to millimetres, preserves assembly placements and part names, and keeps exact B-rep surfaces for boundary fitting.", json!({"path": {"type": "string", "description": "Path to .step or .stp"}, "scale": {"type": "number", "description": "Optional extra scale factor on top of STEP unit conversion (default 1.0)"}, "offset": v3s("Translation mm"), "name": {"type": "string", "description": "Body name (single solid) or name prefix (assembly)"}, "thickness": {"type": "number", "description": "Shell thickness mm for open surfaces (sheet bodies), default 1"}, "operation": op, "role": role, "clearance_mm": clear, "material": mat}), &["path"]),
-        t("edit_body", "Change an existing body: any shape field (box: min, size; cylinder: base, axis, radius, height; sphere: center, radius; STL/STEP: scale, offset; board: offset; plate: origin, u, v, thickness; cylindrical sheet: base, axis, radius, length, start_deg, span_deg, thickness; STEP sheet: thickness), material, operation (add/subtract), role (design/keep/keep_out/start), clearance_mm or new_name (loads on it follow the rename). Undoable.", json!({"name": {"type": "string"}, "new_name": {"type": "string"}, "material": {"type": "string"}, "role": role, "clearance_mm": clear, "operation": {"type": "string", "enum": ["add", "subtract"]}, "min": v3s("box corner mm"), "size": v3s("box size mm"), "base": v3s("cylinder base centre mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number"}, "center": v3s("sphere centre mm"), "scale": {"type": "number"}, "offset": v3s("STL / STEP / board offset mm"), "origin": v3s("plate corner mm"), "u": v3s("plate edge u mm"), "v": v3s("plate edge v mm"), "thickness": {"type": "number", "description": "sheet thickness mm"}, "length": {"type": "number", "description": "cylindrical sheet length mm"}, "start_deg": {"type": "number"}, "span_deg": {"type": "number"}}), &["name"]),
+        t("import_stl", "Import a closed STL solid (e.g. exported from SolidCraft / Fusion 360). Smooth regions become faces <name>.face0, face1 …", json!({"path": {"type": "string", "description": "Absolute path to .stl"}, "scale": {"type": "number", "description": "Multiply coordinates (use 1000 if the STL is in metres)"}, "offset": v3s("Translation mm"), "name": name, "operation": op, "role": role, "clearance_mm": clear, "build_direction": build, "material": mat}), &["path"]),
+        t("import_step", "Import a STEP CAD solid or multi-part assembly (.step / .stp). Open surfaces (surface models, sheet metal mid-surfaces) become sheet bodies meshed with shell elements of the given 'thickness'; their boundary loops are <name>.edge0, edge1, … (longest first). Automatically converts STEP length units (mm, m, in…) to millimetres, preserves assembly placements and part names, and keeps exact B-rep surfaces for boundary fitting.", json!({"path": {"type": "string", "description": "Path to .step or .stp"}, "scale": {"type": "number", "description": "Optional extra scale factor on top of STEP unit conversion (default 1.0)"}, "offset": v3s("Translation mm"), "name": {"type": "string", "description": "Body name (single solid) or name prefix (assembly)"}, "thickness": {"type": "number", "description": "Shell thickness mm for open surfaces (sheet bodies), default 1"}, "operation": op, "role": role, "clearance_mm": clear, "build_direction": build, "material": mat}), &["path"]),
+        t("edit_body", "Change an existing body: any shape field (box: min, size; cylinder: base, axis, radius, height; sphere: center, radius; STL/STEP: scale, offset; board: offset; plate: origin, u, v, thickness; cylindrical sheet: base, axis, radius, length, start_deg, span_deg, thickness; STEP sheet: thickness), material, operation (add/subtract), role (design/keep/keep_out/start), clearance_mm, build_direction or new_name (loads on it follow the rename). Undoable.", json!({"name": {"type": "string"}, "new_name": {"type": "string"}, "material": {"type": "string"}, "role": role, "clearance_mm": clear, "build_direction": build, "operation": {"type": "string", "enum": ["add", "subtract"]}, "min": v3s("box corner mm"), "size": v3s("box size mm"), "base": v3s("cylinder base centre mm"), "axis": {"type": "string", "enum": ["x", "y", "z"]}, "radius": {"type": "number"}, "height": {"type": "number"}, "center": v3s("sphere centre mm"), "scale": {"type": "number"}, "offset": v3s("STL / STEP / board offset mm"), "origin": v3s("plate corner mm"), "u": v3s("plate edge u mm"), "v": v3s("plate edge v mm"), "thickness": {"type": "number", "description": "sheet thickness mm"}, "length": {"type": "number", "description": "cylindrical sheet length mm"}, "start_deg": {"type": "number"}, "span_deg": {"type": "number"}}), &["name"]),
         t("edit_load", "Change an existing support or load by id (see get_model): any of its fields, e.g. {id: 3, vector: [0, 0, -500]}, {id: 2, value_mpa: 4}, {id: 5, faces: [\"Plate.xmax\"]}. Undoable.", json!({"id": {"type": "integer"}}), &["id"]),
         t("transform_body", "Move, copy, pattern or mirror a body. move/copy/pattern use 'translate' [dx, dy, dz] mm (pattern: 'count' instances in total, each step 'translate' further); mirror uses 'axis' and the plane coordinate 'at' (copy: true by default). Copies get new names and no loads.", json!({"name": {"type": "string"}, "mode": {"type": "string", "enum": ["move", "copy", "pattern", "mirror"]}, "translate": v3s("offset mm"), "count": {"type": "integer"}, "axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number", "description": "mirror plane coordinate mm"}, "copy": {"type": "boolean"}}), &["name", "mode"]),
         t("get_help", "Read the SimCraft user guide: no arguments = table of contents; 'topic' = one section with its subsections (a number like '7' or a name like 'meshing', 'fatigue', 'KiCad'); 'query' = search the whole guide (ranked sections with snippets). Use it to learn how an analysis, load or result works.", json!({"topic": {"type": "string"}, "query": {"type": "string"}}), &[]),
@@ -3564,7 +3627,7 @@ pub fn tool_defs() -> Vec<Value> {
         t("redo", "Redo the last undone change.", json!({}), &[]),
         t("remove_body", "Delete a body by name.", json!({"name": {"type": "string"}}), &["name"]),
         t("list_materials", "List the engineering materials library with properties.", json!({}), &[]),
-        t("define_material", "Create or overwrite a custom material. Unspecified properties come from 'based_on' (default Structural Steel).", json!({"name": {"type": "string"}, "price_per_kg": {"type": "number", "description": "raw material price for explore_outcomes, in the currency of the rates"}, "bh_curve": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Magnetisation curve [[H A/m, B T], …], both rising (motor analysis)"}, "iron_loss": {"type": "object", "description": "Loss of the steel sheet in W/kg = k_h·f·B^beta + k_e·(f·B)²: {k_h, beta, k_e}"}, "based_on": {"type": "string"}, "fatigue_strength_coefficient_mpa": {"type": "number", "description": "Basquin σf' (0 = estimate)"}, "fatigue_exponent": {"type": "number", "description": "Basquin b, negative (e.g. -0.09)"}, "endurance_limit_mpa": {"type": "number"}, "relative_permittivity": {"type": "number", "description": "εr"}, "electrical_conductivity": {"type": "number", "description": "S/m"}, "relative_permeability": {"type": "number", "description": "μr"}, "loss_tangent": {"type": "number", "description": "dielectric tan δ at the RF frequency (full-wave EM)"}, "youngs_modulus_gpa": {"type": "number"}, "poisson_ratio": {"type": "number"}, "density": {"type": "number", "description": "kg/m³"}, "yield_strength_mpa": {"type": "number"}, "ultimate_strength_mpa": {"type": "number"}, "thermal_conductivity": {"type": "number", "description": "W/(m·K)"}, "thermal_expansion": {"type": "number", "description": "1/K"}, "specific_heat": {"type": "number"}, "conductivity_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "k vs T: [[°C, W/(m·K)], …] (linear between points)"}, "specific_heat_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "c vs T: [[°C, J/(kg·K)], …]"}, "hyperelastic_model": {"type": "string", "enum": ["neo_hookean", "mooney_rivlin", "yeoh", "none"], "description": "Rubber / silicone strain-energy model for large-deflection analyses (none = remove). Give constants c10_mpa… or test data to fit; poisson_ratio sets the compressibility (0.49 typical for rubber); E is set to the initial modulus for linear analyses"}, "c10_mpa": {"type": "number"}, "c01_mpa": {"type": "number", "description": "Mooney–Rivlin C01"}, "c20_mpa": {"type": "number", "description": "Yeoh C20"}, "c30_mpa": {"type": "number", "description": "Yeoh C30"}, "uniaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Uniaxial tension/compression test: [[stretch λ = L/L0, nominal stress MPa], …]; fits hyperelastic_model (default yeoh) by least squares"}, "biaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Equibiaxial test: [[stretch, nominal stress MPa], …] (fitted together with uniaxial_data)"}}), &["name"]),
+        t("define_material", "Create or overwrite a custom material. Unspecified properties come from 'based_on' (default Structural Steel).", json!({"name": {"type": "string"}, "price_per_kg": {"type": "number", "description": "raw material price for explore_outcomes, in the currency of the rates"}, "bh_curve": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Magnetisation curve [[H A/m, B T], …], both rising (motor analysis)"}, "iron_loss": {"type": "object", "description": "Loss of the steel sheet in W/kg = k_h·f·B^beta + k_e·(f·B)²: {k_h, beta, k_e}"}, "based_on": {"type": "string"}, "strength_along_layers_mpa": {"type": "number", "description": "Printed materials: strength along the layers. yield_strength_mpa is then the strength between layers. Used on bodies with a build_direction; 0 = not known"}, "layer_shear_strength_mpa": {"type": "number", "description": "Shear strength between layers (0 = yield_strength_mpa / √3)"}, "fatigue_strength_coefficient_mpa": {"type": "number", "description": "Basquin σf' (0 = estimate)"}, "fatigue_exponent": {"type": "number", "description": "Basquin b, negative (e.g. -0.09)"}, "endurance_limit_mpa": {"type": "number"}, "relative_permittivity": {"type": "number", "description": "εr"}, "electrical_conductivity": {"type": "number", "description": "S/m"}, "relative_permeability": {"type": "number", "description": "μr"}, "loss_tangent": {"type": "number", "description": "dielectric tan δ at the RF frequency (full-wave EM)"}, "youngs_modulus_gpa": {"type": "number"}, "poisson_ratio": {"type": "number"}, "density": {"type": "number", "description": "kg/m³"}, "yield_strength_mpa": {"type": "number"}, "ultimate_strength_mpa": {"type": "number"}, "thermal_conductivity": {"type": "number", "description": "W/(m·K)"}, "thermal_expansion": {"type": "number", "description": "1/K"}, "specific_heat": {"type": "number"}, "conductivity_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "k vs T: [[°C, W/(m·K)], …] (linear between points)"}, "specific_heat_table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "c vs T: [[°C, J/(kg·K)], …]"}, "hyperelastic_model": {"type": "string", "enum": ["neo_hookean", "mooney_rivlin", "yeoh", "none"], "description": "Rubber / silicone strain-energy model for large-deflection analyses (none = remove). Give constants c10_mpa… or test data to fit; poisson_ratio sets the compressibility (0.49 typical for rubber); E is set to the initial modulus for linear analyses"}, "c10_mpa": {"type": "number"}, "c01_mpa": {"type": "number", "description": "Mooney–Rivlin C01"}, "c20_mpa": {"type": "number", "description": "Yeoh C20"}, "c30_mpa": {"type": "number", "description": "Yeoh C30"}, "uniaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Uniaxial tension/compression test: [[stretch λ = L/L0, nominal stress MPa], …]; fits hyperelastic_model (default yeoh) by least squares"}, "biaxial_data": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "Equibiaxial test: [[stretch, nominal stress MPa], …] (fitted together with uniaxial_data)"}}), &["name"]),
         t("set_material", "Assign a material to bodies (all bodies if 'bodies' omitted).", json!({"material": {"type": "string"}, "bodies": {"type": "array", "items": {"type": "string"}}}), &["material"]),
         t("set_analysis", "Choose the analysis system and its settings. Structural: static_structural, modal, linear_buckling, transient_structural, nonlinear_structural (plasticity), harmonic_response (forces/pressures are amplitudes), response_spectrum and random_vibration (base excitation; supports only, give 'table' and 'direction'). Follow with fatigue_life for S-N fatigue. Thermal: steady_thermal, transient_thermal, thermal_stress. Electromagnetic: electrostatic, current_flow, thermal_electric, magnetostatic (needs enclosure), eddy_current (AC coil at ac_frequency_hz: induced currents, skin effect and time-averaged losses in solid conductors, coil inductance and AC resistance per turn²; coil windings are stranded; needs enclosure) and induction_heating (eddy_current + transient heating of the conductors over end_time; add convection / radiation for cooling). Full-wave EM: full_wave_em (FDTD at one frequency: E field, absorbed power, SAR; needs an enclosure = the cavity or air box, and an RF port via add_port), broadband_em (one pulse over freq_min_ghz..freq_max_ghz: S-parameters, input impedance, VSWR and resonances at lumped ports via add_lumped_port; with em_boundary open also the radiated-emissions spectrum at 3 m / 10 m vs FCC / CISPR limits, optionally over a ground plane) and microwave_heating (full_wave_em + transient heating of the solids over end_time). Fluids: fluid (needs enclosure) and conjugate_heat_transfer (flow + temperature in fluid and solids: electronics cooling, heat sinks; add_heat_generation in the parts, add_inlet with temperature, add_gravity for natural convection/buoyancy).", json!({"type": {"type": "string", "enum": AnalysisType::all().iter().map(|a| a.key()).collect::<Vec<_>>()}, "modes": {"type": "integer", "description": "Number of modes for modal / buckling (default 6)"}, "reference_temperature": {"type": "number", "description": "Stress-free temperature °C (default 22)"}, "end_time": {"type": "number", "description": "Transient end time [s] (default 1)"}, "time_steps": {"type": "integer", "description": "Transient time steps (default 50)"}, "initial_temperature": {"type": "number", "description": "Transient thermal start temperature °C"}, "damping_ratio": {"type": "number", "description": "Transient structural damping ratio (default 0.02)"}, "load_steps": {"type": "integer", "description": "Nonlinear / large-deflection load steps (default 10; increments are cut back automatically when Newton does not converge)"}, "large_deflection": {"type": "boolean", "description": "static_structural: large deflection (geometric nonlinearity): large rotations and strains, rubber / silicone hyperelastic materials, follower pressure that turns with the surface (pneumatic soft actuators, seals, snap fits, thin flexures). Solved by Newton iterations over load_steps; the load slider shows each load level at true scale. Default false"}, "max_iterations": {"type": "integer", "description": "CFD pseudo-time iterations (default 3000)"}, "boundary_fit": {"type": "boolean", "description": "Structural, thermal, modal and vibration analyses: move surface nodes onto the true curved/off-grid surfaces for accurate peak stresses, heat flows and frequencies (default true; buckling, plasticity, EM, CFD and PCB models use plain voxels)"}, "turbulence": {"type": "string", "enum": ["laminar", "lvel", "sst"], "description": "CFD turbulence model: laminar (default), lvel (algebraic wall-distance model, good for electronics enclosures) or sst (k-ω SST two-equation model with wall functions: separated and external flows)"}, "flow_time": {"type": "string", "enum": ["steady", "transient"], "description": "CFD: steady (default) or transient — implicit time stepping over end_time in time_steps steps: instantaneous frames (scrub with the time slider), time-averaged velocity / pressure / temperature, force history and shedding frequency"}, "inner_iterations": {"type": "integer", "description": "Transient CFD: max SIMPLE iterations per time step (default 25)"}, "average_from": {"type": "number", "description": "Transient CFD: time averaging starts at this fraction of end_time (default 0.5)"}, "cfd_scheme": {"type": "string", "enum": ["auto", "simple", "projection"], "description": "CFD solution scheme: auto (default: implicit SIMPLE, switching to the time-averaging projection method for flows that do not settle), simple (SIMPLE only), projection (explicit pseudo-time projection)"}, "freq_min": {"type": "number", "description": "Harmonic sweep start [Hz] (default 0.5·f1)"}, "freq_max": {"type": "number", "description": "Harmonic sweep end [Hz] (default 1.5·highest mode used)"}, "freq_steps": {"type": "integer", "description": "Harmonic frequency points (default 300; resonances are refined automatically)"}, "table": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "[[Hz, value], ...] — response spectrum: acceleration in g; random vibration: acceleration PSD in g²/Hz (log-log interpolated)"}, "direction": {"type": "string", "enum": ["x", "y", "z"], "description": "Base-excitation direction for response spectrum / random vibration"}, "combination": {"type": "string", "enum": ["srss", "cqc"], "description": "Response spectrum modal combination (default srss)"}, "frequency_ghz": {"type": "number", "description": "Full-wave EM / microwave heating excitation frequency in GHz (default 2.45)"}, "ac_frequency_hz": {"type": "number", "description": "Eddy current / induction heating coil frequency in Hz (default 10000; frequency_hz is accepted too for these analyses)"}, "em_boundary": {"type": "string", "enum": ["pec", "open"], "description": "Full-wave EM outer boundary: pec = the enclosure is a closed metal cavity (oven), open = absorbing (radiation, EMI)"}, "max_periods": {"type": "integer", "description": "Full-wave EM: max RF periods to reach steady state (default 400); broadband EM: max periods of the band centre for the pulse to ring down"}, "freq_min_ghz": {"type": "number", "description": "Broadband EM band start in GHz (alternative to freq_min in Hz; default 0.5 × frequency_ghz)"}, "freq_max_ghz": {"type": "number", "description": "Broadband EM band end in GHz (default 1.5 × frequency_ghz)"}, "ground_plane": {"type": "boolean", "description": "Broadband EM emissions: metal ground plane under the model with a 1–4 m receive-antenna height scan (test-site estimate); default false = free space"}, "eut_height_m": {"type": "number", "description": "Broadband EM emissions: height of the model's base above the ground plane in m (default 0.8, table-top)"}, "compute": {"type": "string", "enum": ["auto", "cpu", "gpu"], "description": "Where linear solves run: auto = CPU direct for small models, GPU for large iterative solves; cpu; gpu = always GPU (falls back to CPU if unavailable)"}}), &[]),
         t("list_faces", "Mesh the geometry if needed and list selectable faces with area, centroid and outward normal. Call this before adding supports or loads.", json!({}), &[]),
@@ -3623,6 +3686,7 @@ pub fn tool_defs() -> Vec<Value> {
         t("set_motor", "Describe a round three-phase motor with surface magnets as a 2D section and switch to the motor analysis: torque, cogging, ripple, back-EMF, inductance, copper and iron loss with saturating steel. The first call starts from a 12-slot, 10-pole example; give only what differs. Lengths in mm. In studies every number is a parameter 'motor.<field>', with responses such as 'quantity:Average torque', 'quantity:Cogging torque', 'quantity:Copper loss', mass. For motors you design; for bought ones use the datasheet.", motor_props(), &[]),
         t("get_results", "Summary of the last solution: min/max with locations, reaction forces / heat flows, natural frequencies.", json!({}), &[]),
         t("probe", "Result values at the node nearest to a point (mm), including radial/hoop/axial stresses around the cylindrical axis.", json!({"point": v3s("[x,y,z] mm"), "mode": {"type": "integer", "description": "1-based mode number for modal"}, "cylindrical_origin": v3s("Origin on cylindrical axis mm (optional)"), "cylindrical_axis": {"description": "'x', 'y', 'z' or [dx,dy,dz] (optional)"}}), &["point"]),
+        t("compare_build_directions", "Which way up to print: the lowest safety factor of a printed body for layers across x, y and z, from the stresses of the last structural solve (no new solve: stiffness does not depend on the direction here). Needs a material with strength_along_layers_mpa, such as 'PETG (printed)'. Set the winner with edit_body build_direction.", json!({"body": {"type": "string", "description": "Body to judge (default: every body of such a material)"}, "stress_away_from": {"type": "array", "items": {"type": "string"}, "description": "Faces near which stress is not judged, e.g. a fixed support whose edge concentrates stress"}, "stress_away_mm": {"type": "number", "description": "That distance (default 2 elements)"}}), &[]),
         t("plot_path", "Sample any result field along a straight line segment from 'from' to 'to' [x,y,z] mm, returning sample points, min/max/mean and CSV (optionally written to csv_path).", json!({"from": v3s("Start [x,y,z] mm"), "to": v3s("End [x,y,z] mm"), "field": {"type": "string", "enum": Field::all().iter().map(|f| f.key()).collect::<Vec<_>>()}, "samples": {"type": "integer", "description": "2..=500 points (default 50)"}, "mode": {"type": "integer"}, "cylindrical_origin": v3s("Cylindrical origin mm (optional)"), "cylindrical_axis": {"description": "'x', 'y', 'z' or [dx,dy,dz] (optional)"}, "csv_path": {"type": "string", "description": "optional .csv output file path"}}), &["from", "to"]),
         t("set_display", "Change what the GUI viewport shows (including cylindrical coordinate origin/axis, perspective projection, translucent enclosure walls, and per-body hidden/ghost visibility).", json!({"field": {"type": "string", "enum": Field::all().iter().map(|f| f.key()).collect::<Vec<_>>()}, "show_results": {"type": "boolean"}, "mode": {"type": "integer"}, "deformation_scale": {"description": "number, or \"auto\"; 0 = undeformed, 1 = true scale"}, "show_mesh": {"type": "boolean"}, "dark_mode": {"type": "boolean", "description": "Dark UI and viewport theme"}, "perspective": {"type": "boolean", "description": "Use 3D perspective camera (false = orthographic)"}, "translucent_enclosure": {"type": "boolean", "description": "Render enclosure walls as translucent glass"}, "hidden_bodies": {"type": "array", "items": {"type": "string"}, "description": "Body names to hide in the viewport"}, "ghost_bodies": {"type": "array", "items": {"type": "string"}, "description": "Body names to render as translucent click-through ghost"}, "show_all_bodies": {"type": "boolean", "description": "Clear all hidden and ghost body overrides"}, "section": {"type": "string", "enum": ["off", "x", "y", "z"], "description": "Cut-plane view through the domain (great for fields in air and fluid flow)"}, "section_position": {"type": "number", "description": "0..1 across the domain (default 0.5)"}, "cylindrical_origin": v3s("Origin [x,y,z] mm for radial/hoop/axial stresses (default [0,0,0])"), "cylindrical_axis": {"description": "'x', 'y', 'z' or direction [dx,dy,dz] for cylindrical stresses (default 'z')"}, "view": {"type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom", "iso_back", "fit"]}}), &[]),
         t("render_image", "Render a PNG picture of the model or of a result contour so you can see it.", json!({"field": {"type": "string", "enum": Field::all().iter().map(|f| f.key()).collect::<Vec<_>>()}, "show_results": {"type": "boolean", "description": "false = show geometry with supports/loads"}, "position": {"type": "integer", "description": "Motor section: rotor position, 1 to the number of solved positions"}, "mode": {"type": "integer"}, "view": {"type": "string", "enum": render::VIEWS}, "deformation_scale": {"type": "number"}, "perspective": {"type": "boolean"}, "translucent_enclosure": {"type": "boolean"}, "section": {"type": "string", "enum": ["off", "x", "y", "z"]}, "section_position": {"type": "number"}, "cylindrical_origin": v3s("Cylindrical origin mm (optional)"), "cylindrical_axis": {"description": "'x', 'y', 'z' or [dx,dy,dz] (optional)"}, "width": {"type": "integer"}, "height": {"type": "integer"}}), &[]),
@@ -3739,6 +3803,9 @@ pub fn study_json(st: &crate::study::Study) -> Value {
         }
         if let Some(p) = &st.section_path {
             v["section_path"] = json!(p);
+        }
+        if let Some(d) = &st.build_direction {
+            v["build_direction"] = json!(d);
         }
         let stride = (st.history.len() / 12).max(1);
         v["history"] = json!(st.history.iter().step_by(stride).map(|(i, c, f)| json!({"iteration": i, (history_key(&st.history_label)): crate::results::float(*c), "volume_fraction": crate::results::float(*f)})).collect::<Vec<_>>());
