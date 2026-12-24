@@ -17,13 +17,12 @@ pub struct Picture {
 
 const PHASES: [[u8; 3]; 3] = [[214, 96, 77], [90, 160, 90], [80, 120, 200]];
 
-/// `field`: result and rotor position (index into its fields).
-pub fn draw(spec: &MotorSpec, mesh: &MotorMesh, field: Option<(&MotorResult, usize)>, w: usize, h: usize, dark: bool) -> Picture {
+/// `field`: result and rotor position (index into its fields); `legend` keeps room on the left for its colour scale.
+pub fn draw(spec: &MotorSpec, mesh: &MotorMesh, field: Option<(&MotorResult, usize)>, legend: bool, w: usize, h: usize, dark: bool) -> Picture {
     const SS: usize = 2;
     let (bw, bh) = (w * SS, h * SS);
     let outer = spec.stator_yoke_diameter.max(spec.rotor_yoke_diameter) * 0.5e-3;
-    // room for the colour scale on the left
-    let left = if field.is_some() { SS as f64 * if w >= 900 { 125.0 } else { 80.0 } } else { 0.0 };
+    let left = if legend && field.is_some() { SS as f64 * if w >= 900 { 125.0 } else { 80.0 } } else { 0.0 };
     let zoom = 0.48 * (bw as f64 - left).min(bh as f64) / outer;
     let at = |p: [f64; 2]| [(bw as f64 + left) / 2.0 + p[0] * zoom, bh as f64 / 2.0 - p[1] * zoom];
     // what each pixel shows: part number (0 = nothing), flux density and potential
@@ -166,11 +165,16 @@ pub fn draw(spec: &MotorSpec, mesh: &MotorMesh, field: Option<(&MotorResult, usi
 }
 
 impl Picture {
-    /// With a legend, as a PNG file.
-    pub fn png(mut self, dark: bool) -> Result<Vec<u8>> {
+    pub fn with_legend(mut self, dark: bool) -> Self {
         if let Some(top) = self.top {
             draw_legend(&mut self.rgba, self.w, self.h, (0.0, top), false, "T", dark);
         }
-        png_bytes(&self.rgba, self.w, self.h)
+        self
+    }
+
+    /// With its legend, as a PNG file.
+    pub fn png(self, dark: bool) -> Result<Vec<u8>> {
+        let p = self.with_legend(dark);
+        png_bytes(&p.rgba, p.w, p.h)
     }
 }

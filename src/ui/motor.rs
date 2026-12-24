@@ -1,0 +1,291 @@
+//! Motor tab: the numbers of the section, its live picture, the solved field at any rotor position, results and curves.
+
+use super::SimApp;
+use super::theme::{line_chart, primary};
+use crate::motor::{Magnetization, MotorMesh, MotorResult, MotorSpec, Quality, Rotor, mesh, picture};
+use crate::render;
+use eframe::egui::{self, Color32, RichText, vec2};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+#[derive(Default)]
+pub(crate) struct MotorUi {
+    pub open: bool,
+    /// Numbers being edited; None until the tab is first drawn.
+    draft: Option<MotorSpec>,
+    /// The model's motor that `draft` started from.
+    base: Option<MotorSpec>,
+    /// Section of the drafted motor on a coarse mesh (it follows every drag), or why it cannot be built.
+    shape: Option<(MotorSpec, Result<MotorMesh, String>)>,
+    pub position: usize,
+    curve: usize,
+    /// Show the parts although there are results.
+    parts: bool,
+    tex: Option<egui::TextureHandle>,
+    key: String,
+    /// Upper end of the picture's colour scale.
+    top: Option<f64>,
+}
+
+type Get = fn(&mut MotorSpec) -> &mut f64;
+type Count = fn(&mut MotorSpec) -> &mut u32;
+
+const SIZES: [(&str, &str, Get); 14] = [
+    ("Stack length", " mm", |m| &mut m.length),
+    ("Bore diameter", " mm", |m| &mut m.bore_diameter),
+    ("Air gap", " mm", |m| &mut m.air_gap),
+    ("Magnet thickness", " mm", |m| &mut m.magnet_thickness),
+    ("Magnet share of pole", "", |m| &mut m.magnet_arc),
+    ("Stator yoke diameter", " mm", |m| &mut m.stator_yoke_diameter),
+    ("Rotor yoke diameter", " mm", |m| &mut m.rotor_yoke_diameter),
+    ("Yoke thickness", " mm", |m| &mut m.yoke_thickness),
+    ("Tooth width", " mm", |m| &mut m.tooth_width),
+    ("Slot opening", " mm", |m| &mut m.slot_opening),
+    ("Tip height", " mm", |m| &mut m.tip_height),
+    ("Tip angle", "°", |m| &mut m.tip_angle),
+    ("Stacking factor", "", |m| &mut m.stacking_factor),
+    ("Slot fill", "", |m| &mut m.slot_fill),
+];
+const DRIVE: [(&str, &str, Get); 8] = [
+    ("Peak current", " A", |m| &mut m.current),
+    ("Current advance", "°", |m| &mut m.advance_angle),
+    ("Speed", " rpm", |m| &mut m.speed_rpm),
+    ("Winding temperature", " °C", |m| &mut m.winding_temperature),
+    ("Remanence at 20 °C", " T", |m| &mut m.remanence),
+    ("Remanence per °C", " %", |m| &mut m.remanence_temp_coeff),
+    ("Recoil permeability", "", |m| &mut m.recoil_permeability),
+    ("Magnet temperature", " °C", |m| &mut m.magnet_temperature),
+];
+const COUNTS: [(&str, Count); 7] = [
+    ("Slots", |m| &mut m.slots),
+    ("Poles", |m| &mut m.poles),
+    ("Turns per coil", |m| &mut m.turns_per_coil),
+    ("Coil span (slots)", |m| &mut m.coil_span),
+    ("Coil sides per slot", |m| &mut m.layers),
+    ("Parallel paths", |m| &mut m.parallel_paths),
+    ("Rotor positions", |m| &mut m.steps),
+];
+
+impl SimApp {
+    pub(super) fn draw_motor(&mut self, ui: &mut egui::Ui) {
+        let p = self.p;
+        let (now, result, stale, steels, dark) = {
+            let s = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let steels: Vec<String> = s.model.materials().iter().filter(|m| !m.bh_curve.is_empty()).map(|m| m.name.clone()).collect();
+            (s.model.motor.clone(), s.motor.clone(), s.motor_stale(), steels, s.display.dark)
+        };
+        // changes made elsewhere (an agent, undo, a study) replace the numbers here
+        if self.motor.draft.is_none() || self.motor.base != now {
+            self.motor.draft = Some(now.clone().unwrap_or_default());
+            self.motor.base = now.clone();
+        }
+        let mut d = self.motor.draft.clone().unwrap_or_default();
+        if self.motor.shape.as_ref().is_none_or(|(s, _)| *s != d) {
+            self.motor.shape = Some((d.clone(), d.check().and_then(|()| mesh::build(&MotorSpec { mesh_quality: Quality::Coarse, ..d.clone() })).map_err(|e| format!("{e:#}"))));
+        }
+        let changed = now.as_ref() != Some(&d);
+        let busy = self.core.is_busy();
+        let bad = self.motor.shape.as_ref().and_then(|s| s.1.as_ref().err().cloned());
+        let (mut apply, mut solve) = (false, false);
+        ui.horizontal(|ui| {
+            if busy {
+                if ui.add(primary(&p, "■  Stop").fill(p.err)).clicked() {
+                    let _ = self.core.call("cancel", &json!({}));
+                }
+            } else {
+                solve = ui.add_enabled(bad.is_none(), primary(&p, "⚡  Solve motor")).clicked();
+            }
+            apply = ui.add_enabled(changed && bad.is_none() && !busy, egui::Button::new("Apply")).on_hover_text("Put these numbers in the model without solving").clicked();
+            if ui.add_enabled(changed && now.is_some(), egui::Button::new("Undo edits")).clicked() {
+                d = now.clone().unwrap_or_default();
+            }
+            match &bad {
+                Some(e) => ui.colored_label(p.err, format!("⚠ {e}")),
+                None if stale || changed && result.is_some() => ui.colored_label(p.warn, "The results are from the motor before these changes"),
+                None => ui.colored_label(p.weak, "Round motor with surface magnets, seen along its shaft. Lengths in mm."),
+            };
+        });
+        ui.separator();
+        let h = ui.available_height().max(300.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(270.0, h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::ScrollArea::vertical().id_salt("motor-form").auto_shrink([false, false]).show(ui, |ui| form(ui, &mut d, &steels));
+            });
+            ui.separator();
+            let side = h.min(ui.available_width() - 310.0).max(230.0);
+            ui.vertical(|ui| {
+                ui.set_width(side);
+                self.motor_picture(ui, result.as_ref().filter(|_| !changed && !stale), side, dark);
+            });
+            ui.separator();
+            ui.vertical(|ui| match &result {
+                Some(r) => self.motor_results(ui, r, h),
+                None => {
+                    ui.label(RichText::new("No results yet").color(p.weak));
+                    ui.label("Solve gives torque, cogging, back-EMF, inductance, resistance and losses.");
+                }
+            });
+        });
+        let args = serde_json::to_value(&d).unwrap_or(Value::Null);
+        self.motor.draft = Some(d);
+        if (apply || solve) && (now.as_ref() == self.motor.draft.as_ref() || self.run("set_motor", args)) && solve {
+            // the motor may be there while another analysis is chosen
+            let other = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.analysis.kind != crate::model::AnalysisType::Motor;
+            if !other || self.run("set_analysis", json!({"type": "motor"})) {
+                self.solve();
+            }
+        }
+    }
+
+    fn motor_picture(&mut self, ui: &mut egui::Ui, result: Option<&Arc<MotorResult>>, side: f32, dark: bool) {
+        if let Some(r) = result {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.motor.parts, false, "Flux density");
+                ui.selectable_value(&mut self.motor.parts, true, "Parts");
+            });
+            ui.horizontal(|ui| {
+                if !self.motor.parts && r.fields.len() > 1 {
+                    ui.spacing_mut().slider_width = (side - 140.0).max(80.0);
+                    self.motor.position = self.motor.position.min(r.fields.len() - 1);
+                    let n = r.fields.len() as f64;
+                    ui.add(egui::Slider::new(&mut self.motor.position, 0..=r.fields.len() - 1).show_value(false)).on_hover_text("Rotor position");
+                    ui.label(format!("{:.0}° electrical", 180.0 * self.motor.position as f64 / n));
+                }
+            });
+        }
+        let field = result.filter(|_| !self.motor.parts);
+        let room = (side - if field.is_some() { 92.0 } else { 6.0 }).max(200.0);
+        let px = ((room * ui.ctx().pixels_per_point()) as usize).clamp(200, 1200);
+        let Some((spec, shape)) = &self.motor.shape else { return };
+        let key = match field {
+            Some(r) => format!("{:p} {} {px} {dark}", Arc::as_ptr(r), self.motor.position),
+            None => format!("{} {px} {dark}", serde_json::to_string(spec).unwrap_or_default()),
+        };
+        if key != self.motor.key || self.motor.tex.is_none() {
+            let pic = match (field, shape) {
+                (Some(r), _) => picture::draw(&r.spec, &r.mesh, Some((r, self.motor.position)), false, px, px, dark),
+                (None, Ok(m)) => picture::draw(spec, m, None, false, px, px, dark),
+                // keep the last possible shape on screen
+                (None, Err(_)) => {
+                    if let Some(t) = &self.motor.tex {
+                        ui.add(egui::Image::new(t).fit_to_exact_size(vec2(room, room)).tint(Color32::from_white_alpha(90)));
+                    }
+                    return;
+                }
+            };
+            let img = egui::ColorImage::from_rgba_unmultiplied([pic.w, pic.h], &pic.rgba);
+            self.motor.tex = Some(ui.ctx().load_texture("motor", img, egui::TextureOptions::LINEAR));
+            self.motor.key = key;
+            self.motor.top = pic.top;
+        }
+        if let Some(t) = &self.motor.tex {
+            ui.add(egui::Image::new(t).fit_to_exact_size(vec2(room, room)));
+        }
+        if let (Some(top), true) = (self.motor.top, field.is_some()) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label("0");
+                let (bar, _) = ui.allocate_exact_size(vec2((room - 70.0).max(90.0), 12.0), egui::Sense::hover());
+                for i in 0..9 {
+                    let [r, g, b] = render::band_color((i as f64 + 0.5) / 9.0);
+                    let x = |i: usize| bar.min.x + bar.width() * i as f32 / 9.0;
+                    ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(x(i), bar.min.y), egui::pos2(x(i + 1), bar.max.y)), 0.0, Color32::from_rgb(r, g, b));
+                }
+                ui.label(format!("{top:.1} T"));
+            });
+        }
+    }
+
+    fn motor_results(&mut self, ui: &mut egui::Ui, r: &MotorResult, h: f32) {
+        let p = self.p;
+        egui::ScrollArea::vertical().id_salt("motor-results").auto_shrink([false, false]).show(ui, |ui| {
+            for w in &r.warnings {
+                ui.colored_label(p.warn, format!("⚠ {w}"));
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (i, c) in r.curves.iter().enumerate() {
+                    ui.selectable_value(&mut self.motor.curve, i, c.name);
+                }
+            });
+            if let Some(c) = r.curves.get(self.motor.curve) {
+                let pts: Vec<(f64, f64)> = c.points.iter().map(|q| (q[0], q[1])).collect();
+                line_chart(ui, &p, &[(String::new(), pts)], &format!("{} [{}] at each electrical °", c.name, c.unit), vec2(ui.available_width().max(220.0), (h * 0.45).clamp(140.0, 260.0)));
+            }
+            egui::Grid::new("motor-quantities").num_columns(2).striped(true).show(ui, |ui| {
+                for q in &r.quantities {
+                    ui.label(q.name);
+                    ui.label(RichText::new(format!("{} {}", render::fmt_val(q.value), q.unit)).strong());
+                    ui.end_row();
+                }
+            });
+        });
+    }
+}
+
+fn form(ui: &mut egui::Ui, d: &mut MotorSpec, steels: &[String]) {
+    let numbers = |ui: &mut egui::Ui, d: &mut MotorSpec, rows: &[(&str, &str, Get)]| {
+        for (label, unit, get) in rows {
+            ui.label(*label);
+            let v = get(d);
+            let speed = (v.abs() * 0.01).max(0.005);
+            ui.add(egui::DragValue::new(v).speed(speed).max_decimals(4).suffix(*unit));
+            ui.end_row();
+        }
+    };
+    egui::CollapsingHeader::new("Shape").default_open(true).show(ui, |ui| {
+        egui::Grid::new("motor-shape").num_columns(2).show(ui, |ui| {
+            ui.label("Rotor");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut d.rotor, Rotor::Inner, "inside");
+                ui.selectable_value(&mut d.rotor, Rotor::Outer, "outside");
+            });
+            ui.end_row();
+            counts(ui, d, &COUNTS[..2]);
+            numbers(ui, d, &SIZES[..12]);
+        });
+    });
+    egui::CollapsingHeader::new("Winding and steel").default_open(true).show(ui, |ui| {
+        egui::Grid::new("motor-winding").num_columns(2).show(ui, |ui| {
+            counts(ui, d, &COUNTS[2..6]);
+            numbers(ui, d, &SIZES[12..]);
+            ui.label("Steel");
+            egui::ComboBox::from_id_salt("motor-steel").width(130.0).selected_text(d.steel.clone()).show_ui(ui, |ui| {
+                for s in steels {
+                    ui.selectable_value(&mut d.steel, s.clone(), s);
+                }
+            });
+            ui.end_row();
+        });
+    });
+    egui::CollapsingHeader::new("Magnets and current").default_open(true).show(ui, |ui| {
+        egui::Grid::new("motor-drive").num_columns(2).show(ui, |ui| {
+            ui.label("Magnetised");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut d.magnetization, Magnetization::Parallel, "parallel");
+                ui.selectable_value(&mut d.magnetization, Magnetization::Radial, "radial");
+            });
+            ui.end_row();
+            numbers(ui, d, &DRIVE);
+        });
+    });
+    egui::CollapsingHeader::new("Accuracy").default_open(true).show(ui, |ui| {
+        egui::Grid::new("motor-accuracy").num_columns(2).show(ui, |ui| {
+            counts(ui, d, &COUNTS[6..]);
+            ui.label("Mesh");
+            ui.horizontal(|ui| {
+                for (q, name) in [(Quality::Coarse, "coarse"), (Quality::Normal, "normal"), (Quality::Fine, "fine")] {
+                    ui.selectable_value(&mut d.mesh_quality, q, name);
+                }
+            });
+            ui.end_row();
+        });
+    });
+}
+
+fn counts(ui: &mut egui::Ui, d: &mut MotorSpec, rows: &[(&str, Count)]) {
+    for (label, get) in rows {
+        ui.label(*label);
+        ui.add(egui::DragValue::new(get(d)).speed(0.1));
+        ui.end_row();
+    }
+}

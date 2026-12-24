@@ -123,7 +123,7 @@ fn launch_gui(local: &Shared) -> Value {
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("gui");
-    let has_model = !local.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.bodies.is_empty();
+    let has_model = local.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.has_parts();
     let mut handoff_path: Option<std::path::PathBuf> = None;
     if has_model {
         let tmp = match tempfile::Builder::new().prefix("simcraft-handoff-").suffix(".simcraft").tempfile() {

@@ -947,6 +947,10 @@ impl Default for Model {
 }
 
 impl Model {
+    /// Whether there is anything to save or show: a body or a motor.
+    pub fn has_parts(&self) -> bool {
+        !self.bodies.is_empty() || self.motor.is_some()
+    }
     pub fn materials(&self) -> Vec<Material> {
         let mut lib = material::library();
         for m in &self.custom_materials {

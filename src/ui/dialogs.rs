@@ -246,7 +246,7 @@ impl SimApp {
         if now - self.last_autosave > 120.0 {
             self.last_autosave = now;
             let s = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if s.is_dirty() && !s.model.bodies.is_empty() {
+            if s.is_dirty() && s.model.has_parts() {
                 let _ = s.autosave();
             }
         }

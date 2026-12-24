@@ -255,7 +255,7 @@ fn motor_part(h: &mut String, inp: &ReportInput) -> Result<()> {
             checks_table(h, &inp.checks, &|k| crate::study::response(&sum, mass, f64::NAN, k));
         }
         *h += "<h2>Section</h2><div class=\"figs\">";
-        let draw = |f| crate::motor::picture::draw(&r.spec, &r.mesh, f, 900, 900, false).png(false);
+        let draw = |f| crate::motor::picture::draw(&r.spec, &r.mesh, f, true, 900, 900, false).png(false);
         *h += &png_tag(&draw(None)?, "Steel grey, magnets red and blue, coils coloured by phase");
         *h += &png_tag(&draw(Some((r, 0)))?, "Flux density [T] and flux lines at the first rotor position");
         *h += "</div><h2>Results</h2><table><tr><th>Quantity</th><th>Value</th><th>Unit</th></tr>";

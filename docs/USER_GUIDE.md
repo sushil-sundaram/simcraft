@@ -320,6 +320,7 @@ specific heat can also be tables against temperature (§7, Thermal).
 - **✏ New / edit material…** opens an editor pre-filled from the selected material: change any
   property (stiffness, strength, density, thermal, electrical, dielectric loss, fatigue) and **Save
   material** — it is added to the library of this project (`define_material` over MCP).
+- Steel for motors: `bh_curve` and `iron_loss` (§7, Motors).
 - Per body: click the body in the Browser and pick its material in Properties.
 - Per body: via the MCP tool `set_material` with `bodies`.
 - Custom: `define_material` (start from an existing one with `based_on` and override values).
@@ -597,6 +598,49 @@ over **End time**. Add Convection / Radiation on the workpiece for cooling (with
 adiabatically). Results: temperatures over time, heating power, energy induced, mean workpiece
 temperature and spread, plus all the eddy-current results. The electromagnetic properties are taken
 at the start temperature (no Curie point or σ(T) yet).
+
+### Motors (2D section)
+
+**Motor (2D section)** solves a round three-phase motor with surface magnets, seen along its shaft:
+inner or outer rotor, any slot and pole count that can be wound with equal phases. The steel saturates
+(B–H curve). It is for motors you design; for one you buy, the datasheet is better.
+
+The motor is described by numbers, not by 3D bodies, and lives beside the 3D model in the project. Choose
+the analysis in **SETUP** and the **Motor** tab opens at the bottom: change a number and the picture
+follows; an impossible shape says which number is wrong. **Solve motor** then shows the flux density with
+flux lines at each rotor position, the curves and the results. **↗ Pop out** gives it more room. Agents and scripts use
+`set_motor` (only the values that differ from the current motor, or from the 12-slot, 10-pole example),
+then `solve`, `get_results` and `render_image` (`position` picks the rotor position).
+
+- **Diameters**: *bore* is the stator surface at the air gap. The *yoke* diameters are the iron's edge away
+  from the gap, so with an inner rotor the stator yoke is the outside of the motor and the rotor yoke the
+  shaft; with an outer rotor it is the other way round.
+- **Current** is the peak value per phase, driven as a sine in step with the back-EMF; **advance angle**
+  moves it ahead for field weakening.
+- **Results**: average torque and ripple, cogging torque (peak to peak, no current), back-EMF and its
+  harmonics, torque and speed constant, inductance and resistance, copper and stator iron loss,
+  efficiency, highest flux density in teeth and yoke, lowest in the magnets, mass of the active parts.
+  *Torque from EMF and current* is worked out a second way: it should match the average torque.
+- **Warnings** appear when the two torques disagree, when cogging does not average zero, or when the steel has
+  no curve or no loss numbers. *Lowest magnet flux density* is reported but not judged: compare it with the
+  knee of your magnet's curve at its working temperature.
+- **Steel**: the library's *Electrical Steel (M19)*, or your own with `define_material` (`bh_curve` as
+  `[[H in A/m, B in T], …]`, and `iron_loss` as `{k_h, beta, k_e}` in W/kg). A steel without a curve is linear.
+- **Mesh** `coarse` is for searching, `normal` for results, `fine` to check that the answer no longer moves.
+- **Studies** can vary every number as `motor.<field>`, e.g. `motor.slot_opening`, with responses such as
+  `quantity:Cogging torque`. A combination that cannot be wound or built fails alone and the study goes on.
+  [`examples/joint_motor.yaml`](../examples/joint_motor.yaml) finds a light joint motor this way (about a minute).
+
+**How far to trust it.** Against a motor that was built and measured (Ishak, Zhu & Howe 2005), the back-EMF
+is within 1 %, the inductances within 5 % and the cogging torque within 5 % (its tooth tips were read from a
+drawing and the steel is assumed, so expect less luck with yours). Real motors differ from any 2D result:
+
+- Flux that leaks at the ends of the stack is left out, so torque is somewhat high, more so for short,
+  wide motors. The winding's resistance includes an estimate of its ends.
+- Cogging depends on fractions of a millimetre in the tooth tips and on magnet tolerances: use it to compare
+  designs, and expect tens of percent between a real motor and any calculation.
+- Heat is not solved: you give the winding and magnet temperatures. Losses in magnets, rotor iron, bearings
+  and from fast switching are not included, so the efficiency is an upper limit.
 
 ### Full-wave electromagnetics (RF and microwaves)
 
@@ -1296,6 +1340,9 @@ steps:
   - {op: apply_design}          # then solved and checked as the last step
 ```
 
+[`examples/joint_motor.yaml`](../examples/joint_motor.yaml) finds the lightest motor that gives 1.5 N·m within limits on
+heat and cogging, then solves the winner again on the fine mesh and checks that (§7, *Motors*).
+
 The case format is the one robot-studio's `run_fea.py` uses. Its `value_from`, `excitation_from` and
 physics tags must be replaced by numbers first.
 
@@ -1348,13 +1395,13 @@ numbers.
 
 ### Benchmark suite (`simcraft bench`)
 
-`simcraft bench` runs 55 reference cases — NAFEMS LE1 and T4, closed-form structural (including
+`simcraft bench` runs 57 reference cases — NAFEMS LE1 and T4, closed-form structural (including
 large-deflection elastica and rubber, and shells: Kirchhoff plate, Scordelis–Lo roof, pinched cylinder), thermal and eddy-current /
-electromagnetic problems, Ghia / de Vahl Davis / Dean flows, waveguide and dipole fields, KiCad copper,
+electromagnetic problems, Ghia / de Vahl Davis / Dean flows, waveguide and dipole fields, a measured motor, KiCad copper,
 cylindrical paths and convergence checks — each at several element sizes, and writes `bench-out/bench.json` and a self-contained
 `bench-out/bench.html`: per case the reference and its source, value, error, unknowns and time per
 mesh, the observed convergence order, and a log-log plot of error against unknowns with the pass
-tolerance. `--quick` runs the 39 cheap cases at one size (≈ 50 s; CI runs it on every change and
+tolerance. `--quick` runs the 40 cheap cases at one size (≈ 50 s; CI runs it on every change and
 fails if a case leaves its tolerance), `--filter thermal` selects by id or group.
 
 **Comparing with another solver** (Ansys, COMSOL, Abaqus …): `simcraft bench --template > ansys.json`
@@ -1401,6 +1448,8 @@ mesh too, and check its licence terms before publishing comparisons.
   properties at the start temperature (no σ(T), Curie point or re-solving the field as the part
   heats). Large eddy-current models solve more slowly than magnetostatics (a 4-unknown complex
   system: ~400 k unknowns in ~10 s, 280 k in a finely refined slice ~45 s).
+- Motors: 2D section of round machines with surface magnets only (no buried magnets, axial-flux, brushed or
+  induction motors), fixed temperatures, sine current (§7, Motors).
 - CFD is incompressible; turbulence models are LVEL (algebraic) and k-ω SST with wall functions (no
   LES); separated flows need fine meshes with SST (a backward-facing step at 10 cells per step height
   reattaches too early); in

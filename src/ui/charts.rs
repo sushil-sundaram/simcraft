@@ -105,6 +105,7 @@ impl SimApp {
         match tab {
             DrawerTab::Charts => self.show_chart,
             DrawerTab::Study => self.opt.show_results,
+            DrawerTab::Motor => self.motor.open,
             DrawerTab::Pcb => self.pcb.open,
             DrawerTab::Planner => self.planner.open,
             DrawerTab::Help => self.help.open,
@@ -115,6 +116,7 @@ impl SimApp {
         match tab {
             DrawerTab::Charts => self.show_chart = true,
             DrawerTab::Study => self.opt.show_results = true,
+            DrawerTab::Motor => self.motor.open = true,
             DrawerTab::Pcb => self.pcb.open = true,
             DrawerTab::Planner => self.planner.open = true,
             DrawerTab::Help => self.help.open = true,
@@ -129,6 +131,7 @@ impl SimApp {
         match tab {
             DrawerTab::Charts => self.show_chart = false,
             DrawerTab::Study => self.opt.show_results = false,
+            DrawerTab::Motor => self.motor.open = false,
             DrawerTab::Pcb => {
                 self.pcb.open = false;
                 if let Some((cancel, _)) = self.pcb.nets_job.take() {
@@ -162,12 +165,15 @@ impl SimApp {
             let p = self.p;
             let bar = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(12, 8)).stroke(egui::Stroke::new(1.0, p.border));
             let active = self.drawer.active;
-            egui::Panel::bottom("workbench")
+            // the motor has a form, a picture and curves side by side, and nothing in the 3D view above
+            let motor = active == DrawerTab::Motor;
+            let full = ctx.content_rect().height();
+            egui::Panel::bottom(if motor { "workbench-motor" } else { "workbench" })
                 .frame(bar)
                 .resizable(true)
-                .default_size(270.0)
+                .default_size(if motor { full * 0.6 } else { 270.0 })
                 .min_size(160.0)
-                .max_size((ctx.content_rect().height() * 0.62).max(240.0))
+                .max_size((full * if motor { 0.72 } else { 0.62 }).max(240.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for &t in &docked {
@@ -211,6 +217,7 @@ impl SimApp {
             let default_sz = match tab {
                 DrawerTab::Help => vec2(880.0, 600.0),
                 DrawerTab::Study => vec2(720.0, 420.0),
+                DrawerTab::Motor => vec2(1100.0, 620.0),
                 _ => vec2(620.0, 440.0),
             };
             egui::Window::new(RichText::new(tab.label()).strong())
@@ -245,6 +252,7 @@ impl SimApp {
         match tab {
             DrawerTab::Charts => self.draw_charts(ui),
             DrawerTab::Study => self.draw_study(ui),
+            DrawerTab::Motor => self.draw_motor(ui),
             DrawerTab::Pcb => self.draw_pcb(ctx, ui),
             DrawerTab::Planner => self.draw_planner(ctx, ui),
             DrawerTab::Help => self.draw_help(ui),

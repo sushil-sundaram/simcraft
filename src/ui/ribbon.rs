@@ -153,11 +153,18 @@ impl SimApp {
                                 ui.selectable_value(&mut k, a, a.label());
                             }
                         });
-                        if k != kind {
-                            self.run("set_analysis", json!({"type": k.key()}));
+                        if k != kind && self.run("set_analysis", json!({"type": k.key()})) && k == AnalysisType::Motor {
+                            self.open_drawer(DrawerTab::Motor);
                         }
                     });
                 });
+                if kind == AnalysisType::Motor {
+                    group(ui, &p, "MOTOR", |ui| {
+                        if tool(ui, &p, "🌀", "Motor", Some(p.accent), true) {
+                            self.open_drawer(DrawerTab::Motor);
+                        }
+                    });
+                }
                 for (name, kinds) in [("STRUCTURAL", &LoadKind::STRUCTURAL[..]), ("THERMAL", &LoadKind::THERMAL[..]), ("ELECTROMAGNETIC", &LoadKind::ELECTRO[..]), ("FLUID", &LoadKind::FLUID[..])] {
                     let usable: Vec<LoadKind> = kinds.iter().copied().filter(|k| k.applies(kind)).collect();
                     let cfd = matches!(kind, AnalysisType::Fluid | AnalysisType::ConjugateHeatTransfer);

@@ -184,8 +184,8 @@ pub fn known_gaps(goal: &str) -> Vec<String> {
     if has(&["acoustic", "noise", "sound", "vibration of air"]) {
         out.push("Acoustics solver.".into());
     }
-    if has(&["rotat", "spinning", "moving", "turntable", "motor"]) {
-        out.push("Moving / rotating parts (e.g. a microwave turntable or motor rotor) — approximate with several static positions.".into());
+    if has(&["rotat", "spinning", "moving", "turntable"]) {
+        out.push("Moving / rotating parts (e.g. a microwave turntable) — approximate with several static positions.".into());
     }
     out
 }
@@ -343,14 +343,14 @@ Rules: use only the capabilities listed; mark a step `ready` if SimCraft can do 
 Put concrete numbers and units in `detail` when sensible (element sizes, typical material values, load magnitudes). \
 Each `task` is a short imperative phrase naming the action (e.g. \"Model the PCB stack-up\", \"Apply the estimated absorbed power as heat generation\"), never a bare tab name like \"setup\". \
 SUPPORTed physics that must never be marked missing: heat conduction, convection boundaries, transient heating/cooling, internal heat generation, linear and plastic stress, large deflection with rubber/silicone (hyperelastic) materials and follower pressure, vibration (modal, harmonic, shock response spectrum, random PSD), high-cycle fatigue, buckling, \
-electrostatics, DC current and Joule heating, magnetostatics, eddy currents and induction heating (AC coils: skin effect, losses, coil inductance), shell elements for thin sheets / plates / pipes / tanks (static and modal), contact with friction and bolt pretension, laminar flow, full-wave EM at one frequency (FDTD) and microwave/dielectric heating. \
+electrostatics, DC current and Joule heating, magnetostatics, eddy currents and induction heating (AC coils: skin effect, losses, coil inductance), shell elements for thin sheets / plates / pipes / tanks (static and modal), contact with friction and bolt pretension, round three-phase motors with surface magnets as a 2D section (torque, cogging, back-EMF, losses), laminar flow, full-wave EM at one frequency (FDTD) and microwave/dielectric heating. \
 Pick physically sensible materials from the library (food or water-rich items ≈ Water; PCBs: import the KiCad board with import_kicad when available, otherwise FR-4 with Copper). Use realistic element sizes (a few mm for parts of tens of mm). \
 Do not add steps for settings SimCraft handles automatically (solver tolerances, convergence settings). \
 Choosing the analysis: temperature changing over time (heating, cooling, warm-up) → transient_thermal; steady temperatures → steady_thermal; \
 stress/deflection under loads → static_structural (thin sheet-metal parts, panels, pipe and tank walls: model them as sheet bodies with add_plate / add_cylinder_shell, a few elements across the smallest span); natural frequencies → modal; sinusoidal excitation / unbalance → harmonic_response; shock or seismic spectrum → response_spectrum; \
 random vibration / PSD / transport or launch vibration → random_vibration (then fatigue); impact or time-varying loads → transient_structural; yielding → nonlinear_structural; large rotations or strains, rubber / silicone parts, seals, snap fits, pneumatic soft actuators and grippers → static_structural with large_deflection true (silicone materials in the library; fit test data with define_material); \
 slender parts in compression → linear_buckling; heat-induced stress → thermal_stress; capacitance or E-field → electrostatic; DC current/resistance → current_flow; \
-current heating → thermal_electric; microwave ovens, RF/dielectric heating → microwave_heating; RF fields, shielding, cavity modes → full_wave_em; coils/magnets (DC) → magnetostatic; AC coils, eddy-current losses, skin effect, shielding at low frequency, coil inductance / AC resistance → eddy_current; induction heating / hardening / melting → induction_heating (add convection or radiation for cooling);  electronics cooling, heat sinks, natural convection → conjugate_heat_transfer; liquid/air flow → fluid. \
+current heating → thermal_electric; microwave ovens, RF/dielectric heating → microwave_heating; RF fields, shielding, cavity modes → full_wave_em; coils/magnets (DC) → magnetostatic; designing a brushless motor (torque, cogging, back-EMF, efficiency) → motor (described with set_motor, no bodies or loads); AC coils, eddy-current losses, skin effect, shielding at low frequency, coil inductance / AC resistance → eddy_current; induction heating / hardening / melting → induction_heating (add convection or radiation for cooling);  electronics cooling, heat sinks, natural convection → conjugate_heat_transfer; liquid/air flow → fluid. \
 `inputs_needed` lists what the user must provide (dimensions, CAD/STL, material data, operating conditions). \
 `missing_capabilities` lists features SimCraft would need to do the job properly. Be concise and specific.";
 

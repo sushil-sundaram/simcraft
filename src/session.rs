@@ -2435,14 +2435,14 @@ impl Core {
                         if !(1..=n).contains(&k) {
                             bail!("position must be from 1 to {n}");
                         }
-                        let p = crate::motor::picture::draw(&r.spec, &r.mesh, Some((r, k - 1)), w, h, dark);
+                        let p = crate::motor::picture::draw(&r.spec, &r.mesh, Some((r, k - 1)), true, w, h, dark);
                         let mut t = format!("Magnetic flux density [T] with flux lines; rotor position {k} of {n} ({:.1} electrical degrees); legend 0 to {:.1} T", 180.0 * (k - 1) as f64 / n as f64, p.top.unwrap_or(0.0));
                         if s.motor_stale() {
                             t += " (results are stale)";
                         }
                         (p, t)
                     }
-                    None => (crate::motor::picture::draw(&spec, &crate::motor::mesh::build(&spec)?, None, w, h, dark), "Motor section: grey steel, red and blue magnets, coils coloured by phase".to_string()),
+                    None => (crate::motor::picture::draw(&spec, &crate::motor::mesh::build(&spec)?, None, false, w, h, dark), "Motor section: grey steel, red and blue magnets, coils coloured by phase".to_string()),
                 };
                 Ok(Output { text, image_png: Some(picture.png(dark)?) })
             }

@@ -25,6 +25,7 @@ fn topics_and_search() {
     assert_eq!(t("Fluids"), "Fluids");
     assert_eq!(t(help::analysis_topic("microwave_heating")), "Full-wave electromagnetics (RF and microwaves)");
     assert_eq!(t(help::analysis_topic("magnetostatic")), "Electromagnetic");
+    assert_eq!(t(help::analysis_topic("motor")), "Motors (2D section)");
     // a chapter's text includes its subsections
     let seven = help::section_text(help::find("7").unwrap());
     assert!(seven.contains("### Fluids") && seven.contains("### Structural"));

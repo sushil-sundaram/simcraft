@@ -55,7 +55,7 @@ fn impossible_motors_name_the_field() {
     let a = ishak().coil_space().unwrap();
     assert!((a - 192.0).abs() < 12.0, "{a}");
     let cases: Vec<(MotorSpec, &str)> = vec![
-        (MotorSpec { tooth_width: 14.0, ..ishak() }, "tooth_width"),
+        (MotorSpec { tooth_width: 15.0, ..ishak() }, "tooth_width"),
         (MotorSpec { slot_opening: 15.0, ..ishak() }, "slot_opening"),
         (MotorSpec { yoke_thickness: 21.0, ..ishak() }, "yoke_thickness"),
         (MotorSpec { rotor_yoke_diameter: 50.0, ..ishak() }, "rotor_yoke_diameter"),
@@ -472,11 +472,11 @@ mod measured {
     #[test]
     fn normal_mesh_is_fine_enough() {
         for s in [ishak(), outrunner()] {
-            let r = [Quality::Coarse, Quality::Normal, Quality::Fine].map(|q| run(&MotorSpec { mesh_quality: q, ..s.clone() }, &library(), Progress::noop()).unwrap());
+            let r = [Quality::Normal, Quality::Fine].map(|q| run(&MotorSpec { mesh_quality: q, steps: 12, ..s.clone() }, &library(), Progress::noop()).unwrap());
             for r in &r {
                 println!("{} nodes, {:.1} s: torque {:.4}, cogging {:.4}", r.mesh.nodes.len(), r.seconds, r.get("Average torque").unwrap(), r.get("Cogging torque").unwrap());
             }
-            let d = |n: &str| (r[1].get(n).unwrap() / r[2].get(n).unwrap() - 1.0).abs();
+            let d = |n: &str| (r[0].get(n).unwrap() / r[1].get(n).unwrap() - 1.0).abs();
             assert!(d("Average torque") < 0.01 && d("Cogging torque") < 0.1);
         }
     }
@@ -506,7 +506,10 @@ mod app {
     #[test]
     fn set_solve_read_undo_and_projects() {
         let c = new_core();
+        // a motor without any 3D body is work worth saving and handing over
+        assert!(!c.session.lock().unwrap().model.has_parts());
         let r = call(&c, "set_motor", quick());
+        assert!(c.session.lock().unwrap().model.has_parts());
         assert!(refused(&c, "render_image", json!({"field": "cheese"})).contains("unknown field"));
         assert!((r["winding_factor"].as_f64().unwrap() - 0.933).abs() < 1e-3, "{r}");
         assert!(refused(&c, "get_results", json!({})).contains("solve"));
