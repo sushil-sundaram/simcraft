@@ -14,6 +14,8 @@ const PROCESSES: [(&str, &str); 6] = [("", "Any"), ("fdm", "3D print, layers (FD
 /// How a part is made ("": any way), member sizes, and the settings of each process.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MakingUi {
+    /// A lattice sets the thickness itself: no member sizes.
+    pub lattice: bool,
     pub process: String,
     pub min_member: (bool, f64),
     pub max_member: (bool, f64),
@@ -27,7 +29,7 @@ pub struct MakingUi {
 
 impl Default for MakingUi {
     fn default() -> Self {
-        MakingUi { process: String::new(), min_member: (false, 3.0), max_member: (false, 12.0), build_dir: 4, overhang: 45.0, tool_dirs: [false, false, false, false, true, true], tool_d: 6.0, line_axis: 2, sheet_t: 3.0 }
+        MakingUi { lattice: false, process: String::new(), min_member: (false, 3.0), max_member: (false, 12.0), build_dir: 4, overhang: 45.0, tool_dirs: [false, false, false, false, true, true], tool_d: 6.0, line_axis: 2, sheet_t: 3.0 }
     }
 }
 
@@ -91,9 +93,11 @@ impl MakingUi {
             _ => {}
         }
         for (v, n) in [(&mut self.min_member, "Members at least"), (&mut self.max_member, "Members at most")] {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut v.0, n);
-                len(ui, v.0, &mut v.1, "");
+            ui.add_enabled_ui(!self.lattice, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut v.0, n).on_disabled_hover_text("The lattice's walls and skin set the thickness.");
+                    len(ui, v.0, &mut v.1, "");
+                });
             });
         }
         chosen
@@ -121,7 +125,7 @@ impl MakingUi {
             m["thickness_mm"] = json!(self.sheet_t);
         }
         for (v, k) in [(self.min_member, "min_member_mm"), (self.max_member, "max_member_mm")] {
-            if v.0 {
+            if v.0 && !self.lattice {
                 m[k] = json!(v.1);
             }
         }

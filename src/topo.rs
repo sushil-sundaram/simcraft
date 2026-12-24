@@ -34,6 +34,8 @@ pub struct TopoSettings {
     pub limits: Limits,
     /// Solve the finished shape and report its numbers even without limits.
     pub judge: bool,
+    /// Keep the outside and grade a lattice inside instead of removing material.
+    pub lattice: Option<crate::lattice::Spec>,
 }
 
 pub struct TopoResult {
@@ -643,7 +645,7 @@ fn designable(space: &Space) -> Result<Vec<usize>> {
 }
 
 /// Per element, the elements within the filter radius and their weights.
-fn neighbours(mesh: &Mesh, radius_mm: Option<f64>) -> Vec<Vec<(u32, f64)>> {
+pub(crate) fn neighbours(mesh: &Mesh, radius_mm: Option<f64>) -> Vec<Vec<(u32, f64)>> {
     let r = radius_mm.unwrap_or(1.6 * mesh.h).max(mesh.h * 1.01);
     let reach = (r / mesh.h).floor() as i64;
     let ne = mesh.elems.len();
@@ -695,7 +697,7 @@ fn start_density(space: &Space, design: &[usize], vf: f64, rho_min: f64) -> (f64
 }
 
 /// Give every element of a symmetry group the group's mean.
-fn even_out(v: &mut [f64], groups: &[Vec<u32>]) {
+pub(crate) fn even_out(v: &mut [f64], groups: &[Vec<u32>]) {
     for g in groups {
         let mean = g.iter().map(|&e| v[e as usize]).sum::<f64>() / g.len() as f64;
         for &e in g {
@@ -710,10 +712,18 @@ pub struct Made {
     pub triangles: usize,
     pub step_path: Option<String>,
     pub mass_kg: f64,
+    /// Picture of a cut through the lattice.
+    pub section_path: Option<String>,
 }
 
 /// Optimise, then write the shape as an STL and, if asked for, as a STEP solid.
 pub fn make(model: &Model, mesh: &Mesh, s: &TopoSettings, stl: &str, step: Option<&str>, prog: fem::Prog) -> Result<Made> {
+    if let Some(spec) = &s.lattice {
+        if step.is_some() {
+            bail!("a lattice has too many surfaces for a STEP file: leave out step");
+        }
+        return crate::lattice::make(model, mesh, s, spec, stl, prog);
+    }
     let mut tr = run(model, mesh, s, prog)?;
     let triangles = write_stl(mesh, &tr.density, SOLID, stl)?;
     let step_path = if let Some(p) = step {
@@ -728,7 +738,7 @@ pub fn make(model: &Model, mesh: &Mesh, s: &TopoSettings, stl: &str, step: Optio
     };
     let mass_kg = tr.results.quantities.iter().find(|q| q.name == "Mass of the kept shape").map_or(0.0, |q| q.value);
     tr.results.info.mass_kg = mass_kg;
-    Ok(Made { tr, triangles, step_path, mass_kg })
+    Ok(Made { tr, triangles, step_path, mass_kg, section_path: None })
 }
 
 /// Refuse outputs that would replace a file a body was imported from.

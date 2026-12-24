@@ -190,6 +190,58 @@ fn heavy(r: f64) -> (f64, f64) {
     if r > 0.1 { (r, 1.0) } else { (6e5 * r.powi(6) - 5e6 * r.powi(7), 36e5 * r.powi(5) - 35e6 * r.powi(6)) }
 }
 
+/// How an element's properties follow its density.
+#[derive(Clone, Debug, Default)]
+pub enum Law {
+    /// Solid or empty; in between is made unattractive.
+    #[default]
+    Penal,
+    /// A gyroid of that density. Per element the share that is solid skin (1: all of it; below 0: empty).
+    Lattice(Vec<f64>),
+}
+
+impl Law {
+    /// Value and slope of a property from the lattice's own curve.
+    fn mix(share: f64, empty: f64, own: (f64, f64)) -> (f64, f64) {
+        if share < 0.0 { (empty, 0.0) } else { (share + (1.0 - share) * own.0, (1.0 - share) * own.1) }
+    }
+    pub fn stiff(&self, e: usize, r: f64) -> (f64, f64) {
+        match self {
+            Law::Penal => stiff(r),
+            Law::Lattice(s) => Self::mix(s[e], E_MIN, crate::lattice::stiffness(r)),
+        }
+    }
+    pub fn conduct(&self, e: usize, r: f64) -> (f64, f64) {
+        match self {
+            Law::Penal => conduct(r),
+            Law::Lattice(s) => Self::mix(s[e], K_MIN, crate::lattice::conduction(r)),
+        }
+    }
+    pub fn heavy(&self, e: usize, r: f64) -> (f64, f64) {
+        match self {
+            Law::Penal => heavy(r),
+            Law::Lattice(s) => Self::mix(s[e], 0.0, (r, 1.0)),
+        }
+    }
+    /// Share of the surface film: a lattice stays behind its skin.
+    fn film(&self, e: usize, r: f64) -> (f64, f64) {
+        match self {
+            Law::Penal => (r, 1.0),
+            Law::Lattice(s) => (if s[e] < 0.0 { K_MIN } else { 1.0 }, 0.0),
+        }
+    }
+    /// Judged stress² = a²·vm² + c²·(E·trε)² of the stress in solid material: (a², slope, c², slope).
+    pub fn peak(&self, e: usize, r: f64) -> (f64, f64, f64, f64) {
+        match self {
+            // eased by √ρ so that thin material may vanish
+            Law::Penal => (r, 1.0, 0.0, 0.0),
+            Law::Lattice(s) if s[e] < 0.0 => (0.0, 0.0, 0.0, 0.0),
+            Law::Lattice(s) if s[e] >= 1.0 => (1.0, 0.0, 0.0, 0.0),
+            Law::Lattice(_) => crate::lattice::peak(r),
+        }
+    }
+}
+
 // ---------- the optimiser's model ----------
 
 struct HeatCase {
@@ -245,6 +297,7 @@ pub struct Warm {
 
 pub struct Physics<'a> {
     mesh: &'a Mesh,
+    pub law: Law,
     pub cases: &'a [Case],
     limits: &'a Limits,
     pub items: Vec<Item>,
@@ -422,6 +475,7 @@ impl<'a> Physics<'a> {
         }
         let p = Physics {
             mesh,
+            law: Law::Penal,
             cases,
             limits,
             items,
@@ -484,7 +538,7 @@ impl<'a> Physics<'a> {
         let (ne, nn) = (rho.len(), self.mesh.nodes.len());
         let mut out = Eval { energy: 0.0, denergy: vec![0.0; ne], uses: self.items.iter().map(|_| Use { smooth: 0.0, plain: 0.0, grad: vec![] }).collect() };
         // conduction, one system per case (films differ)
-        let heat = self.heat.iter().map(|c| c.solve(self.mesh, rho, prog)).collect::<Result<Vec<_>>>()?;
+        let heat = self.heat.iter().map(|c| c.solve(self.mesh, &self.law, rho, prog)).collect::<Result<Vec<_>>>()?;
         for (i, it) in self.items.iter().enumerate() {
             let What::Heat { case } = it.what else { continue };
             let (c, s) = (&self.heat[case], &heat[case]);
@@ -496,13 +550,13 @@ impl<'a> Physics<'a> {
                 dt[n as usize] = d / span;
             }
             let mut grad = vec![0.0; ne];
-            c.adjoint(self.mesh, rho, s, dt, &mut grad, prog)?;
+            c.adjoint(self.mesh, &self.law, rho, s, dt, &mut grad, prog)?;
             out.uses[i] = Use { smooth: pn, plain: v.iter().fold(0.0, |m, x| m.max(*x)), grad };
         }
         if !self.structural {
             for ((c, s), case) in self.heat.iter().zip(&heat).zip(self.cases) {
                 out.energy += case.weight * c.q.iter().zip(&s.t).map(|(q, t)| q * (t - c.base)).sum::<f64>();
-                c.adjoint(self.mesh, rho, s, c.q.iter().map(|q| q * case.weight).collect(), &mut out.denergy, prog)?;
+                c.adjoint(self.mesh, &self.law, rho, s, c.q.iter().map(|q| q * case.weight).collect(), &mut out.denergy, prog)?;
             }
             return Ok(out);
         }
@@ -510,7 +564,7 @@ impl<'a> Physics<'a> {
         let couplings = self.couplings.as_ref().ok_or_else(|| anyhow!("no structural model"))?;
         let mut k = NodeSparse::new_with_edges(couplings.total_nodes, &self.mesh.elems, &couplings.extra_edges, 3);
         for (e, en) in self.mesh.elems.iter().enumerate() {
-            k.add_element(en, &self.units[self.mesh.elem_mat[e] as usize].k, self.young(e) * stiff(rho[e]).0 * self.h);
+            k.add_element(en, &self.units[self.mesh.elem_mat[e] as usize].k, self.young(e) * self.law.stiff(e, rho[e]).0 * self.h);
         }
         couplings.apply_elastic_couplings(&mut k);
         let n = couplings.total_nodes * 3;
@@ -535,8 +589,8 @@ impl<'a> Physics<'a> {
             let mut f = self.forces[c].clone();
             let g = self.gravity[c];
             for (e, en) in self.mesh.elems.iter().enumerate() {
-                let w = self.weight_of(e) * heavy(rho[e]).0 / 8.0;
-                let s = t.as_ref().map_or(0.0, |t| self.swell(e) * stiff(rho[e]).0 * self.warmth(e, t));
+                let w = self.weight_of(e) * self.law.heavy(e, rho[e]).0 / 8.0;
+                let s = t.as_ref().map_or(0.0, |t| self.swell(e) * self.law.stiff(e, rho[e]).0 * self.warmth(e, t));
                 let ft = &self.ft[self.mesh.elem_mat[e] as usize];
                 for (a, &nd) in en.iter().enumerate() {
                     for k in 0..3 {
@@ -555,9 +609,9 @@ impl<'a> Physics<'a> {
                     .into_par_iter()
                     .map(|e| {
                         let (le, ue) = (self.gather(e, &l), self.gather(e, &u));
-                        let (s, ds) = stiff(rho[e]);
+                        let (s, ds) = self.law.stiff(e, rho[e]);
                         let mut v = -self.young(e) * self.h * ds * self.energy(e, &le, &ue);
-                        v += self.weight_of(e) * heavy(rho[e]).1 / 8.0 * (0..24).map(|i| le[i] * g[i % 3]).sum::<f64>();
+                        v += self.weight_of(e) * self.law.heavy(e, rho[e]).1 / 8.0 * (0..24).map(|i| le[i] * g[i % 3]).sum::<f64>();
                         let mut push = 0.0;
                         if let Some(t) = &t {
                             let ft = &self.ft[self.mesh.elem_mat[e] as usize];
@@ -577,7 +631,7 @@ impl<'a> Physics<'a> {
                             dt[nd as usize] += p.1;
                         }
                     }
-                    self.heat[c].adjoint(self.mesh, rho, s, dt, grad, prog)?;
+                    self.heat[c].adjoint(self.mesh, &self.law, rho, s, dt, grad, prog)?;
                 }
                 Ok(())
             };
@@ -591,7 +645,7 @@ impl<'a> Physics<'a> {
                 .into_par_iter()
                 .map(|e| {
                     let ue = self.gather(e, &u);
-                    case.weight * self.young(e) * self.h * stiff(rho[e]).1 * self.energy(e, &ue, &ue)
+                    case.weight * self.young(e) * self.h * self.law.stiff(e, rho[e]).1 * self.energy(e, &ue, &ue)
                 })
                 .collect();
             for (g, v) in out.denergy.iter_mut().zip(&own) {
@@ -603,7 +657,7 @@ impl<'a> Physics<'a> {
             for (i, it) in self.items.iter().enumerate() {
                 match it.what {
                     What::Stress { case } if case == c => {
-                        // von Mises at the element centre, eased by √ρ so that thin material may vanish
+                        // the judged stress at the element centre
                         let sig: Vec<Option<([f64; 6], f64)>> = (0..ne)
                             .into_par_iter()
                             .map(|e| {
@@ -619,18 +673,31 @@ impl<'a> Physics<'a> {
                                 Some((s, von_mises(&s)))
                             })
                             .collect();
-                        let v: Vec<f64> = (0..ne).map(|e| sig[e].map_or(0.0, |s| rho[e].sqrt() * s.1 / self.allow[e])).collect();
+                        let trace = |e: usize, s: &[f64; 6]| (1.0 - 2.0 * self.mesh.materials[self.mesh.elem_mat[e] as usize].poisson_ratio) * (s[0] + s[1] + s[2]);
+                        let v: Vec<f64> = (0..ne)
+                            .map(|e| {
+                                sig[e].map_or(0.0, |(s, vm)| {
+                                    let (a, _, c, _) = self.law.peak(e, rho[e]);
+                                    (a * vm * vm + c * trace(e, &s).powi(2)).sqrt() / self.allow[e]
+                                })
+                            })
+                            .collect();
                         let (pn, dv) = p_norm(&v);
                         let (mut du, mut dt, mut grad) = (vec![0.0; n], vec![0.0; nn], vec![0.0; ne]);
                         for e in 0..ne {
                             let Some((s, vm)) = sig[e] else { continue };
-                            if vm <= 0.0 || dv[e] == 0.0 {
+                            if v[e] <= 0.0 || dv[e] == 0.0 {
                                 continue;
                             }
-                            grad[e] = dv[e] * 0.5 / rho[e].sqrt() * vm / self.allow[e];
-                            let w = dv[e] * rho[e].sqrt() / self.allow[e] * self.young(e) / vm;
+                            let (a, da, c, dc) = self.law.peak(e, rho[e]);
+                            let tr = trace(e, &s);
+                            // the judged stress [Pa]
+                            let q = v[e] * self.allow[e];
+                            grad[e] = dv[e] * 0.5 * (da * vm * vm + dc * tr * tr) / (q * self.allow[e]);
+                            let w = dv[e] / self.allow[e] * self.young(e) / q;
                             let mean = (s[0] + s[1] + s[2]) / 3.0;
-                            let dev: [f64; 6] = std::array::from_fn(|r| if r < 3 { 1.5 * (s[r] - mean) } else { 3.0 * s[r] });
+                            let push = c * tr * (1.0 - 2.0 * self.mesh.materials[self.mesh.elem_mat[e] as usize].poisson_ratio);
+                            let dev: [f64; 6] = std::array::from_fn(|r| if r < 3 { a * 1.5 * (s[r] - mean) + push } else { a * 3.0 * s[r] });
                             let mi = self.mesh.elem_mat[e] as usize;
                             let dd: [f64; 6] = std::array::from_fn(|c| (0..6).map(|r| self.d[mi][r][c] * dev[r]).sum());
                             let en = &self.mesh.elems[e];
@@ -677,7 +744,7 @@ impl<'a> Physics<'a> {
         if let Some(hz) = self.limits.frequency_hz {
             let mut mass = vec![0.0; n];
             for (e, en) in self.mesh.elems.iter().enumerate() {
-                let m = self.weight_of(e) * heavy(rho[e]).0 / 8.0;
+                let m = self.weight_of(e) * self.law.heavy(e, rho[e]).0 / 8.0;
                 for &nd in en {
                     for c in 0..3 {
                         mass[nd as usize * 3 + c] += m;
@@ -700,7 +767,7 @@ impl<'a> Physics<'a> {
                     .into_par_iter()
                     .map(|e| {
                         let p = self.gather(e, &phi[m]);
-                        let dl = self.young(e) * self.h * stiff(rho[e]).1 * self.energy(e, &p, &p) - lam[m] * self.weight_of(e) * heavy(rho[e]).1 / 8.0 * p.iter().map(|v| v * v).sum::<f64>();
+                        let dl = self.young(e) * self.h * self.law.stiff(e, rho[e]).1 * self.energy(e, &p, &p) - lam[m] * self.weight_of(e) * self.law.heavy(e, rho[e]).1 / 8.0 * p.iter().map(|v| v * v).sum::<f64>();
                         -0.5 * v / lam[m] * dl
                     })
                     .collect();
@@ -835,12 +902,12 @@ impl HeatCase {
         Ok(HeatCase { model, film, q, watch, base })
     }
 
-    fn solve(&self, mesh: &Mesh, rho: &[f64], prog: Prog) -> Result<HeatState> {
-        let ks: Vec<f64> = rho.iter().map(|r| conduct(*r).0).collect();
+    fn solve(&self, mesh: &Mesh, law: &Law, rho: &[f64], prog: Prog) -> Result<HeatState> {
+        let ks: Vec<f64> = rho.iter().enumerate().map(|(e, r)| law.conduct(e, *r).0).collect();
         let s = fem::assemble_thermal_k(&self.model, mesh, None, None, Some(&ks))?;
         let (mut k, mut f) = (s.k, s.f);
         for &(e, n, c, ambient) in &self.film {
-            let c = c * rho[e as usize];
+            let c = c * law.film(e as usize, rho[e as usize]).0;
             k.add_diag(n as usize, c);
             f[n as usize] += c * ambient;
         }
@@ -852,7 +919,8 @@ impl HeatCase {
     }
 
     /// Add the gradient of a function of the temperature, given its derivative `dt` per node.
-    fn adjoint(&self, mesh: &Mesh, rho: &[f64], s: &HeatState, mut dt: Vec<f64>, grad: &mut [f64], prog: Prog) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn adjoint(&self, mesh: &Mesh, law: &Law, rho: &[f64], s: &HeatState, mut dt: Vec<f64>, grad: &mut [f64], prog: Prog) -> Result<()> {
         for (d, g) in dt.iter_mut().zip(&s.fixed) {
             if g.is_some() {
                 *d = 0.0;
@@ -866,10 +934,10 @@ impl HeatCase {
             let en = &mesh.elems[e];
             let mat = &mesh.materials[mesh.elem_mat[e] as usize];
             let v: f64 = (0..3).map(|a| mat.k_axis(a) * (0..64).map(|q| axes[a][q] * m[en[q / 8] as usize] * s.t[en[q % 8] as usize]).sum::<f64>()).sum();
-            *g -= conduct(rho[e]).1 * h * v;
+            *g -= law.conduct(e, rho[e]).1 * h * v;
         });
         for &(e, n, c, ambient) in &self.film {
-            grad[e as usize] -= c * (s.t[n as usize] - ambient) * m[n as usize];
+            grad[e as usize] -= c * law.film(e as usize, rho[e as usize]).1 * (s.t[n as usize] - ambient) * m[n as usize];
         }
         Ok(())
     }
@@ -933,8 +1001,56 @@ impl Finished {
 
 /// Solve the finished shape in every case with the ordinary solvers and judge the limits.
 pub fn check(model: &Model, mesh: &Mesh, cases: &[Case], limits: &Limits, prog: Prog) -> Result<Finished> {
+    check_with(model, mesh, cases, limits, None, prog)
+}
+
+/// What turns the stress of an averaged element into the peak in its walls.
+#[derive(Clone, Copy, Debug)]
+pub struct Peak {
+    /// Stiffness as a share of the solid's.
+    pub stiff: f64,
+    /// a² and c² of `Law::peak`.
+    pub a: f64,
+    pub c: f64,
+    /// Elements of one kind share nodal means: solid, skin with lattice, lattice.
+    pub kind: u8,
+}
+
+/// Highest judged stress at each node [MPa], averaged between elements of one kind.
+fn peaks(model: &Model, mesh: &Mesh, disp: &[V3], temps: Option<&[f64]>, how: &[Peak]) -> Vec<f64> {
+    let sig = fem::corner_stresses(mesh, disp, temps, model.analysis.reference_temperature);
+    let mut out = vec![0.0f64; mesh.nodes.len()];
+    for kind in 0..3 {
+        let mut acc = vec![([0.0f64; 9], 0u32); mesh.nodes.len()];
+        for (e, p) in how.iter().enumerate().filter(|(_, p)| p.kind == kind) {
+            let nu = mesh.materials[mesh.elem_mat[e] as usize].poisson_ratio;
+            for (s, &n) in sig[e].iter().zip(&mesh.elems[e]) {
+                let s = s.map(|v| v / p.stiff);
+                let a = &mut acc[n as usize];
+                let tr = (1.0 - 2.0 * nu) * (s[0] + s[1] + s[2]);
+                for (x, v) in a.0.iter_mut().zip(s.iter().chain(&[tr, p.a, p.c])) {
+                    *x += v;
+                }
+                a.1 += 1;
+            }
+        }
+        for (n, (v, k)) in acc.iter().enumerate().filter(|(_, a)| a.1 > 0) {
+            let v = v.map(|x| x / *k as f64);
+            let s: [f64; 6] = std::array::from_fn(|i| v[i]);
+            let q = (v[7] * von_mises(&s).powi(2) + v[8] * v[6] * v[6]).sqrt();
+            // an invalid stress stays, whatever the other kinds hold
+            if q.is_nan() || q > out[n] {
+                out[n] = q;
+            }
+        }
+    }
+    out
+}
+
+/// As `check`; with `walls`, stress is the peak inside skin and lattice walls.
+pub fn check_with(model: &Model, mesh: &Mesh, cases: &[Case], limits: &Limits, walls: Option<&[Peak]>, prog: Prog) -> Result<Finished> {
     let mut out = Finished::default();
-    match check_inner(model, mesh, cases, limits, prog, &mut out) {
+    match check_inner(model, mesh, cases, limits, walls, prog, &mut out) {
         Err(e) if e.is::<fem::Cancelled>() => Err(e),
         Err(e) => {
             out = Finished { error: Some(format!("{e:#}")), ..Default::default() };
@@ -962,7 +1078,7 @@ pub fn check(model: &Model, mesh: &Mesh, cases: &[Case], limits: &Limits, prog: 
     }
 }
 
-fn check_inner(model: &Model, mesh: &Mesh, cases: &[Case], limits: &Limits, prog: Prog, out: &mut Finished) -> Result<()> {
+fn check_inner(model: &Model, mesh: &Mesh, cases: &[Case], limits: &Limits, walls: Option<&[Peak]>, prog: Prog, out: &mut Finished) -> Result<()> {
     let kind = model.analysis.kind;
     let near = near_faces(mesh, &limits.stress_away_from, limits.stress_away_mm.unwrap_or(2.0 * mesh.h))?;
     let judge = |out: &mut Finished, name: String, value: f64, limit: f64, unit: &str, at_least: bool, used: f64| {
@@ -982,6 +1098,9 @@ fn check_inner(model: &Model, mesh: &Mesh, cases: &[Case], limits: &Limits, prog
         if kind != AnalysisType::SteadyThermal {
             res.reactions.clear();
             fem::structural(&c.model, mesh, temps.as_deref(), quiet, &mut res)?;
+            if let (Some(w), Some(d)) = (walls, &res.disp) {
+                res.vm = Some(peaks(model, mesh, d, temps.as_deref(), w));
+            }
             let vm = res.vm.as_ref().ok_or_else(|| anyhow!("the solver returned no stress"))?;
             // NaN counts as the highest
             let top = |ok: &dyn Fn(usize) -> bool| (0..vm.len()).filter(|&n| ok(n)).max_by(|&a, &b| vm[a].total_cmp(&vm[b]));
@@ -1071,7 +1190,14 @@ mod tests {
     /// Compare every gradient with central differences in elements spread over the part.
     fn gradients(model: &Model, mesh: &Mesh, specs: &[CaseSpec], limits: &Limits) {
         let cs = cases(model, specs).unwrap();
-        let p = Physics::new(model, mesh, &cs, limits, &vec![false; mesh.elems.len()]).unwrap();
+        let mut p = Physics::new(model, mesh, &cs, limits, &vec![false; mesh.elems.len()]).unwrap();
+        gradients_of(&p, mesh);
+        // skin of any share, some elements solid all through
+        p.law = Law::Lattice((0..mesh.elems.len()).map(|e| ((e * 31) % 7) as f64 / 6.0).collect());
+        gradients_of(&p, mesh);
+    }
+
+    fn gradients_of(p: &Physics, mesh: &Mesh) {
         let rho: Vec<f64> = (0..mesh.elems.len()).map(|e| 0.35 + 0.6 * ((e * 7919) % 101) as f64 / 101.0).collect();
         let run = |r: &[f64]| p.eval(r, &mut Warm::default(), fem::Progress::noop()).unwrap();
         let at = run(&rho);
@@ -1133,6 +1259,37 @@ mod tests {
         gradients(&m, &mesh, &[], &Limits { temperature_c: Some(60.0), ..all_limits() });
         let (m, mesh) = setup("steady_thermal", &loads[2..]);
         gradients(&m, &mesh, &[], &Limits { temperature_c: Some(60.0), ..Default::default() });
+    }
+
+    /// A lattice's peak stress of the averaged check matches the optimiser's own estimate where stress is even.
+    #[test]
+    fn lattice_peaks_of_an_evenly_pulled_block() {
+        let (m, mesh) = setup("static_structural", &[("add_symmetry", json!({"faces": ["A.xmin", "A.ymin", "A.zmin", "B.ymin", "B.zmin"]})), ("add_force", json!({"faces": ["B.xmax"], "vector": [160, 0, 0]}))]);
+        let mut mesh = (*mesh).clone();
+        mesh.materials = mesh.materials.iter().map(|_| mesh.materials[0].clone()).collect();
+        let cs = cases(&m, &[]).unwrap();
+        let l = Limits { stress_mpa: Some(1000.0), ..Default::default() };
+        let ne = mesh.elems.len();
+        let mut p = Physics::new(&m, &mesh, &cs, &l, &vec![false; ne]).unwrap();
+        p.law = Law::Lattice(vec![0.0; ne]);
+        let v = p.eval(&vec![0.4; ne], &mut Warm::default(), fem::Progress::noop()).unwrap();
+        // 10 MPa on average; the calculated peak at 40 % is about 7.3 times that
+        assert!((v.uses[0].plain * 1000.0 / 73.0 - 1.0).abs() < 0.12, "{}", v.uses[0].plain * 1000.0);
+        let (a, _, c, _) = p.law.peak(0, 0.4);
+        let k = p.law.stiff(0, 0.4).0;
+        let mut soft = mesh.clone();
+        soft.materials.iter_mut().for_each(|m| m.youngs_modulus_gpa *= k);
+        let f = check_with(&m, &soft, &cs, &l, Some(&vec![Peak { stiff: k, a, c, kind: 2 }; ne]), fem::Progress::noop()).unwrap();
+        assert!((f.used[0] / v.uses[0].plain - 1.0).abs() < 1e-5, "{} {}", f.used[0], v.uses[0].plain);
+    }
+
+    #[test]
+    fn an_invalid_wall_stress_is_not_hidden_by_a_valid_one() {
+        let (m, mesh) = setup("static_structural", &[("add_fixed_support", json!({"faces": ["A.xmin"]}))]);
+        // the first element is solid with an invalid factor, its neighbours are lattice
+        let how: Vec<Peak> = (0..mesh.elems.len()).map(|e| Peak { stiff: 1.0, a: if e == 0 { f64::NAN } else { 1.0 }, c: 0.0, kind: if e == 0 { 0 } else { 2 } }).collect();
+        let v = peaks(&m, &mesh, &vec![[0.0; 3]; mesh.nodes.len()], None, &how);
+        assert!(mesh.elems[0].iter().all(|n| v[*n as usize].is_nan()));
     }
 
     /// At full density the optimiser's model and the ordinary solvers must agree.

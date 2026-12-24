@@ -467,6 +467,21 @@ impl SimApp {
                 });
                 ui.add_space(6.0);
             }
+            if let Some(path) = &st.section_path {
+                let age = st.seconds.to_bits();
+                if self.opt.section.as_ref().is_none_or(|s| (&s.0, s.1) != (path, age)) {
+                    let tex = std::fs::read(path).ok().and_then(|b| super::theme::decode_png(&b)).map(|i| ui.ctx().load_texture("lattice-section", i, egui::TextureOptions::LINEAR));
+                    self.opt.section = Some((path.clone(), age, tex));
+                }
+                if let Some((_, _, Some(t))) = &self.opt.section {
+                    ui.label(RichText::new("Cut through the lattice").strong());
+                    let size = t.size_vec2();
+                    let k = (ui.available_width().min(560.0) / size.x).min(320.0 / size.y);
+                    ui.add(egui::Image::new((t.id(), size * k)));
+                    ui.label(RichText::new("Dark: solid. Blue: lattice walls, darker where denser.").small().color(p.weak));
+                    ui.add_space(6.0);
+                }
+            }
             egui::Grid::new("topohist").striped(true).num_columns(3).show(ui, |ui| {
                 ui.label(RichText::new("Iteration").strong());
                 ui.label(RichText::new(if st.history_label.is_empty() { "Compliance [J]" } else { &st.history_label }).strong());
@@ -501,7 +516,8 @@ impl SimApp {
                     actions.push(("set_display".into(), json!({"field": "density", "show_results": true})));
                 }
                 if let Some(path) = &st.stl_path {
-                    if ui.add(primary(&p, "Open optimized shape")).on_hover_text(path).clicked() {
+                    // the walls of a lattice are far too fine to be meshed again
+                    if st.section_path.is_none() && ui.add(primary(&p, "Open optimized shape")).on_hover_text(path).clicked() {
                         let mat = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.bodies.iter().find(|b| b.role.is_solid()).map(|b| b.material.clone()).unwrap_or_default();
                         actions.push(("new_model".into(), json!({})));
                         actions.push(("import_stl".into(), json!({"path": path, "name": "Optimized"})));

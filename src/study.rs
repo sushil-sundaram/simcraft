@@ -134,6 +134,9 @@ pub struct Study {
     /// The finished shape as a CAD solid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_path: Option<String>,
+    /// Picture of a cut through a lattice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_path: Option<String>,
     /// Topology optimization: (iteration, `history_label`, volume fraction).
     #[serde(default)]
     pub history: Vec<(usize, f64, f64)>,

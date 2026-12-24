@@ -387,6 +387,9 @@ impl Runner<'_> {
             let name = text(&args, key).unwrap_or_else(|| format!("{}{default}", self.id));
             let p = self.output(&name)?;
             args.insert(key.to_string(), json!(p.to_string_lossy()));
+            if op == "topology_optimize" && args.get("lattice").is_some_and(|v| v.is_object() || v.as_bool() == Some(true)) {
+                self.output(&std::path::Path::new(&name).with_extension("section.png").to_string_lossy())?;
+            }
             if op == "topology_optimize" && args.get("step").and_then(|v| v.as_bool()) == Some(true) {
                 self.output(&std::path::Path::new(&name).with_extension("step").to_string_lossy())?;
             }
