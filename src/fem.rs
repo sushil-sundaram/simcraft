@@ -2093,10 +2093,8 @@ pub fn structural_post_ex(model: &Model, mesh: &Mesh, u: &[f64], temps: Option<&
     let mut fint = vec![0.0; total_dofs.max(nn * 3)];
     let mut acc = vec![[0.0f64; 6]; nn];
     let mut cnt = vec![0u32; nn];
-    let mut yld = vec![f64::INFINITY; nn];
     for (e, en) in mesh.elems.iter().enumerate() {
         let (sigs, fi) = &per_elem[e];
-        let ys = mesh.materials[mesh.elem_mat[e] as usize].yield_strength_mpa;
         for (a, &n) in en.iter().enumerate() {
             let n = n as usize;
             for c in 0..3 {
@@ -2106,7 +2104,6 @@ pub fn structural_post_ex(model: &Model, mesh: &Mesh, u: &[f64], temps: Option<&
                 acc[n][r] += sigs[a][r];
             }
             cnt[n] += 1;
-            yld[n] = yld[n].min(ys);
         }
     }
     if let Some(cp) = couplings {
@@ -2133,7 +2130,7 @@ pub fn structural_post_ex(model: &Model, mesh: &Mesh, u: &[f64], temps: Option<&
             (mx, mn)
         })
         .collect();
-    let safety: Vec<f64> = vm.iter().zip(&yld).map(|(v, y)| crate::results::safety_factor(*v, *y)).collect();
+    let safety = crate::strength::safety(model, mesh, &stress, &vm, false, |m| m.yield_strength_mpa);
 
     // reactions per support: each constrained dof belongs to the support that fixed it
     for (id, label, _) in support_nodes {

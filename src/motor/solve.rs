@@ -30,7 +30,7 @@ pub struct FieldProblem<'a> {
     gauss: Vec<[Gauss; 3]>,
 }
 
-const NONE: u32 = u32::MAX;
+pub const NONE: u32 = u32::MAX;
 const MAX_NEWTON: usize = 40;
 const TOLERANCE: f64 = 1e-7;
 
@@ -371,6 +371,13 @@ impl<'a> FieldProblem<'a> {
         }
         out
     }
+}
+
+/// ∫ k ∇Nᵢ·∇Nⱼ over a triangle.
+pub fn gradient_matrix(g: &[Gauss; 3], k: f64) -> [[f64; 6]; 6] {
+    let mut ke = [[0.0; 6]; 6];
+    g.iter().for_each(|g| stiffness(&mut ke, g, g.w * k));
+    ke
 }
 
 fn stiffness(ke: &mut [[f64; 6]; 6], g: &Gauss, w: f64) {

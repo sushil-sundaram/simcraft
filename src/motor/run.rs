@@ -1,5 +1,6 @@
 //! Solving a motor: magnets alone, with current, inductance; and what follows from them.
 
+use super::heat::Warming;
 use super::mesh::{MotorMesh, Region, build};
 use super::solve::{Field, FieldProblem, Material2d};
 use super::spec::{Magnetization, MotorSpec};
@@ -221,9 +222,39 @@ fn exceeded_by(mut v: Vec<(f64, f64)>, share: f64) -> f64 {
     0.0
 }
 
+/// Rounds in which the magnets' temperature and the losses are fitted to each other.
+const HEAT_ROUNDS: usize = 5;
+
 pub fn run(spec: &MotorSpec, materials: &[Material], prog: Progress) -> Result<MotorResult> {
     let t0 = std::time::Instant::now();
     spec.check()?;
+    prog.report(0.0, "Meshing the motor section")?;
+    let mut mesh = build(spec)?;
+    let mut now = spec.clone();
+    if spec.housing_resistance > 0.0 {
+        now.magnet_temperature = spec.ambient_temperature;
+    }
+    for round in 1.. {
+        let (mut r, magnet) = once(&now, mesh, materials, round == 1, prog)?;
+        let off = magnet.map_or(0.0, |m| m - r.spec.magnet_temperature);
+        if off.abs() < 1.0 || round == HEAT_ROUNDS {
+            if off.abs() >= 1.0 {
+                r.warnings.push(format!("the magnets' temperature still changed by {off:.1} K in the last round"));
+            }
+            r.spec = spec.clone();
+            r.seconds = t0.elapsed().as_secs_f64();
+            return Ok(r);
+        }
+        now.magnet_temperature = r.spec.magnet_temperature + off;
+        mesh = r.mesh;
+    }
+    unreachable!()
+}
+
+/// Solve with the magnets at the given temperature; with cooling given, also the temperature they then reach.
+/// `guess`: begin at the temperature the copper loss alone leads to.
+fn once(spec: &MotorSpec, mesh: MotorMesh, materials: &[Material], guess: bool, prog: Progress) -> Result<(MotorResult, Option<f64>)> {
+    let mut own = spec.clone();
     let Some(steel) = materials.iter().find(|m| m.name == spec.steel) else {
         let known: Vec<&str> = materials.iter().filter(|m| !m.bh_curve.is_empty()).map(|m| m.name.as_str()).collect();
         bail!("steel: no material '{}'; materials with a magnetisation curve: {}", spec.steel, known.join(", "));
@@ -232,8 +263,27 @@ pub fn run(spec: &MotorSpec, materials: &[Material], prog: Progress) -> Result<M
     if steel.bh_curve.is_empty() {
         warnings.push(format!("'{}' has no magnetisation curve (bh_curve), so saturation is ignored and torque may be too high", steel.name));
     }
-    prog.report(0.0, "Meshing the motor section")?;
-    let mesh = build(spec)?;
+    // copper
+    let coil = spec.coil_space()? * 1e-6 / if spec.layers == 1 { 1.0 } else { 2.0 };
+    let wire = coil * spec.slot_fill / spec.turns_per_coil as f64;
+    let q_shape = spec.slot()?;
+    let (r3, r4) = (q_shape.p[2][0].hypot(q_shape.p[2][1]) * 1e-3, q_shape.r_yoke * 1e-3);
+    let span = PI * (r3 + r4) * spec.coil_span as f64 / spec.slots as f64;
+    let end = PI / 2.0 * (span - if spec.layers == 1 { 0.0 } else { coil / (r4 - r3).abs() });
+    let paths = spec.parallel_paths as f64;
+    let turn = 2.0 * (spec.length * 1e-3 + end);
+    let coils_per_phase = spec.winding()?.coils_per_phase as f64;
+    let resistance_at = |t: f64| COPPER.0 * (1.0 + COPPER.1 * (t - 20.0)) * turn * spec.turns_per_coil as f64 / wire * coils_per_phase / (paths * paths);
+    let copper_at = |t: f64| 1.5 * spec.current * spec.current * resistance_at(t);
+    if spec.housing_resistance > 0.0 && !(steel.thermal_conductivity > 0.0) {
+        bail!("'{}' has no thermal_conductivity, which the temperatures need: give it one with define_material, or set housing_resistance to 0", steel.name);
+    }
+    let warming = if spec.housing_resistance > 0.0 { Some(Warming::new(&mesh, spec, steel.thermal_conductivity)?) } else { None };
+    let settle = |iron: f64, weight: &[f64]| warming.as_ref().map(|w| w.settle(&mesh, spec, steel.thermal_conductivity, copper_at(20.0), COPPER.1, iron, weight)).transpose();
+    if guess && let Some(t) = settle(0.0, &[])? {
+        own.magnet_temperature = t.magnet;
+    }
+    let spec = &own;
     let m = Machine::new(spec, &mesh, steel)?;
     let (n, stride) = (mesh.steps, m.stride());
     let loaded = spec.current > 0.0;
@@ -280,19 +330,6 @@ pub fn run(spec: &MotorSpec, materials: &[Material], prog: Progress) -> Result<M
         (0..=all).map(|i| [180.0 * i as f64 / all as f64, one[i % n]]).collect()
     };
     let mut curves = vec![];
-    // copper
-    let coil = spec.coil_space()? * 1e-6 / if spec.layers == 1 { 1.0 } else { 2.0 };
-    let wire = coil * spec.slot_fill / spec.turns_per_coil as f64;
-    let q_shape = spec.slot()?;
-    let (r3, r4) = (q_shape.p[2][0].hypot(q_shape.p[2][1]) * 1e-3, q_shape.r_yoke * 1e-3);
-    let span = PI * (r3 + r4) * spec.coil_span as f64 / spec.slots as f64;
-    let end = PI / 2.0 * (span - if spec.layers == 1 { 0.0 } else { coil / (r4 - r3).abs() });
-    let paths = spec.parallel_paths as f64;
-    let turn = 2.0 * (m.length + end);
-    let rho = COPPER.0 * (1.0 + COPPER.1 * (spec.winding_temperature - 20.0));
-    let resistance = rho * turn * spec.turns_per_coil as f64 / wire * m.winding.coils_per_phase as f64 / (paths * paths);
-    let copper_loss = 1.5 * spec.current * spec.current * resistance;
-
     let k_lambda = har[0].amplitude(0);
     let emf = har[0].derivative();
     let volts = pp * rps;
@@ -308,6 +345,7 @@ pub fn run(spec: &MotorSpec, materials: &[Material], prog: Progress) -> Result<M
     let sheet = &m.problem.steels[0];
     let hz = pp * spec.speed_rpm / 60.0;
     let (mut iron, mut area) = (0.0, [0.0; 4]);
+    let mut iron_in = vec![0.0; mesh.stator_tris];
     let (mut teeth, mut yoke, mut weakest) = (vec![], vec![], vec![]);
     for (t, r) in mesh.region.iter().enumerate() {
         let a = mesh.area(t);
@@ -330,7 +368,8 @@ pub fn run(spec: &MotorSpec, materials: &[Material], prog: Progress) -> Result<M
                         sq += (s * y[0] - x[0]).powi(2) + (s * y[1] - x[1]).powi(2);
                     }
                     let rate = sq * n as f64 * (2.0 * hz / spec.stacking_factor).powi(2);
-                    iron += a * (l.k_h * hz * bp.powf(l.beta) + l.k_e * rate / (2.0 * PI * PI));
+                    iron_in[t] = l.k_h * hz * bp.powf(l.beta) + l.k_e * rate / (2.0 * PI * PI);
+                    iron += a * iron_in[t];
                 }
             }
             Region::RotorSteel => area[1] += a,
@@ -347,7 +386,10 @@ pub fn run(spec: &MotorSpec, materials: &[Material], prog: Progress) -> Result<M
     let scale = mesh.repeats as f64 * m.length;
     let stator_mass = area[0] * scale * spec.stacking_factor * steel.density;
     let iron = iron * scale * spec.stacking_factor * steel.density;
-    let copper_mass = 3.0 * m.winding.coils_per_phase as f64 * spec.turns_per_coil as f64 * wire * turn * COPPER.2;
+    let warm = settle(iron, &iron_in)?;
+    let winding_temperature = warm.map_or(spec.winding_temperature, |t| t.winding);
+    let (resistance, copper_loss) = (resistance_at(winding_temperature), copper_at(winding_temperature));
+    let copper_mass = 3.0 * coils_per_phase * spec.turns_per_coil as f64 * wire * turn * COPPER.2;
     let mass = stator_mass + area[1] * scale * steel.density + area[2] * scale * MAGNET_DENSITY + copper_mass;
 
     if loaded {
@@ -398,11 +440,35 @@ pub fn run(spec: &MotorSpec, materials: &[Material], prog: Progress) -> Result<M
     }
     put("Highest tooth flux density", exceeded_by(teeth, 0.02), "T");
     put("Highest yoke flux density", exceeded_by(yoke, 0.02), "T");
-    put("Lowest magnet flux density", -exceeded_by(weakest, 0.02), "T");
+    let lowest = -exceeded_by(weakest, 0.02);
+    put("Lowest magnet flux density", lowest, "T");
+    let opposing = (spec.remanence_hot() - lowest) / (MU0 * spec.recoil_permeability);
+    let reserve = (spec.knee_field() / opposing.max(1.0)).min(100.0);
+    put("Demagnetisation reserve", reserve, "×");
+    if reserve < 1.1 {
+        warnings.push(format!(
+            "{}: at {:.0} °C they stand an opposing field of about {:.0} kA/m and get {:.0}. Use a grade with more coercivity (M, H, SH …), thicker or cooler magnets, or less current",
+            if reserve < 1.0 { "part of the magnets loses its magnetisation for good" } else { "the magnets have hardly any reserve before they lose magnetisation" },
+            spec.magnet_temperature,
+            spec.knee_field() / 1e3,
+            opposing / 1e3
+        ));
+    }
+    let hottest = warm.map_or(spec.winding_temperature, |t| t.hottest);
+    if let Some(t) = warm {
+        put("Winding temperature", t.winding, "°C");
+        put("Hottest winding spot", t.hottest, "°C");
+        put("Magnet temperature", t.magnet, "°C");
+        put("Stator surface temperature", t.surface, "°C");
+    }
+    if hottest > spec.winding_limit {
+        warnings.push(format!("the winding reaches {hottest:.0} °C, more than its insulation stands ({:.0} °C, winding_limit)", spec.winding_limit));
+    }
     put("Active mass", mass, "kg");
     if let Some(b) = q.iter().find(|x| !x.value.is_finite()) {
         bail!("{} could not be calculated for this motor", b.name);
     }
     drop(m);
-    Ok(MotorResult { spec: spec.clone(), steel: steel.clone(), mesh, fields, quantities: q, curves, emf_harmonics, warnings, seconds: t0.elapsed().as_secs_f64() })
+    let result = MotorResult { spec: spec.clone(), steel: steel.clone(), mesh, fields, quantities: q, curves, emf_harmonics, warnings, seconds: 0.0 };
+    Ok((result, warm.map(|t| t.magnet)))
 }

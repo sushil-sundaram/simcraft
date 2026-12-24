@@ -310,7 +310,8 @@ mod field {
         let mut back = vec![0.0; n * n];
         p.product(&v, &x, &mut back);
         assert!(back.iter().zip(&f).all(|(a, b)| (a - b).abs() < 1e-7));
-        assert!(p.factor_entries() < 40_000, "{}", p.factor_entries());
+        // stored places, with the zeros in the blocks; a band would need 64 000
+        assert!(p.factor_entries() < 50_000, "{}", p.factor_entries());
     }
 
     #[test]
@@ -482,6 +483,84 @@ mod measured {
     }
 }
 
+/// Temperatures from losses, and what they do to winding and magnets.
+mod heat {
+    use super::*;
+    use simcraft::fem::Progress;
+    use simcraft::material::library;
+    use simcraft::motor::heat::{Conduct, spread};
+    use simcraft::motor::mesh::{Region, build};
+    use simcraft::motor::run::run;
+    use simcraft::motor::{MotorResult, Quality};
+
+    fn quick(s: MotorSpec) -> MotorSpec {
+        MotorSpec { mesh_quality: Quality::Coarse, steps: 12, ..s }
+    }
+    fn solve(s: &MotorSpec) -> MotorResult {
+        run(s, &library(), Progress::noop()).unwrap()
+    }
+
+    /// Copper that conducts like the iron and the same heat everywhere: a plain ring with a known answer.
+    #[test]
+    fn a_heated_ring_matches_the_formula() {
+        for s in [quick(MotorSpec { slot_opening: 1.0, tip_height: 0.3, tip_angle: 5.0, ..ishak() }), quick(MotorSpec { slot_opening: 0.8, tip_height: 0.3, tip_angle: 5.0, ..outrunner() })] {
+            let m = build(&s).unwrap();
+            let (k, l) = (25.0, s.length * 1e-3);
+            let warm: Vec<f64> = m.region[..m.stator_tris].iter().map(|r| matches!(r, Region::StatorSteel | Region::Coil { .. }) as u8 as f64).collect();
+            let t = spread(&m, &Conduct { iron: k, coil: k, length: l, to_ambient: 2.0 }, &warm).unwrap();
+            // 1 W in all, through 2 K/W
+            assert!((t.surface - 2.0).abs() < 1e-6, "{}", t.surface);
+            let (a, b) = (s.bore_diameter / 2e3, s.stator_yoke_diameter / 2e3);
+            let q = 1.0 / (std::f64::consts::PI * (b * b - a * a).abs() * l);
+            // no heat leaves at the bore a, all of it at b
+            let want = q / (4.0 * k) * (b * b - a * a) - q * a * a / (2.0 * k) * (b / a).ln();
+            assert!(((t.bore - t.surface) / want - 1.0).abs() < 0.04, "{} and {want}", t.bore - t.surface);
+        }
+    }
+
+    #[test]
+    fn temperatures_fit_the_losses_they_cause() {
+        let s = quick(MotorSpec { housing_resistance: 1.5, ambient_temperature: 30.0, current: 12.0, speed_rpm: 2000.0, ..outrunner() });
+        let r = solve(&s);
+        let get = |n: &str| r.get(n).unwrap_or_else(|| panic!("no {n}"));
+        let (cu, fe) = (get("Copper loss"), get("Stator iron loss"));
+        assert!((get("Stator surface temperature") - 30.0 - 1.5 * (cu + fe)).abs() < 0.01 * 1.5 * (cu + fe));
+        let (w, hot, m) = (get("Winding temperature"), get("Hottest winding spot"), get("Magnet temperature"));
+        assert!(hot > w && w > m && m > get("Stator surface temperature"), "{hot} {w} {m}");
+        // the same motor with these temperatures given behaves the same
+        let g = solve(&MotorSpec { housing_resistance: 0.0, winding_temperature: w, magnet_temperature: m, ..s.clone() });
+        for n in ["Average torque", "Copper loss", "Phase resistance", "Demagnetisation reserve"] {
+            // the magnets settle to within 1 K, and their coercivity changes by 0.7 % for each
+            let tol = if n == "Demagnetisation reserve" { 0.03 } else { 2e-3 };
+            assert!((g.get(n).unwrap() / get(n) - 1.0).abs() < tol, "{n}: {} and {}", g.get(n).unwrap(), get(n));
+        }
+        assert!(g.get("Winding temperature").is_none());
+        // hot magnets are weaker
+        assert!(get("Average torque") < solve(&MotorSpec { housing_resistance: 0.0, ..s }).get("Average torque").unwrap());
+        assert!(!r.stale(Some(&r.spec), &library()));
+    }
+
+    #[test]
+    fn too_hot_and_demagnetised_are_said() {
+        let says = |s: MotorSpec, word: &str| solve(&quick(s)).warnings.iter().any(|w| w.contains(word));
+        let cool = MotorSpec { housing_resistance: 0.3, current: 5.0, ..outrunner() };
+        assert!(!says(cool.clone(), "insulation") && !says(cool.clone(), "magnetisation"));
+        assert!(says(MotorSpec { winding_limit: 30.0, ..cool.clone() }, "insulation"));
+        // plain N42 far above its 80 °C, and a grade made for heat
+        let hot = MotorSpec { magnet_temperature: 140.0, current: 40.0, magnet_thickness: 1.2, ..outrunner() };
+        assert!(says(hot.clone(), "magnetisation"));
+        assert!(!says(MotorSpec { coercivity: 2400.0, coercivity_temp_coeff: -0.45, ..hot }, "magnetisation"));
+        assert!(says(MotorSpec { winding_temperature: 200.0, ..outrunner() }, "insulation"));
+        let e = run(&quick(MotorSpec { housing_resistance: 20.0, current: 60.0, ..outrunner() }), &library(), Progress::noop()).err().unwrap().to_string();
+        assert!(e.contains("housing_resistance"), "{e}");
+        // a steel without heat conductivity has no way to pass the heat on
+        let mut lib = library();
+        lib.iter_mut().for_each(|m| m.thermal_conductivity = 0.0);
+        let e = run(&quick(cool), &lib, Progress::noop()).err().unwrap().to_string();
+        assert!(e.contains("thermal_conductivity"), "{e}");
+    }
+}
+
 /// Through the tools that the window, MCP and `simcraft run` share.
 mod app {
     use serde_json::{Value, json};
@@ -524,7 +603,7 @@ mod app {
         assert!(img.text.contains("position 3 of") && img.image_png.unwrap().len() > 5000);
         assert!(refused(&c, "render_image", json!({"position": 99})).contains("position"));
         assert!(refused(&c, "render_image", json!({"field": "von_mises"})).contains("magnetic_flux_density"));
-        for tool in ["probe", "plot_path", "export_vtk", "fatigue_life", "topology_optimize", "mesh_convergence"] {
+        for tool in ["probe", "compare_build_directions", "plot_path", "export_vtk", "fatigue_life", "topology_optimize", "mesh_convergence"] {
             let e = refused(&c, tool, json!({"point": [0, 0, 0]}));
             assert!(e.contains("3D"), "{tool}: {e}");
         }
@@ -568,11 +647,29 @@ mod app {
     }
 
     #[test]
+    fn heat_goes_through_the_tools() {
+        let c = new_core();
+        // every number of the motor is an argument that agents can see
+        let defs = simcraft::session::tool_defs();
+        let known = &defs.iter().find(|d| d["name"] == "set_motor").unwrap()["inputSchema"]["properties"];
+        for f in simcraft::motor::spec::NUMERIC {
+            assert!(known[f].is_object(), "{f}");
+        }
+        let mut a = quick();
+        a["housing_resistance"] = json!(1.0);
+        call(&c, "set_motor", a);
+        let r = call(&c, "solve", json!({}));
+        assert!(quantity(&r, "Winding temperature") > quantity(&r, "Magnet temperature"));
+        assert!(quantity(&r, "Demagnetisation reserve") > 1.0);
+        assert!(refused(&c, "set_motor", json!({"housing_resistance": -1})).contains("housing_resistance"));
+    }
+
+    #[test]
     fn studies_vary_the_motor() {
         let c = new_core();
         call(&c, "set_motor", quick());
         let t = call(&c, "list_parameter_targets", json!({})).to_string();
-        assert!(t.contains("motor.tooth_width") && t.contains("quantity:Cogging torque"));
+        assert!(t.contains("motor.tooth_width") && t.contains("motor.housing_resistance") && t.contains("quantity:Cogging torque"));
         // 10 slots cannot be wound, 9 and 12 can; the study goes on
         let s = call(&c, "run_parameter_study", json!({"parameters": [{"target": "motor.slots", "min": 9, "max": 12, "steps": 4}], "responses": ["quantity:Average torque", "mass"]}));
         let runs = s["runs"].as_array().unwrap();

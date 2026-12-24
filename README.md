@@ -102,6 +102,7 @@ density, permanent magnet, velocity inlet, pressure outlet.
 - **Eddy currents and induction heating (P2.10)**: AC coils with skin effect, eddy-current losses, coil inductance and AC resistance (nodal A,v–A formulation, complex FGMRES with a geometric-multigrid preconditioner), flux-normal symmetry planes, and transient induction heating of the conductors (round bar vs Bessel solution 0.8–1.9 %, slab vs exact series 2.5 %, inductance vs magnetostatics 0.7 %).
 - **Broadband EM (P2.6)**: one pulsed FDTD run gives S-parameters, input impedance, VSWR and resonances at lumped ports, plus the radiated-emissions spectrum at 3 m / 10 m against FCC / CISPR limits, in free space or over a ground plane with an antenna-height scan (dipole: Rin 70.6 Ω at resonance, radiated = delivered within 1.6 %).
 - **Motors (P3.8)**: 2D section of round three-phase motors with surface magnets, described by numbers; every one can be varied in a study (`examples/joint_motor.yaml` finds a light joint motor in about a minute)
+- **Printed parts (P3.9)**: safety factors that know the layers: full strength along them, less between them, from the way up the part is printed; `compare_build_directions` finds the strongest way up from one solve
 
 ### Validation (`cargo test --release`)
 | Case | SimCraft | Theory |

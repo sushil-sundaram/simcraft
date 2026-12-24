@@ -46,15 +46,26 @@ const SIZES: [(&str, &str, Get); 14] = [
     ("Stacking factor", "", |m| &mut m.stacking_factor),
     ("Slot fill", "", |m| &mut m.slot_fill),
 ];
-const DRIVE: [(&str, &str, Get); 8] = [
+const DRIVE: [(&str, &str, Get); 6] = [
     ("Peak current", " A", |m| &mut m.current),
     ("Current advance", "°", |m| &mut m.advance_angle),
     ("Speed", " rpm", |m| &mut m.speed_rpm),
-    ("Winding temperature", " °C", |m| &mut m.winding_temperature),
     ("Remanence at 20 °C", " T", |m| &mut m.remanence),
-    ("Remanence per °C", " %", |m| &mut m.remanence_temp_coeff),
     ("Recoil permeability", "", |m| &mut m.recoil_permeability),
+    ("Coercivity at 20 °C", " kA/m", |m| &mut m.coercivity),
+];
+const GIVEN: [(&str, &str, Get); 2] = [
+    ("Winding temperature", " °C", |m| &mut m.winding_temperature),
     ("Magnet temperature", " °C", |m| &mut m.magnet_temperature),
+];
+const COOLING: [(&str, &str, Get); 2] = [
+    ("Housing to air", " K/W", |m| &mut m.housing_resistance),
+    ("Surroundings", " °C", |m| &mut m.ambient_temperature),
+];
+const HEAT: [(&str, &str, Get); 3] = [
+    ("Insulation stands", " °C", |m| &mut m.winding_limit),
+    ("Remanence per °C", " %", |m| &mut m.remanence_temp_coeff),
+    ("Coercivity per °C", " %", |m| &mut m.coercivity_temp_coeff),
 ];
 const COUNTS: [(&str, Count); 7] = [
     ("Slots", |m| &mut m.slots),
@@ -266,6 +277,28 @@ fn form(ui: &mut egui::Ui, d: &mut MotorSpec, steels: &[String]) {
             });
             ui.end_row();
             numbers(ui, d, &DRIVE);
+        });
+    });
+    egui::CollapsingHeader::new("Heat").default_open(true).show(ui, |ui| {
+        egui::Grid::new("motor-heat").num_columns(2).show(ui, |ui| {
+            let mut solved = d.housing_resistance != 0.0;
+            ui.label("Temperatures");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut solved, false, "given");
+                ui.selectable_value(&mut solved, true, "from losses");
+            });
+            ui.end_row();
+            if solved && d.housing_resistance == 0.0 {
+                d.housing_resistance = 1.0;
+            } else if !solved {
+                d.housing_resistance = 0.0;
+            }
+            numbers(ui, d, if solved { &COOLING } else { &GIVEN });
+            // dragging to nothing would switch the choice above
+            if solved {
+                d.housing_resistance = d.housing_resistance.max(0.01);
+            }
+            numbers(ui, d, &HEAT);
         });
     });
     egui::CollapsingHeader::new("Accuracy").default_open(true).show(ui, |ui| {

@@ -734,6 +734,21 @@ impl SimApp {
                 });
             });
         }
+        let printed = r.stress.is_some() && {
+            let s = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let lib = s.model.materials();
+            s.model.bodies.iter().any(|b| b.op == crate::geometry::Op::Add && lib.iter().any(|m| m.name == b.material && m.strength_along_layers_mpa.is_some()))
+        };
+        if printed {
+            group(ui, &p, "PRINTING", |ui| {
+                if tool(ui, &p, "🖨", "Way up", None, true) {
+                    self.toast = Some(match self.core.call("compare_build_directions", &json!({})) {
+                        Ok(o) => (serde_json::from_str::<Value>(&o.text).ok().and_then(|v| v["summary"].as_str().map(String::from)).unwrap_or_default(), false, 12.0),
+                        Err(e) => (format!("{e:#}"), true, 8.0),
+                    });
+                }
+            });
+        }
         group(ui, &p, "TOOLS", |ui| {
             let charts_open = self.drawer.is_showing(DrawerTab::Charts);
             if tool(ui, &p, "📈", "History", Some(if charts_open && self.path.tab == 0 { p.accent } else { p.weak }), !r.history.is_empty()) {
@@ -1077,6 +1092,7 @@ impl SimApp {
                                 ui.label(RichText::new(self.opt.lim_away.join(", ")).small().color(p.weak));
                             }
                             row(ui, &mut self.opt.lim_freq, "First natural frequency at least", " Hz", 0.001);
+                            row(ui, &mut self.opt.lim_buckle, "Buckles only above", " × load", 0.1);
                             let ls = self.units.len_scale();
                             let mut remove = None;
                             for (i, (faces, mx)) in self.opt.lim_move.iter_mut().enumerate() {
@@ -1203,6 +1219,7 @@ impl SimApp {
                     put(has_force && safety, "safety_factor", json!(self.opt.lim_safety.1));
                     put(stress && !self.opt.lim_away.is_empty(), "stress_away_from", json!(self.opt.lim_away));
                     put(has_force && self.opt.lim_freq.0, "frequency_hz", json!(self.opt.lim_freq.1));
+                    put(has_force && self.opt.lim_buckle.0, "buckling_factor", json!(self.opt.lim_buckle.1));
                     put(has_heat && self.opt.lim_temp.0, "temperature_c", json!(self.opt.lim_temp.1));
                     put(has_force && !self.opt.lim_move.is_empty(), "displacement", json!(self.opt.lim_move.iter().map(|(f, m)| json!({"faces": f, "max_mm": m})).collect::<Vec<_>>()));
                     l

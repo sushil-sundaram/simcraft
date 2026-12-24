@@ -572,6 +572,7 @@ pub(super) struct OptUi {
     pub lim_safety: (bool, f64),
     pub lim_away: Vec<String>,
     pub lim_freq: (bool, f64),
+    pub lim_buckle: (bool, f64),
     pub lim_temp: (bool, f64),
     /// Faces and largest movement [mm].
     pub lim_move: Vec<(Vec<String>, f64)>,
@@ -608,6 +609,7 @@ pub(super) struct BodyDraft {
     pub op: crate::geometry::Op,
     pub role: crate::geometry::Role,
     pub clearance_mm: f64,
+    pub build_direction: Option<crate::geometry::V3>,
     pub material: String,
     pub shape: crate::geometry::Shape,
 }
@@ -624,7 +626,7 @@ pub(super) struct LoadDraft {
 
 #[derive(Clone, Debug)]
 pub(super) enum EditTarget {
-    Body(BodyDraft),
+    Body(Box<BodyDraft>),
     Load(Box<LoadDraft>),
 }
 
@@ -785,7 +787,7 @@ impl SimApp {
             gizmo_drag: None,
             highlight_point: None,
             show_mcp: std::env::var_os("SIMCRAFT_OPEN_CONNECT").is_some(),
-            opt: OptUi { max_evals: 12, bayes: true, vf: 0.4, iters: 40, keep_depth: 3.0, lim_stress: (false, 100.0), lim_safety: (true, 2.0), lim_freq: (false, 100.0), lim_temp: (false, 80.0), conv_base_h: 4.0, conv_target_err: 1.0, objective: "mass".into(), ..Default::default() },
+            opt: OptUi { max_evals: 12, bayes: true, vf: 0.4, iters: 40, keep_depth: 3.0, lim_stress: (false, 100.0), lim_safety: (true, 2.0), lim_freq: (false, 100.0), lim_buckle: (false, 3.0), lim_temp: (false, 80.0), conv_base_h: 4.0, conv_target_err: 1.0, objective: "mass".into(), ..Default::default() },
             path: PathUi { samples: 50, to: [100.0, 0.0, 0.0], ..Default::default() },
             planner: Planner { open: open_planner, ..Default::default() },
             drawer,

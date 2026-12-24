@@ -673,15 +673,8 @@ pub fn solve(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog, res: &mut Resu
     let (stress, _) = nodal_stress(mesh, &o);
     let vm: Vec<f64> = stress.iter().map(crate::dynamics::von_mises).collect();
     let pr: Vec<(f64, f64)> = stress.par_iter().map(crate::dynamics::principal).collect();
-    let mut lim = vec![f64::INFINITY; nn];
-    for (e, en) in mesh.elems.iter().enumerate() {
-        let m = &mesh.materials[mesh.elem_mat[e] as usize];
-        let ys = if m.hyperelastic.is_some() { m.ultimate_strength_mpa } else { m.yield_strength_mpa };
-        for &nd in en {
-            lim[nd as usize] = lim[nd as usize].min(ys);
-        }
-    }
-    res.safety = Some(vm.iter().zip(&lim).map(|(v, y)| crate::results::safety_factor(*v, *y)).collect());
+    let limit = |m: &crate::material::Material| if m.hyperelastic.is_some() { m.ultimate_strength_mpa } else { m.yield_strength_mpa };
+    res.safety = Some(crate::strength::safety(model, mesh, &stress, &vm, false, limit));
     res.s1 = Some(pr.iter().map(|p| p.0).collect());
     res.s3 = Some(pr.iter().map(|p| p.1).collect());
     res.vm = Some(vm);

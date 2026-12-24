@@ -393,7 +393,7 @@ pub fn transient_structural(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog,
 // ------------------------------------------------------------------ shared: strain operator at Gauss points
 
 /// B̃ = Bu + Ba·r at the 8 Gauss points for the unit cube (6×24, stored column-wise).
-fn btilde(eu: &ElemUnit) -> Vec<Vec<[f64; 6]>> {
+pub(crate) fn btilde(eu: &ElemUnit) -> Vec<Vec<[f64; 6]>> {
     gauss_points()
         .into_iter()
         .map(|x| {
@@ -464,173 +464,23 @@ pub fn buckling(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog, res: &mut R
 
     // 2. geometric stiffness
     prog.report(0.2, "assembling geometric stiffness")?;
-    let bts: Vec<Vec<Vec<[f64; 6]>>> = units.iter().map(btilde).collect();
-    let gps = gauss_points();
-    let kg_elems: Vec<Vec<f64>> = mesh
-        .elems
-        .par_iter()
-        .enumerate()
-        .map(|(e, en)| -> Result<_> {
-            if e % 512 == 0 {
-                prog.check()?;
-            }
-            let mi = mesh.elem_mat[e] as usize;
-            let m = &mesh.materials[mi];
-            let d = dmat(m.poisson_ratio);
-            let epa = m.youngs_modulus_gpa * 1e9;
-            let h = mesh.elem_h_m(e);
-            let ue: Vec<f64> = (0..24).map(|i| u[en[i / 3] as usize * 3 + i % 3]).collect();
-            let mut kg = vec![0.0; 576];
-            for (g, x) in gps.iter().enumerate() {
-                let mut eps = [0.0; 6];
-                for (j, col) in bts[mi][g].iter().enumerate() {
-                    for q in 0..6 {
-                        eps[q] += col[q] * ue[j] / h;
-                    }
-                }
-                let mut sig = [0.0; 6];
-                for r in 0..6 {
-                    for c in 0..6 {
-                        sig[r] += d[r][c] * eps[c] * epa;
-                    }
-                }
-                let s3 = [[sig[0], sig[3], sig[5]], [sig[3], sig[1], sig[4]], [sig[5], sig[4], sig[2]]];
-                let gr: Vec<[f64; 3]> = (0..8).map(|i| dn_dxi(i, *x).map(|v| 2.0 * v)).collect();
-                for a in 0..8 {
-                    for b in 0..8 {
-                        let mut v = 0.0;
-                        for p in 0..3 {
-                            for q in 0..3 {
-                                v += gr[a][p] * s3[p][q] * gr[b][q];
-                            }
-                        }
-                        v *= h * 0.125;
-                        for c in 0..3 {
-                            kg[(a * 3 + c) * 24 + b * 3 + c] += v;
-                        }
-                    }
-                }
-            }
-            Ok(kg)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut kg = k0.empty_like();
-    for (e, en) in mesh.elems.iter().enumerate() {
-        kg.add_element(en, &kg_elems[e], -1.0); // store B = -Kg
-    }
-    let zero_fixed: Vec<Option<f64>> = fixed.iter().map(|g| g.map(|_| 0.0)).collect();
+    let b = crate::buckling::load_matrix(mesh, &k0, &units, &u, None, &fixed, prog)?;
     let mut kz = k0.clone();
-    let mut dummy = vec![0.0; n];
-    kz.apply_dirichlet(&zero_fixed, &mut dummy);
-    kg.apply_dirichlet(&zero_fixed, &mut dummy);
-    for i in 0..n {
-        if zero_fixed[i].is_some() {
-            kg.add_diag(i, -1.0);
-        }
-    }
+    kz.apply_dirichlet(&fixed.iter().map(|g| g.map(|_| 0.0)).collect::<Vec<_>>(), &mut vec![0.0; n]);
     prog.report(0.3, "factorising")?;
-    let solver = Solver::new(&kz)?;
+    let solver = Solver::for_many(&kz)?;
 
-    // 3. subspace iteration: B φ = μ K φ, largest μ = 1/λ
+    // 3. B φ = μ K φ, largest μ = 1/λ
     let m = model.analysis.modes.clamp(1, 10);
-    let p = (2 * m).min(m + 8);
-    let mut seed = 0x9E3779B97F4A7C15u64;
-    let mut rnd = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
-    };
-    let mut x: Vec<Vec<f64>> = (0..p).map(|_| (0..n).map(|i| if zero_fixed[i].is_some() { 0.0 } else { rnd() }).collect()).collect();
-    let mut mu = vec![0.0; p];
-    let mut old = vec![f64::INFINITY; p];
-    let mut tmp = vec![0.0; n];
-    for it in 0..60 {
-        prog.report(0.35 + 0.6 * it as f64 / 60.0, &format!("buckling iteration {}", it + 1))?;
-        let mut y = Vec::with_capacity(p);
-        for xj in &x {
-            kg.matvec(xj, &mut tmp);
-            let mut yj = vec![0.0; n];
-            res.info.iterations += solver.solve(&kz, &tmp, &mut yj, 1e-9, &check_fn)?;
-            y.push(yj);
-        }
-        let ky: Vec<Vec<f64>> = y
-            .iter()
-            .map(|v| {
-                let mut o = vec![0.0; n];
-                kz.matvec(v, &mut o);
-                o
-            })
-            .collect();
-        let by: Vec<Vec<f64>> = y
-            .iter()
-            .map(|v| {
-                let mut o = vec![0.0; n];
-                kg.matvec(v, &mut o);
-                o
-            })
-            .collect();
-        let mut ka = vec![0.0; p * p];
-        let mut ba = vec![0.0; p * p];
-        for i in 0..p {
-            for j in i..p {
-                let a = dotp(&y[i], &ky[j]);
-                let b = dotp(&y[i], &by[j]);
-                ka[i * p + j] = a;
-                ka[j * p + i] = a;
-                ba[i * p + j] = b;
-                ba[j * p + i] = b;
-            }
-        }
-        let l = cholesky(&ka, p)?;
-        let linv = dense_inverse(&l, p);
-        let mut c = vec![0.0; p * p];
-        for i in 0..p {
-            for j in 0..p {
-                let mut s = 0.0;
-                for a in 0..p {
-                    for b in 0..p {
-                        s += linv[i * p + a] * ba[a * p + b] * linv[j * p + b];
-                    }
-                }
-                c[i * p + j] = s;
-            }
-        }
-        let (ev, vecs) = sym_eigen(&c, p);
-        let mut order: Vec<usize> = (0..p).collect();
-        order.sort_by(|&a, &b| ev[b].total_cmp(&ev[a]));
-        let mut q = vec![0.0; p * p];
-        for (col, &o) in order.iter().enumerate() {
-            mu[col] = ev[o];
-            for i in 0..p {
-                q[i * p + col] = (0..p).map(|r| linv[r * p + i] * vecs[r * p + o]).sum();
-            }
-        }
-        x = (0..p)
-            .map(|col| {
-                let mut v = vec![0.0; n];
-                for (i, yi) in y.iter().enumerate() {
-                    let s = q[i * p + col];
-                    zip_apply(&mut v, yi, |a, b| *a += s * b);
-                }
-                v
-            })
-            .collect();
-        let conv = (0..m).all(|i| ((mu[i] - old[i]) / mu[i].abs().max(1e-300)).abs() < 1e-7);
-        old.copy_from_slice(&mu);
-        if conv && it > 2 {
-            break;
-        }
-    }
+    let (mu, x) = crate::buckling::modes(&kz, &solver, &b, &fixed, m, vec![], 1e-7, &mut res.info.iterations, prog)?;
     res.info.dofs = n;
     let mut modes = Vec::new();
-    for i in 0..m {
-        if mu[i] <= 1e-12 {
+    for (mu, v) in mu.iter().zip(&x) {
+        if *mu <= 1e-12 {
             break;
         }
-        let v = &x[i];
         let mx = (0..nn).map(|a| (v[a * 3].powi(2) + v[a * 3 + 1].powi(2) + v[a * 3 + 2].powi(2)).sqrt()).fold(0.0, f64::max).max(1e-300);
-        modes.push(Mode { frequency_hz: 0.0, load_multiplier: Some(1.0 / mu[i]), shape: (0..nn).map(|a| [v[a * 3] / mx, v[a * 3 + 1] / mx, v[a * 3 + 2] / mx]).collect() });
+        modes.push(Mode { frequency_hz: 0.0, load_multiplier: Some(1.0 / mu), shape: (0..nn).map(|a| [v[a * 3] / mx, v[a * 3 + 1] / mx, v[a * 3 + 2] / mx]).collect() });
     }
     if modes.is_empty() {
         bail!("no buckling found: the applied loads do not compress the structure (all load multipliers are negative). Reverse the load direction to check the opposite case.");
@@ -884,11 +734,9 @@ pub fn plasticity(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog, res: &mut
     let mut acc = vec![[0.0f64; 6]; nn];
     let mut pacc = vec![0.0; nn];
     let mut cnt = vec![0u32; nn];
-    let mut yld = vec![f64::INFINITY; nn];
     for (e, en) in mesh.elems.iter().enumerate() {
         let sa = &last[e].savg;
         let eq: f64 = committed[e].iter().map(|s| s.alpha).sum::<f64>() / 8.0;
-        let ys = mesh.materials[mesh.elem_mat[e] as usize].yield_strength_mpa;
         for &nd in en {
             let nd = nd as usize;
             for q in 0..6 {
@@ -896,13 +744,12 @@ pub fn plasticity(model: &Model, mesh: &crate::mesh::Mesh, prog: Prog, res: &mut
             }
             pacc[nd] += eq;
             cnt[nd] += 1;
-            yld[nd] = yld[nd].min(ys);
         }
     }
     let stress: Vec<[f64; 6]> = acc.iter().zip(&cnt).map(|(s, &c)| s.map(|v| v / c.max(1) as f64)).collect();
     let vm: Vec<f64> = stress.iter().map(von_mises).collect();
     let pr: Vec<(f64, f64)> = stress.par_iter().map(principal).collect();
-    res.safety = Some(vm.iter().zip(&yld).map(|(v, y)| crate::results::safety_factor(*v, *y)).collect());
+    res.safety = Some(crate::strength::safety(model, mesh, &stress, &vm, false, |m| m.yield_strength_mpa));
     res.s1 = Some(pr.iter().map(|p| p.0).collect());
     res.s3 = Some(pr.iter().map(|p| p.1).collect());
     res.vm = Some(vm);

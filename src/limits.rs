@@ -41,12 +41,14 @@ pub struct Limits {
     pub stress_away_mm: Option<f64>,
     pub displacement: Vec<DisplacementLimit>,
     pub frequency_hz: Option<f64>,
+    /// All loads of a case times this must not make the part buckle.
+    pub buckling_factor: Option<f64>,
     pub temperature_c: Option<f64>,
 }
 
 impl Limits {
     pub fn any(&self) -> bool {
-        self.stress() || self.frequency_hz.is_some() || self.temperature_c.is_some() || !self.displacement.is_empty()
+        self.stress() || self.frequency_hz.is_some() || self.buckling_factor.is_some() || self.temperature_c.is_some() || !self.displacement.is_empty()
     }
     fn stress(&self) -> bool {
         self.stress_mpa.is_some() || self.safety_factor.is_some()
@@ -60,6 +62,10 @@ impl Limits {
         pos(self.safety_factor, "safety_factor")?;
         pos(self.stress_away_mm, "stress_away_mm")?;
         pos(self.frequency_hz, "frequency_hz")?;
+        pos(self.buckling_factor, "buckling_factor")?;
+        if self.buckling_factor.is_some_and(|f| f >= NEVER) {
+            bail!("buckling_factor must be below {NEVER}, the largest value results report");
+        }
         if self.stress_mpa.is_some() && self.safety_factor.is_some() {
             bail!("give either stress_mpa or safety_factor, not both");
         }
@@ -88,8 +94,8 @@ impl Limits {
         if self.temperature_c.is_some() && !heat {
             bail!("a temperature limit needs a Steady Thermal or Thermal Stress analysis");
         }
-        if kind == AnalysisType::SteadyThermal && (self.stress() || self.frequency_hz.is_some() || !self.displacement.is_empty()) {
-            bail!("a Steady Thermal analysis only has a temperature limit: use Thermal Stress to limit stress, movement or vibration as well");
+        if kind == AnalysisType::SteadyThermal && (self.stress() || self.frequency_hz.is_some() || self.buckling_factor.is_some() || !self.displacement.is_empty()) {
+            bail!("a Steady Thermal analysis only has a temperature limit: use Thermal Stress to limit stress, movement, vibration or buckling as well");
         }
         Ok(())
     }
@@ -177,16 +183,25 @@ const K_MIN: f64 = 1e-6;
 const P: f64 = 8.0;
 /// Lowest modes held above the frequency limit (modes may swap or come in pairs).
 const MODES: usize = 3;
+/// Load multiplier reported for a part that does not buckle at all.
+const NEVER: f64 = 1000.0;
 
 fn stiff(r: f64) -> (f64, f64) {
     (E_MIN + r.powi(3) * (1.0 - E_MIN), 3.0 * r * r * (1.0 - E_MIN))
+}
+/// How much of its stress thin material counts with in buckling: none below a tenth, where soft material
+/// would buckle by itself, all from 0.4 on.
+fn slender(r: f64) -> (f64, f64) {
+    let t = ((r - 0.1) / 0.3).clamp(0.0, 1.0);
+    let (s, ds) = (t * t * (3.0 - 2.0 * t), 6.0 * t * (1.0 - t) / 0.3);
+    (r.powi(3) * s, 3.0 * r * r * s + r.powi(3) * ds)
 }
 fn conduct(r: f64) -> (f64, f64) {
     (K_MIN + r.powi(3) * (1.0 - K_MIN), 3.0 * r * r * (1.0 - K_MIN))
 }
 /// Mass that vibrates or weighs: nearly none below ρ = 0.1, where soft material would shake or sag by
 /// itself (Du & Olhoff 2007).
-fn heavy(r: f64) -> (f64, f64) {
+pub(crate) fn heavy(r: f64) -> (f64, f64) {
     if r > 0.1 { (r, 1.0) } else { (6e5 * r.powi(6) - 5e6 * r.powi(7), 36e5 * r.powi(5) - 35e6 * r.powi(6)) }
 }
 
@@ -209,6 +224,13 @@ impl Law {
         match self {
             Law::Penal => stiff(r),
             Law::Lattice(s) => Self::mix(s[e], E_MIN, crate::lattice::stiffness(r)),
+        }
+    }
+    /// Share of the solid's stress that acts in buckling.
+    fn slender(&self, e: usize, r: f64) -> (f64, f64) {
+        match self {
+            Law::Penal => slender(r),
+            Law::Lattice(s) => Self::mix(s[e], 0.0, crate::lattice::stiffness(r)),
         }
     }
     pub fn conduct(&self, e: usize, r: f64) -> (f64, f64) {
@@ -263,6 +285,7 @@ enum What {
     Stress { case: usize },
     Move { case: usize, limit: usize },
     Mode(usize),
+    Buckle { case: usize, mode: usize },
     Heat { case: usize },
 }
 
@@ -293,6 +316,7 @@ pub struct Eval {
 pub struct Warm {
     u: Vec<Vec<f64>>,
     modes: Vec<Vec<f64>>,
+    buckled: Vec<Vec<Vec<f64>>>,
 }
 
 pub struct Physics<'a> {
@@ -320,6 +344,8 @@ pub struct Physics<'a> {
     heat: Vec<HeatCase>,
     /// Stress limit per element [Pa] (infinite: not judged).
     allow: Vec<f64>,
+    /// Printed elements with their own strength along and between layers.
+    layers: Vec<Option<crate::strength::Layers>>,
     /// Displacement limits: nodes looked at.
     watch: Vec<Vec<u32>>,
 }
@@ -339,7 +365,7 @@ fn von_mises(s: &[f64; 6]) -> f64 {
 }
 
 /// Nodes within `d` mm of the faces.
-fn near_faces(mesh: &Mesh, faces: &[String], d: f64) -> Result<Vec<bool>> {
+pub(crate) fn near_faces(mesh: &Mesh, faces: &[String], d: f64) -> Result<Vec<bool>> {
     if faces.is_empty() {
         return Ok(vec![false; mesh.nodes.len()]);
     }
@@ -438,10 +464,12 @@ impl<'a> Physics<'a> {
             bail!("the temperature limit of {t} °C is not above the surroundings ({} °C)", c.base);
         }
         let mut allow = vec![f64::INFINITY; ne];
+        // a stress limit in MPa is a von Mises stress, whatever the direction
+        let layers: Vec<_> = (0..ne).map(|e| limits.stress_mpa.is_none().then(|| crate::strength::layers_of(model, mesh, e)).flatten()).collect();
         if limits.stress() {
             let near = near_faces(mesh, &limits.stress_away_from, limits.stress_away_mm.unwrap_or(2.0 * mesh.h))?;
             for e in (0..ne).filter(|&e| !void[e] && !mesh.elems[e].iter().all(|&n| near[n as usize])) {
-                let y = mesh.materials[mesh.elem_mat[e] as usize].yield_strength_mpa;
+                let y = layers[e].map_or(mesh.materials[mesh.elem_mat[e] as usize].yield_strength_mpa, |l| l.along);
                 allow[e] = 1e6 * limits.stress_mpa.unwrap_or_else(|| y / limits.safety_factor.unwrap_or(1.0));
             }
             if allow.iter().all(|a| a.is_infinite()) {
@@ -465,6 +493,9 @@ impl<'a> Physics<'a> {
             }
             for limit in 0..limits.displacement.len() {
                 push(vec![What::Move { case, limit }]);
+            }
+            if limits.buckling_factor.is_some() {
+                push((0..MODES).map(|mode| What::Buckle { case, mode }).collect());
             }
             if limits.temperature_c.is_some() {
                 push(vec![What::Heat { case }]);
@@ -493,6 +524,7 @@ impl<'a> Physics<'a> {
             gravity,
             heat,
             allow,
+            layers,
             watch,
         };
         if structural && limits.frequency_hz.is_none() {
@@ -583,6 +615,7 @@ impl<'a> Physics<'a> {
         };
         if warm.u.len() != self.cases.len() {
             warm.u = vec![vec![0.0; n]; self.cases.len()];
+            warm.buckled = vec![vec![]; self.cases.len()];
         }
         for (c, case) in self.cases.iter().enumerate() {
             let t: Option<Vec<f64>> = heat.get(c).map(|s| s.t.clone()).or_else(|| case.temperature_c.map(|t| vec![t; nn]));
@@ -670,7 +703,7 @@ impl<'a> Physics<'a> {
                                 let eps: [f64; 6] = std::array::from_fn(|r| (0..24).map(|i| self.b0[i][r] * ue[i]).sum::<f64>() / self.h - if r < 3 { ath } else { 0.0 });
                                 let d = &self.d[self.mesh.elem_mat[e] as usize];
                                 let s: [f64; 6] = std::array::from_fn(|r| self.young(e) * (0..6).map(|c| d[r][c] * eps[c]).sum::<f64>());
-                                Some((s, von_mises(&s)))
+                                Some((s, self.layers[e].map_or_else(|| von_mises(&s), |l| l.judged2(&s).0.sqrt())))
                             })
                             .collect();
                         let trace = |e: usize, s: &[f64; 6]| (1.0 - 2.0 * self.mesh.materials[self.mesh.elem_mat[e] as usize].poisson_ratio) * (s[0] + s[1] + s[2]);
@@ -697,7 +730,10 @@ impl<'a> Physics<'a> {
                             let w = dv[e] / self.allow[e] * self.young(e) / q;
                             let mean = (s[0] + s[1] + s[2]) / 3.0;
                             let push = c * tr * (1.0 - 2.0 * self.mesh.materials[self.mesh.elem_mat[e] as usize].poisson_ratio);
-                            let dev: [f64; 6] = std::array::from_fn(|r| if r < 3 { a * 1.5 * (s[r] - mean) + push } else { a * 3.0 * s[r] });
+                            let dev: [f64; 6] = match self.layers[e] {
+                                Some(l) => l.judged2(&s).1.map(|v| a * v),
+                                None => std::array::from_fn(|r| if r < 3 { a * 1.5 * (s[r] - mean) + push } else { a * 3.0 * s[r] }),
+                            };
                             let mi = self.mesh.elem_mat[e] as usize;
                             let dd: [f64; 6] = std::array::from_fn(|c| (0..6).map(|r| self.d[mi][r][c] * dev[r]).sum());
                             let en = &self.mesh.elems[e];
@@ -737,6 +773,74 @@ impl<'a> Physics<'a> {
                     }
                     _ => {}
                 }
+            }
+            if let Some(want) = self.limits.buckling_factor {
+                let gr = crate::buckling::grads();
+                let bts: Vec<_> = self.units.iter().map(crate::dynamics::btilde).collect();
+                // stress of solid material with the element's strain, at the Gauss points
+                let sig: Vec<[[f64; 6]; 8]> = (0..ne)
+                    .into_par_iter()
+                    .map(|e| {
+                        let mi = self.mesh.elem_mat[e] as usize;
+                        let ath = t.as_ref().map_or(0.0, |t| self.mesh.materials[mi].thermal_expansion * self.warmth(e, t));
+                        crate::buckling::strains(&bts[mi], &self.gather(e, &u)).map(|v| {
+                            let eps = std::array::from_fn(|r| v[r] / self.h - if r < 3 { ath } else { 0.0 });
+                            crate::buckling::times(&self.d[mi], &eps).map(|s| s * self.young(e))
+                        })
+                    })
+                    .collect();
+                let parts: Vec<Vec<f64>> = sig.par_iter().map(|s| crate::buckling::geometric(&gr, s, self.h)).collect();
+                let mut b = k_free.empty_like();
+                for (e, en) in self.mesh.elems.iter().enumerate() {
+                    b.add_element(en, &parts[e], -self.law.slender(e, rho[e]).0);
+                }
+                crate::buckling::empty_rows(&mut b, &self.fixed);
+                let (mu, phi) = crate::buckling::modes(&k, &solver, &b, &self.fixed, MODES, std::mem::take(&mut warm.buckled[c]), 1e-9, &mut 0, fem::Progress::cancel_only(prog.cancel))?;
+                for (i, it) in self.items.iter().enumerate() {
+                    let What::Buckle { case, mode } = it.what else { continue };
+                    if case != c {
+                        continue;
+                    }
+                    let (mut grad, m) = (vec![0.0; ne], mode.min(mu.len() - 1));
+                    // pulled, not pressed: nothing to hold back
+                    if mu[m] > 0.0 {
+                        // own share, and what changes the stress: per element displacement and temperature
+                        let own: Vec<(f64, [f64; 24], f64)> = (0..ne)
+                            .into_par_iter()
+                            .map(|e| {
+                                let mi = self.mesh.elem_mat[e] as usize;
+                                let p = self.gather(e, &phi[m]);
+                                let q = crate::buckling::slopes(&gr, &p);
+                                let (g, dg) = self.law.slender(e, rho[e]);
+                                let work: f64 = sig[e].iter().zip(&q).map(|(s, q)| (0..6).map(|i| s[i] * q[i]).sum::<f64>()).sum();
+                                let v = -dg * self.h / 8.0 * work - mu[m] * self.young(e) * self.h * self.law.stiff(e, rho[e]).1 * self.energy(e, &p, &p);
+                                let (mut du, mut warmer) = ([0.0; 24], 0.0);
+                                for (bt, q) in bts[mi].iter().zip(&q) {
+                                    let dq = crate::buckling::times(&self.d[mi], q).map(|v| v * self.young(e));
+                                    for (du, col) in du.iter_mut().zip(bt) {
+                                        *du -= g / 8.0 * (0..6).map(|r| col[r] * dq[r]).sum::<f64>();
+                                    }
+                                    warmer += g * self.h / 8.0 * self.mesh.materials[mi].thermal_expansion / 8.0 * (dq[0] + dq[1] + dq[2]);
+                                }
+                                (v, du, warmer)
+                            })
+                            .collect();
+                        let (mut du, mut dt) = (vec![0.0; n], vec![0.0; nn]);
+                        for ((en, o), g) in self.mesh.elems.iter().zip(&own).zip(&mut grad) {
+                            *g = want * o.0;
+                            for i in 0..24 {
+                                du[en[i / 3] as usize * 3 + i % 3] += want * o.1[i];
+                            }
+                            for &nd in en {
+                                dt[nd as usize] += want * o.2;
+                            }
+                        }
+                        through(&du, dt, &mut grad)?;
+                    }
+                    let v = want * mu[m].max(0.0);
+                    out.uses[i] = Use { smooth: v, plain: v, grad };
+                }
+                warm.buckled[c] = phi;
             }
             warm.u[c] = u;
         }
@@ -1065,6 +1169,9 @@ pub fn check_with(model: &Model, mesh: &Mesh, cases: &[Case], limits: &Limits, w
                 for d in &limits.displacement {
                     add(c.of(&format!("Movement of {}", d.faces.join(", "))), d.max_mm, "mm", false);
                 }
+                if let Some(f) = limits.buckling_factor {
+                    add(c.of("Load until buckling"), f, "×", true);
+                }
                 if let Some(t) = limits.temperature_c {
                     add(c.of("Highest temperature"), t, "°C", false);
                 }
@@ -1112,14 +1219,16 @@ fn check_inner(model: &Model, mesh: &Mesh, cases: &[Case], limits: &Limits, wall
                 judge(out, c.of("Highest stress"), v, l, "MPa", false, v / l);
             }
             if let Some(l) = limits.safety_factor {
-                let mut strength = vec![f64::INFINITY; vm.len()];
-                for (e, en) in mesh.elems.iter().enumerate() {
-                    let y = mesh.materials[mesh.elem_mat[e] as usize].yield_strength_mpa;
-                    for &n in en {
-                        strength[n as usize] = strength[n as usize].min(y);
+                let sf = match (walls, &res.safety) {
+                    (None, Some(s)) if s.len() == vm.len() => s.clone(),
+                    // inside lattice walls layers cross the load at every angle: the weakest strength counts
+                    _ => {
+                        let mut plain = model.clone();
+                        plain.bodies.iter_mut().for_each(|b| b.build_direction = None);
+                        crate::strength::safety(&plain, mesh, &[], vm, false, |m| m.yield_strength_mpa)
                     }
-                }
-                let v = (0..vm.len()).filter(|&n| !near[n]).map(|n| if vm[n].is_nan() { f64::NAN } else { (strength[n] / vm[n].max(1e-12)).min(15.0) }).fold(15.0, |m: f64, v| if v.is_nan() || m.is_nan() { f64::NAN } else { m.min(v) });
+                };
+                let v = (0..vm.len()).filter(|&n| !near[n]).map(|n| sf[n]).fold(15.0, |m: f64, v| if v.is_nan() || m.is_nan() { f64::NAN } else { m.min(v) });
                 judge(out, c.of("Lowest safety factor"), v, l, "", true, l / v);
             }
             // a case without loads (only a vibration limit) has nothing to tell
@@ -1139,6 +1248,10 @@ fn check_inner(model: &Model, mesh: &Mesh, cases: &[Case], limits: &Limits, wall
                 let dir = d.direction.map(|v| scale(v, 1.0 / norm(v)));
                 let v = fem::face_nodes(mesh, &mesh.resolve_faces(&d.faces)?).iter().map(|&n| dir.map_or_else(|| norm(disp[n as usize]), |a| dot(a, disp[n as usize]).abs())).fold(0.0, |m: f64, v| if v.is_nan() || m.is_nan() { f64::NAN } else { m.max(v) });
                 judge(out, c.of(&format!("Movement of {}", d.faces.join(", "))), v, d.max_mm, "mm", false, v / d.max_mm);
+            }
+            if let Some(l) = limits.buckling_factor {
+                let v = crate::buckling::multiplier(&c.model, mesh, disp, temps.as_deref(), quiet)?.map_or(NEVER, |v| v.min(NEVER));
+                judge(out, c.of("Load until buckling"), v, l, "×", true, l / v);
             }
             let moved = (c.of("Largest movement"), disp.iter().map(|d| norm(*d)).fold(0.0, f64::max), "mm".into());
             if !idle {
@@ -1245,6 +1358,39 @@ mod tests {
         gradients(&m, &mesh, &[CaseSpec { name: "warm".into(), weight: Some(2.0), temperature_c: Some(60.0) }], &all_limits());
     }
 
+    /// Pressed, bent and heated, so that stress, own share and temperature all play a part.
+    #[test]
+    fn gradients_of_buckling() {
+        let limits = Limits { buckling_factor: Some(3.0), ..Default::default() };
+        let held = ("add_fixed_support", json!({"faces": ["A.xmin"]}));
+        let push = ("add_force", json!({"faces": ["B.xmax"], "vector": [-400, 30, -50]}));
+        let (m, mesh) = setup("static_structural", &[held.clone(), push.clone(), ("add_gravity", json!({"acceleration": [-9.81e4, 0, 0]}))]);
+        gradients(&m, &mesh, &[], &limits);
+        let (m, mesh) = setup("static_structural", &[held.clone(), ("add_displacement", json!({"faces": ["B.xmax"], "x": 0, "case": "hot"}))]);
+        gradients(&m, &mesh, &[CaseSpec { name: "hot".into(), weight: None, temperature_c: Some(80.0) }], &limits);
+        let heat = [("add_temperature", json!({"faces": ["A.xmin"], "value": 40})), ("add_heat_flux", json!({"faces": ["B.xmax"], "value": 200000}))];
+        let (m, mesh) = setup("thermal_stress", &[held, push, heat[0].clone(), heat[1].clone()]);
+        gradients(&m, &mesh, &[], &limits);
+    }
+
+    /// Printed bodies, judged along and between tilted layers.
+    #[test]
+    fn gradients_with_layers() {
+        let (mut m, mut mesh) = setup("static_structural", &[("add_fixed_support", json!({"faces": ["A.xmin"]})), ("add_force", json!({"faces": ["B.xmax"], "vector": [30, 30, -50]}))]);
+        let mesh = std::sync::Arc::make_mut(&mut mesh);
+        for x in &mut mesh.materials {
+            (x.yield_strength_mpa, x.strength_along_layers_mpa) = (22.0, Some(38.0));
+        }
+        let cs = cases(&m, &[]).unwrap();
+        let limits = Limits { safety_factor: Some(2.0), ..Default::default() };
+        let plain = Physics::new(&m, mesh, &cs, &limits, &vec![false; mesh.elems.len()]).unwrap();
+        assert!(plain.layers.iter().all(|l| l.is_none()));
+        for d in [[0.0, 0.0, 1.0], [0.8, 0.0, 0.6], [1.0, 0.0, 0.0]] {
+            m.bodies.iter_mut().for_each(|b| b.build_direction = Some(d));
+            gradients_of(&Physics::new(&m, mesh, &cs, &limits, &vec![false; mesh.elems.len()]).unwrap(), mesh);
+        }
+    }
+
     #[test]
     fn gradients_with_conducted_heat_and_thermal_stress() {
         let loads = [
@@ -1297,17 +1443,17 @@ mod tests {
     fn a_solid_design_matches_the_ordinary_solvers() {
         let (m, mesh) = setup(
             "static_structural",
-            &[("add_fixed_support", json!({"faces": ["A.xmin"]})), ("add_force", json!({"faces": ["B.xmax"], "vector": [0, 0, -50]})), ("add_gravity", json!({"acceleration": [0, 0, -9.81e4]}))],
+            &[("add_fixed_support", json!({"faces": ["A.xmin"]})), ("add_force", json!({"faces": ["B.xmax"], "vector": [-80, 0, -50]})), ("add_gravity", json!({"acceleration": [0, 0, -9.81e4]}))],
         );
         let cs = cases(&m, &[]).unwrap();
-        let l = Limits { safety_factor: None, ..all_limits() };
+        let l = Limits { safety_factor: None, buckling_factor: Some(3.0), ..all_limits() };
         let ne = mesh.elems.len();
         let p = Physics::new(&m, &mesh, &cs, &l, &vec![false; ne]).unwrap();
         let v = p.eval(&vec![1.0; ne], &mut Warm::default(), fem::Progress::noop()).unwrap();
         let f = check(&m, &finished_mesh(&mesh, &vec![true; ne]), &cs, &l, fem::Progress::noop()).unwrap();
-        assert!(f.error.is_none() && f.used.len() == 3, "{f:?}");
+        assert!(f.error.is_none() && f.used.len() == 4, "{f:?}");
         for it in 0..p.items.len() {
-            if matches!(p.items[it].what, What::Mode(i) if i > 0) {
+            if matches!(p.items[it].what, What::Mode(i) | What::Buckle { mode: i, .. } if i > 0) {
                 continue;
             }
             let (a, b) = (v.uses[it].plain, f.used[p.items[it].check]);

@@ -1,6 +1,7 @@
 //! Cross-section of a round three-phase motor with surface magnets: torque, cogging, back-EMF and losses
-//! from a 2D magnetic field with saturating steel. Knows nothing of the 3D model.
+//! from a 2D magnetic field with saturating steel, and the temperatures they lead to. Knows nothing of the 3D model.
 
+pub mod heat;
 pub mod mesh;
 pub mod picture;
 pub mod run;

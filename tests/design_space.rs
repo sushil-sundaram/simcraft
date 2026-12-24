@@ -261,6 +261,38 @@ fn gravity_does_not_weigh_emptied_space() {
     assert!(half < full, "emptied half: {half:e} J, full block: {full:e} J");
 }
 
+/// Volume and distance of its centre from x = 0, of a closed binary STL [mm³, mm].
+fn volume_and_centre(path: &std::path::Path) -> (f64, f64) {
+    let b = std::fs::read(path).unwrap();
+    let f = |at: usize| f32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as f64;
+    let (mut v, mut m) = (0.0, 0.0);
+    for t in 0..(b.len() - 84) / 50 {
+        let p: [[f64; 3]; 3] = std::array::from_fn(|c| std::array::from_fn(|k| f(84 + 50 * t + 12 + 12 * c + 4 * k)));
+        let six = p[0][0] * (p[1][1] * p[2][2] - p[1][2] * p[2][1]) - p[0][1] * (p[1][0] * p[2][2] - p[1][2] * p[2][0]) + p[0][2] * (p[1][0] * p[2][1] - p[1][1] * p[2][0]);
+        v += six / 6.0;
+        m += six / 24.0 * (p[0][0] + p[1][0] + p[2][0]);
+    }
+    (v, m / v)
+}
+
+/// A shelf that carries only itself: material removed far from the wall no longer pulls down.
+#[test]
+fn removed_material_weighs_nothing() {
+    let c = new_core();
+    call(&c, "add_box", json!({"name": "D", "size": [96, 12, 30], "material": "Aluminum 6061-T6"}));
+    call(&c, "set_mesh", json!({"element_size_mm": 3}));
+    call(&c, "add_fixed_support", json!({"faces": ["D.xmin"]}));
+    call(&c, "add_gravity", json!({"acceleration": [0, 0, -9.81]}));
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("s.stl");
+    call(&c, "topology_optimize", json!({"volume_fraction": 0.4, "iterations": 40, "export_path": p.to_string_lossy()}));
+    let (v, x) = volume_and_centre(&p);
+    println!("{v:.0} mm³, centre at {x:.1} mm");
+    assert!(v > 0.3 * 96.0 * 12.0 * 30.0 && v < 0.5 * 96.0 * 12.0 * 30.0, "{v}");
+    // 29 mm when removed material still weighed in full
+    assert!(x < 25.0, "{x}");
+}
+
 #[test]
 fn markers_leave_ordinary_solves_alone() {
     let solve = |c: &Shared| {

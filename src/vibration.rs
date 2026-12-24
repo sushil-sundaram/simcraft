@@ -43,18 +43,10 @@ fn nodal_stress(model: &Model, mesh: &Mesh, u: &[f64], fixed: &[Option<f64>]) ->
 }
 
 /// Fill stress-derived fields (von Mises, principals, safety factor) from nodal tensors.
-fn set_stress_fields(mesh: &Mesh, stress: Vec<[f64; 6]>, res: &mut Results) {
-    let nn = mesh.nodes.len();
-    let mut yld = vec![f64::INFINITY; nn];
-    for (e, en) in mesh.elems.iter().enumerate() {
-        let ys = mesh.materials[mesh.elem_mat[e] as usize].yield_strength_mpa;
-        for &n in en {
-            yld[n as usize] = yld[n as usize].min(ys);
-        }
-    }
+fn set_stress_fields(model: &Model, mesh: &Mesh, stress: Vec<[f64; 6]>, res: &mut Results) {
     let vm: Vec<f64> = stress.iter().map(von_mises).collect();
     let pr: Vec<(f64, f64)> = stress.par_iter().map(principal).collect();
-    res.safety = Some(vm.iter().zip(&yld).map(|(v, y)| crate::results::safety_factor(*v, *y)).collect());
+    res.safety = Some(crate::strength::safety(model, mesh, &stress, &vm, true, |m| m.yield_strength_mpa));
     res.s1 = Some(pr.iter().map(|p| p.0).collect());
     res.s3 = Some(pr.iter().map(|p| p.1).collect());
     res.vm = Some(vm);
@@ -190,7 +182,7 @@ pub fn harmonic(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Re
     let dmax = (0..n).max_by(|&a, &c| (ure[a].hypot(uim[a])).total_cmp(&ure[c].hypot(uim[c]))).unwrap_or(0);
     let th = -uim[dmax].atan2(ure[dmax]);
     let u: Vec<f64> = (0..n).map(|d| ure[d] * th.cos() - uim[d] * th.sin()).collect();
-    set_stress_fields(mesh, nodal_stress(model, mesh, &u, &b.fixed), res);
+    set_stress_fields(model, mesh, nodal_stress(model, mesh, &u, &b.fixed), res);
     res.disp = Some(to_mm(&u));
     res.history_label = "max displacement amplitude [mm]".into();
     res.history_x = "frequency [Hz]".into();
@@ -259,7 +251,7 @@ pub fn spectrum(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Re
             s
         })
         .collect();
-    set_stress_fields(mesh, stress, res);
+    set_stress_fields(model, mesh, stress, res);
     res.disp = Some(to_mm(&u));
     let mut cum = 0.0;
     for i in 0..nm {
@@ -371,7 +363,7 @@ pub fn random(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resu
             s
         })
         .collect();
-    set_stress_fields(mesh, stress, res);
+    set_stress_fields(model, mesh, stress, res);
     res.disp = Some(to_mm(&u));
     let umax = u.iter().cloned().fold(0.0, f64::max) * 1e3;
     let vmax = res.vm.as_ref().map(|v| v.iter().cloned().fold(0.0, f64::max)).unwrap_or(0.0);

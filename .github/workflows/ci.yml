@@ -23,7 +23,8 @@ jobs:
           sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      # a fixed version: every new one adds lints, and warnings fail the last step
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy
 
@@ -47,5 +48,5 @@ jobs:
           name: bench-report
           path: bench-out
 
-      - name: Clippy (report only)
-        run: cargo clippy --release --locked || true
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets -- -D warnings

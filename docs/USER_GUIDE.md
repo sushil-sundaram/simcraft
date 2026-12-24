@@ -338,6 +338,27 @@ app, **✏ New / edit material…** shows `hyperelastic model` (`neo_hookean`, `
 
 ---
 
+### Printed parts: strength by layer direction
+
+A printed part holds less where a load pulls its layers apart. **PETG (printed)** and **ASA (printed)** carry two strengths:
+the yield strength is the one between layers (22 and 20 MPa), and `strength_along_layers_mpa` the one along them (38 and 35 MPa).
+
+1. Give the body such a material and set **Printed** to the side that is up on the print bed (**GEOMETRY**, the body's
+   form; MCP: `build_direction` of `edit_body`, `"+x"` to `"-z"` or a vector).
+2. Solve. The safety factor now uses the full strength for stress along the layers and the lower one for stress across them.
+3. **RESULTS ▸ PRINTING ▸ Way up** (MCP: `compare_build_directions`) tells you the strongest way to print it, without
+   solving again. A fixed edge concentrates stress, so leave it out with `stress_away_from` if it decides the answer.
+
+Without a build direction the lower strength counts everywhere, which is safe and a little heavy. Shape optimisation with
+`process: fdm` uses the print `direction` you give there, unless the body has its own.
+
+- The values are typical ones. Print and pull a few test bars, and enter yours in the material editor or with
+  `define_material`: `yield_strength_mpa` between layers, `strength_along_layers_mpa`, and `layer_shear_strength_mpa` for
+  sliding between layers (without it, the strength between layers divided by √3, which is an estimate).
+- A layer fails where (pull across / strength between)² + (slide / shear strength)² reaches 1; pressing layers together does
+  not part them. Along the layers the von Mises stress counts.
+- Stiffness is the same in every direction. Fatigue, plasticity, sheet bodies and lattice walls use the lower strength.
+
 ## 6. Meshing
 
 SimCraft fills the model with equal cubes ("voxels") of the **element size** you choose.
@@ -622,8 +643,19 @@ then `solve`, `get_results` and `render_image` (`position` picks the rotor posit
   efficiency, highest flux density in teeth and yoke, lowest in the magnets, mass of the active parts.
   *Torque from EMF and current* is worked out a second way: it should match the average torque.
 - **Warnings** appear when the two torques disagree, when cogging does not average zero, or when the steel has
-  no curve or no loss numbers. *Lowest magnet flux density* is reported but not judged: compare it with the
-  knee of your magnet's curve at its working temperature.
+  no curve or no loss numbers, when the winding gets hotter than its insulation stands, and when magnets
+  lose magnetisation or nearly do.
+- **Magnets**: *Demagnetisation reserve* is how many times stronger the opposing field in the magnets could be
+  before they lose magnetisation for good; below 1 part of them does. It follows from the grade's intrinsic
+  `coercivity` (kA/m at 20 °C: N42 955, N42M 1114, N42H 1353, N42SH 1592) and `coercivity_temp_coeff`; 90 % of
+  the coercivity counts as the bend of the curve. The default is plain N42 with −0.7 %/K, which is safe up to about
+  80 °C. Grades for heat change less (N42H −0.57 %/K). Only the solved current counts: a short circuit or
+  a start at full current can be worse, so solve that current too (`advance_angle` 90 is the worst case).
+- **Heat**: give the temperatures of winding and magnets, or let them follow from the losses. For that, set
+  `housing_resistance`: how much warmer the stator's far edge gets than the air for each watt (K/W; from a test, or
+  1 ÷ (surface in m² × about 10 W/(m²·K)) in still air). Resistance, magnet strength, torque and
+  temperatures are then made to fit each other, for a motor that runs like this for hours. The results are the
+  winding's mean and hottest spot, the magnets and the stator's surface. If the winding would heat up without end, the solve stops and says so.
 - **Steel**: the library's *Electrical Steel (M19)*, or your own with `define_material` (`bh_curve` as
   `[[H in A/m, B in T], …]`, and `iron_loss` as `{k_h, beta, k_e}` in W/kg). A steel without a curve is linear.
 - **Mesh** `coarse` is for searching, `normal` for results, `fine` to check that the answer no longer moves.
@@ -639,7 +671,10 @@ drawing and the steel is assumed, so expect less luck with yours). Real motors d
   wide motors. The winding's resistance includes an estimate of its ends.
 - Cogging depends on fractions of a millimetre in the tooth tips and on magnet tolerances: use it to compare
   designs, and expect tens of percent between a real motor and any calculation.
-- Heat is not solved: you give the winding and magnet temperatures. Losses in magnets, rotor iron, bearings
+- Temperatures are an estimate, good for comparing designs and spotting trouble: 0.3 mm of paper around the coils and
+  resin between the wires are assumed, all heat leaves through the stator's far edge, the ends of the winding
+  are as warm as the slots, and the magnets are as warm as the stator's teeth (an outer rotor in open air
+  stays cooler). Losses in magnets, rotor iron, bearings
   and from fast switching are not included, so the efficiency is an upper limit.
 
 ### Full-wave electromagnetics (RF and microwaves)
@@ -889,6 +924,8 @@ are ignored — that exchange is computed; use them on the enclosure's outer fac
 - **🎯 Probe** (RESULTS ▸ TOOLS) — click the model to pin the value of the shown field at the nearest
   node; up to 8 markers, cleared with **✖ Clear** or when you solve again. MCP: `probe`.
 - **📏 Path** (RESULTS ▸ TOOLS) — plot any result field along a straight segment between two points **A** and **B** (type coordinates, click **🎯 Pick 2 points** in 3D, or **Use last 2 probes**); export via **💾 Export CSV…** or **📋 Copy CSV**. Points outside the mesh or across holes are omitted cleanly without interpolating over voids. MCP: `plot_path` (with optional `csv_path`).
+- **🖨 Way up** (RESULTS ▸ PRINTING) — shown for printed materials: the lowest safety factor with the layers across X, Y
+  and Z. MCP: `compare_build_directions`.
 - **📈 History** (RESULTS ▸ TOOLS) — chart of the result's history: transient response over time,
   harmonic frequency response, load–displacement steps, heating curves; hover for values. Studies
   with one parameter show each response against it in the study window (**📈 Chart**).
@@ -1039,6 +1076,7 @@ An ordinary **Solve** still applies all loads together, and the pre-solve check 
 | `stress_away_from`, `stress_away_mm` | faces near which stress is not judged (default: within 2 elements). Use it for the edge of a fixed support, where stress grows without end as elements shrink |
 | `displacement` | how far chosen faces may move, in total or along one `direction` |
 | `frequency_hz` | lowest first natural frequency |
+| `buckling_factor` | how many times a case's loads the part must take before it buckles. Use it for slender parts under compression; 3 is a common start, because real parts are never perfectly straight. Needs one of the limits above beside it |
 | `temperature_c` | highest temperature (Steady Thermal, Thermal Stress) |
 
 - Every limit holds in every load case. There is no material percentage to choose.
@@ -1106,7 +1144,9 @@ supports, denser where the load is high.
   are not part of the strength check, so keep them away from high stress.
 - You get one closed STL and beside it a picture of a cut (`.section.png`). Files are large, about 80 MB for a part of
   100 × 60 × 40 mm; larger cells make smaller files.
-- Not judged: buckling of thin walls, fatigue, and weaker bonds between printed layers. Sharp outer edges may be
+- `buckling_factor` covers the part bending away as a whole. Its lattice walls themselves wrinkle only at a squeeze of
+  about 6 %, long after ordinary printed plastics have failed; for rubbery materials you get a warning instead.
+- Not judged: fatigue. Walls are judged with the strength between printed layers, the weakest one. Sharp outer edges may be
   rounded by up to about 0.5 mm. There is no STEP file, and `explore_outcomes` does not take a lattice.
 
 #### CAD solid (STEP)
@@ -1157,8 +1197,9 @@ with the reason. Each outcome is a full optimisation of seconds to several minut
 - The mix's material goes to the design bodies, and to keep bodies made of the same material. A steel insert stays steel.
 - The STL, density and (if ticked) STEP files are in `<project>-outcomes/`. **Stop** keeps what is finished, and the
   next run into the same folder goes on from there. Anything that changes a shape solves it again; a price or rate never does.
-- **PETG (printed)** and **ASA (printed)** use the strength between layers in every direction. That is safe and makes parts a
-  little heavy. For filled plastics such as PETG-CF, enter your supplier's values with `define_material`.
+- **PETG (printed)** and **ASA (printed)** are weaker between layers than along them. A mix with `process: fdm` is judged by
+  its print `direction` (see [Printed parts](#printed-parts-strength-by-layer-direction)). For filled plastics such as PETG-CF,
+  enter your supplier's values with `define_material`.
 
 **Cost and time are rough. Use them to compare mixes, not as quotes.** Cost = material × price + (machine time + setup) × hourly
 rate + fee, where `quantity` parts share the setup and the fee. Every default is a guess in rupees: put your own in
@@ -1425,8 +1466,8 @@ steps:
 [`examples/joint_motor.yaml`](../examples/joint_motor.yaml) finds the lightest motor that gives 1.5 N·m within limits on
 heat and cogging, then solves the winner again on the fine mesh and checks that (§7, *Motors*).
 
-The case format is the one robot-studio's `run_fea.py` uses. Its `value_from`, `excitation_from` and
-physics tags must be replaced by numbers first.
+The case format is the one robot-studio's `run_fea.py` uses. That script looks up its own `value_from`,
+`excitation_from` and physics tags; a case given to `simcraft run` directly must hold the numbers.
 
 Example prompts:
 
@@ -1521,7 +1562,7 @@ mesh too, and check its licence terms before publishing comparisons.
 - Voxel meshes stair-step curved surfaces in buckling, plasticity, EM, CFD and topology optimisation;
   structural, thermal, modal and vibration analyses fit them (see §6).
 - Topology limits are judged on that stair-stepped mesh: re-solve the smoothed part before relying on a
-  stress. Limits do not cover buckling, fatigue or plasticity, and surfaces that appear inside a heat
+  stress. Limits do not cover fatigue or plasticity, buckling is judged for straight, elastic parts, and surfaces that appear inside a heat
   sink count as uncooled.
 - Magnetostatics and eddy currents use nodal elements (the A,v–A formulation): very high
   permeability contrasts and re-entrant iron corners are approximate. Eddy currents are linear and
@@ -1531,7 +1572,7 @@ mesh too, and check its licence terms before publishing comparisons.
   heats). Large eddy-current models solve more slowly than magnetostatics (a 4-unknown complex
   system: ~400 k unknowns in ~10 s, 280 k in a finely refined slice ~45 s).
 - Motors: 2D section of round machines with surface magnets only (no buried magnets, axial-flux, brushed or
-  induction motors), fixed temperatures, sine current (§7, Motors).
+  induction motors), steady temperatures only (no warming up over time), sine current (§7, Motors).
 - CFD is incompressible; turbulence models are LVEL (algebraic) and k-ω SST with wall functions (no
   LES); separated flows need fine meshes with SST (a backward-facing step at 10 cells per step height
   reattaches too early); in
