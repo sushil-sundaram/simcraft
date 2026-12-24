@@ -184,7 +184,7 @@ impl Field<'_> {
                 all += w;
             }
         }
-        (all > 1e-9).then(|| sum / all)
+        (all > 1e-9).then_some(sum / all)
     }
     /// How deep a point lies in elements that are solid all through (negative outside them).
     fn solid(&self, p: V3) -> f64 {

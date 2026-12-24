@@ -133,7 +133,7 @@ pub fn serve(core: Shared) -> Result<String, String> {
     let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            if active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CONNS).then_some(n + 1)).is_err() {
+            if active.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CONNS).then_some(n + 1)).is_err() {
                 let _ = writeln!(stream, "{}", json!({"ok": false, "text": "too many bridge connections"}));
                 continue;
             }
