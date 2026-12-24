@@ -65,8 +65,27 @@ pub struct Pattern {
     pub order: Ordering,
     ptr: Vec<usize>,
     col: Vec<u32>,
-    parent: Vec<u32>,
-    l_ptr: Vec<usize>,
+    panels: Vec<Panel>,
+    /// Panel of each column.
+    of: Vec<u32>,
+    /// Place in the factor of each value of the matrix.
+    into: Vec<usize>,
+}
+
+/// Neighbouring columns of the factor with (almost) the same rows, stored as one dense block, column by column.
+struct Panel {
+    start: usize,
+    width: usize,
+    /// Rows below the panel's own columns.
+    rows: Vec<u32>,
+    /// Where its block starts.
+    at: usize,
+}
+
+impl Panel {
+    fn height(&self) -> usize {
+        self.width + self.rows.len()
+    }
 }
 
 const ROOT: u32 = u32::MAX;
@@ -147,17 +166,77 @@ impl Pattern {
                 }
             }
         }
-        let mut l_ptr = vec![0; n + 1];
+        // columns that differ only by the one before make a panel
+        let mut panels: Vec<Panel> = vec![];
         for i in 0..n {
-            l_ptr[i + 1] = l_ptr[i] + count[i];
+            match panels.last_mut() {
+                Some(p) if parent[i - 1] == i as u32 && count[i - 1] == count[i] + 1 => p.width += 1,
+                _ => panels.push(Panel { start: i, width: 1, rows: vec![], at: 0 }),
+            }
         }
-        Pattern { order, ptr, col, parent, l_ptr }
+        let owner = |panels: &[Panel]| {
+            let mut of = vec![0u32; n];
+            panels.iter().enumerate().for_each(|(k, p)| of[p.start..p.start + p.width].fill(k as u32));
+            of
+        };
+        let of = owner(&panels);
+        // rows: the matrix's own, and those of the panels that lead here
+        let mut rows: Vec<Vec<u32>> = vec![vec![]; panels.len()];
+        for i in 0..n {
+            for &c in &col[ptr[i]..ptr[i + 1]] {
+                if of[c as usize] != of[i] {
+                    rows[of[c as usize] as usize].push(i as u32);
+                }
+            }
+        }
+        for k in 0..panels.len() {
+            let mut v = std::mem::take(&mut rows[k]);
+            v.sort_unstable();
+            v.dedup();
+            if let Some(&up) = v.first() {
+                let up = of[up as usize] as usize;
+                let end = (panels[up].start + panels[up].width) as u32;
+                rows[up].extend(v.iter().filter(|&&r| r >= end));
+            }
+            panels[k].rows = v;
+        }
+        // joining a small panel with the next one stores some zeros but saves more in bookkeeping
+        let mut joined: Vec<(Panel, usize)> = vec![];
+        for p in panels {
+            if let Some((q, zeros)) = joined.last_mut()
+                && q.rows.first() == Some(&(p.start as u32))
+            {
+                let zeros_now = *zeros + q.width * (p.width + p.rows.len() - q.rows.len());
+                let width = q.width + p.width;
+                if zeros_now * if width <= 16 { 3 } else { 10 } <= width * (width + p.rows.len()) {
+                    (q.width, q.rows, *zeros) = (width, p.rows, zeros_now);
+                    continue;
+                }
+            }
+            joined.push((p, 0));
+        }
+        let mut panels: Vec<Panel> = joined.into_iter().map(|x| x.0).collect();
+        let mut at = 0;
+        for p in &mut panels {
+            p.at = at;
+            at += p.height() * p.width;
+        }
+        let of = owner(&panels);
+        let mut into = vec![0; col.len()];
+        for i in 0..n {
+            for k in ptr[i]..ptr[i + 1] {
+                let p = &panels[of[col[k] as usize] as usize];
+                let row = if i < p.start + p.width { i - p.start } else { p.width + p.rows.binary_search(&(i as u32)).expect("rows of a panel") };
+                into[k] = p.at + (col[k] as usize - p.start) * p.height() + row;
+            }
+        }
+        Pattern { order, ptr, col, panels, of, into }
     }
     pub fn zeros(&self) -> Vec<f64> {
         vec![0.0; self.col.len()]
     }
     pub fn factor_entries(&self) -> usize {
-        self.l_ptr[self.l_ptr.len() - 1]
+        self.panels.last().map_or(0, |p| p.at + p.height() * p.width)
     }
     /// Place of entry (a, b) in the values, for a and b in the old order.
     #[inline]
@@ -183,86 +262,140 @@ impl Pattern {
         }
     }
 
-    /// Row by row: L(i, ·) from the rows before it (Davis, Direct Methods for Sparse Linear Systems, ch. 4).
+    /// Panel by panel, each corrected by the finished panels that reach into it.
     pub fn factor(&self, val: &[f64]) -> Result<Factor<'_>> {
-        let n = self.parent.len();
-        let nz = self.factor_entries();
-        let (mut li, mut lx) = (vec![0u32; nz], vec![0.0; nz]);
-        let mut next = self.l_ptr[..n].to_vec();
-        let mut x = vec![0.0; n];
-        let mut mark = vec![ROOT; n];
-        let mut stack = vec![0u32; n];
-        for i in 0..n {
-            let mut top = n;
-            mark[i] = i as u32;
-            for k in self.ptr[i]..self.ptr[i + 1] {
-                let mut j = self.col[k];
-                x[j as usize] = val[k];
-                let mut len = 0;
-                while mark[j as usize] != i as u32 {
-                    stack[len] = j;
-                    len += 1;
-                    mark[j as usize] = i as u32;
-                    j = self.parent[j as usize];
-                }
-                while len > 0 {
-                    len -= 1;
-                    top -= 1;
-                    stack[top] = stack[len];
-                }
-            }
-            let mut d = x[i];
-            x[i] = 0.0;
-            for &j in &stack[top..n] {
-                let j = j as usize;
-                let (s, e) = (self.l_ptr[j], next[j]);
-                let v = x[j] / lx[s];
-                x[j] = 0.0;
-                for (r, l) in li[s + 1..e].iter().zip(&lx[s + 1..e]) {
-                    // SAFETY: row numbers in li are below n = x.len()
-                    unsafe { *x.get_unchecked_mut(*r as usize) -= l * v };
-                }
-                d -= v * v;
-                li[e] = i as u32;
-                lx[e] = v;
-                next[j] = e + 1;
-            }
-            if !(d > 0.0) {
-                bail!("the equations have no unique solution");
-            }
-            let e = next[i];
-            li[e] = i as u32;
-            lx[e] = d.sqrt();
-            next[i] = e + 1;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: the processor has AVX; the function uses no other requirement
+            return unsafe { self.factor_avx(val) };
         }
-        Ok(Factor { p: self, li, lx })
+        self.factor_plain(val)
+    }
+    /// The same operations in the same order, so the result does not depend on the processor.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx")]
+    unsafe fn factor_avx(&self, val: &[f64]) -> Result<Factor<'_>> {
+        self.factor_plain(val)
+    }
+    #[inline(always)]
+    fn factor_plain(&self, val: &[f64]) -> Result<Factor<'_>> {
+        let mut lx = vec![0.0; self.factor_entries()];
+        for (v, &k) in val.iter().zip(&self.into) {
+            lx[k] = *v;
+        }
+        let none = usize::MAX;
+        // finished panels waiting for the panel they correct next, as linked lists, and how far each has got
+        let (mut head, mut next, mut reached) = (vec![none; self.panels.len()], vec![none; self.panels.len()], vec![0; self.panels.len()]);
+        let mut place = vec![0u32; self.of.len()];
+        let mut work: Vec<f64> = vec![];
+        for (k, p) in self.panels.iter().enumerate() {
+            let h = p.height();
+            let (done, rest) = lx.split_at_mut(p.at);
+            let block = &mut rest[..h * p.width];
+            for (i, r) in p.rows.iter().enumerate() {
+                place[*r as usize] = (p.width + i) as u32;
+            }
+            for i in 0..p.width {
+                place[p.start + i] = i as u32;
+            }
+            let mut d = head[k];
+            while d != none {
+                let q = &self.panels[d];
+                let (hq, from) = (q.height(), reached[d]);
+                let upto = from + q.rows[from..].partition_point(|&r| (r as usize) < p.start + p.width);
+                let (rows, l) = (&q.rows[from..], &done[q.at..q.at + hq * q.width]);
+                work.resize(rows.len(), 0.0);
+                for j in 0..upto - from {
+                    let w = &mut work[j..];
+                    w.fill(0.0);
+                    subtract(w, l, hq, q.width, q.width + from + j);
+                    let c = &mut block[(rows[j] as usize - p.start) * h..][..h];
+                    for (r, w) in rows[j..].iter().zip(w) {
+                        c[place[*r as usize] as usize] += *w;
+                    }
+                }
+                let after = next[d];
+                reached[d] = upto;
+                if let Some(&r) = q.rows.get(upto) {
+                    let to = self.of[r as usize] as usize;
+                    (next[d], head[to]) = (head[to], d);
+                }
+                d = after;
+            }
+            for j in 0..p.width {
+                let (before, c) = block.split_at_mut(j * h);
+                let c = &mut c[j..h];
+                subtract(c, before, h, j, j);
+                if !(c[0] > 0.0) {
+                    bail!("the equations have no unique solution");
+                }
+                let d = c[0].sqrt();
+                c[0] = d;
+                c[1..].iter_mut().for_each(|x| *x /= d);
+            }
+            if let Some(&r) = p.rows.first() {
+                let to = self.of[r as usize] as usize;
+                (next[k], head[to]) = (head[to], k);
+            }
+        }
+        Ok(Factor { p: self, lx })
+    }
+}
+
+/// c −= L(row.., 0..width) · L(row, 0..width)ᵀ, with L stored in columns of height `h`.
+#[inline(always)]
+fn subtract(c: &mut [f64], l: &[f64], h: usize, width: usize, row: usize) {
+    let n = c.len();
+    let column = |k: usize| &l[k * h + row..][..n];
+    let mut k = 0;
+    while k + 4 <= width {
+        let [a, b, d, e] = [column(k), column(k + 1), column(k + 2), column(k + 3)];
+        let (x, y, z, w) = (a[0], b[0], d[0], e[0]);
+        for i in 0..n {
+            c[i] -= a[i] * x + b[i] * y + d[i] * z + e[i] * w;
+        }
+        k += 4;
+    }
+    for k in k..width {
+        let a = column(k);
+        let x = a[0];
+        for i in 0..n {
+            c[i] -= a[i] * x;
+        }
     }
 }
 
 pub struct Factor<'a> {
     p: &'a Pattern,
-    li: Vec<u32>,
     lx: Vec<f64>,
 }
 
 impl Factor<'_> {
     pub fn solve(&self, b: &[f64]) -> Vec<f64> {
-        let n = b.len();
         let mut x: Vec<f64> = self.p.order.perm.iter().map(|&o| b[o as usize]).collect();
-        for j in 0..n {
-            let (s, e) = (self.p.l_ptr[j], self.p.l_ptr[j + 1]);
-            x[j] /= self.lx[s];
-            let v = x[j];
-            for k in s + 1..e {
-                x[self.li[k] as usize] -= self.lx[k] * v;
+        let columns = |p: &Panel, j: usize| {
+            let h = p.height();
+            self.lx[p.at + j * h..p.at + (j + 1) * h].split_at(p.width)
+        };
+        for p in &self.p.panels {
+            for j in 0..p.width {
+                let (own, below) = columns(p, j);
+                let i = p.start + j;
+                x[i] /= own[j];
+                let v = x[i];
+                own[j + 1..].iter().enumerate().for_each(|(k, l)| x[i + 1 + k] -= l * v);
+                p.rows.iter().zip(below).for_each(|(r, l)| x[*r as usize] -= l * v);
             }
         }
-        for j in (0..n).rev() {
-            let (s, e) = (self.p.l_ptr[j], self.p.l_ptr[j + 1]);
-            let v: f64 = (s + 1..e).map(|k| self.lx[k] * x[self.li[k] as usize]).sum();
-            x[j] = (x[j] - v) / self.lx[s];
+        for p in self.p.panels.iter().rev() {
+            for j in (0..p.width).rev() {
+                let (own, below) = columns(p, j);
+                let i = p.start + j;
+                let v = own[j + 1..].iter().enumerate().map(|(k, l)| l * x[i + 1 + k]).sum::<f64>() + p.rows.iter().zip(below).map(|(r, l)| l * x[*r as usize]).sum::<f64>();
+                x[i] = (x[i] - v) / own[j];
+            }
         }
-        let mut out = vec![0.0; n];
+        let mut out = vec![0.0; b.len()];
         for (new, &old) in self.p.order.perm.iter().enumerate() {
             out[old as usize] = x[new];
         }

@@ -310,7 +310,8 @@ mod field {
         let mut back = vec![0.0; n * n];
         p.product(&v, &x, &mut back);
         assert!(back.iter().zip(&f).all(|(a, b)| (a - b).abs() < 1e-7));
-        assert!(p.factor_entries() < 40_000, "{}", p.factor_entries());
+        // stored places, with the zeros in the blocks; a band would need 64 000
+        assert!(p.factor_entries() < 50_000, "{}", p.factor_entries());
     }
 
     #[test]
