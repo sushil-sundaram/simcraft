@@ -181,6 +181,10 @@ impl SimApp {
             ui.close();
             self.import_step();
         }
+        if ui.button("Link CAD part…").on_hover_text("Let studies change the part's own dimensions in FreeCAD").clicked() {
+            ui.close();
+            self.link_cad();
+        }
         if ui.button("Import STL…").clicked() {
             ui.close();
             self.import_stl();

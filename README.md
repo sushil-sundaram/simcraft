@@ -24,6 +24,7 @@ the local-AI Planner and MCP setup.
   lightest shape within stress, movement, frequency and temperature limits, for several load cases,
   with keep and keep-out regions, clearances, symmetry, manufacturing limits (3D printing, milling,
   extrusion, flat sheet, member sizes), exported as STL and as a STEP solid for CAD.
+- Tune a **FreeCAD part's own dimensions**: FreeCAD rebuilds it for every design, and loads stay on their faces.
 - **✨ Simulation Planner**: describe a goal ("simulate EMI on my PCB") and a local model (Ollama)
   drafts a SimCraft to-do list, flagging steps SimCraft can do, workarounds and missing physics.
 - **MCP server**: Claude Code, Antigravity and other agents can build, solve and inspect models live
@@ -230,6 +231,7 @@ end, put 800 N down on the right end, solve, and show me the von Mises stress. I
 src/geometry.rs  CSG primitives, STL loading + face segmentation
 src/step.rs      STEP AP203/AP214/AP242 B-rep importer, units & analytic faces
 src/mesh.rs      voxel hex mesher, named CAD faces
+src/cad.rs       FreeCAD parts whose own dimensions a study varies (cad_freecad.py runs inside FreeCAD)
 src/outcome.rs   optimised shape → CAD solid (profile.rs: outlines, skin.rs: free-form, brep.rs: STEP writer)
 src/fem.rs       element matrices, structural / thermal / modal solvers
 src/sparse.rs    sparse matrices, direct Cholesky, PCG, dense helpers

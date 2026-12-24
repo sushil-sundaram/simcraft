@@ -182,7 +182,7 @@ fn bad_input_is_refused_before_iterating() {
 fn the_printed_example_passes_its_own_checks() {
     let d = tempfile::tempdir().unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let o = run(&Options { case: root.join("examples/gen_printed.yaml"), out: d.path().into(), root: root.into(), gpu: false });
+    let o = run(&Options { case: root.join("examples/gen_printed.yaml"), out: d.path().into(), root: root.into(), gpu: false, scripts: false });
     assert_eq!(o.exit_code, 0, "{}", o.result);
     let names: Vec<&str> = o.result["checks"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"limit: Material printed over nothing") && names.contains(&"limit: Thinnest member"), "{names:?}");

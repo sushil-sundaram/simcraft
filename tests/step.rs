@@ -671,6 +671,7 @@ fn step_round_trip_project_save_open_edit_transform_and_undo() {
         min: 0.0,
         max: 20.0,
         steps: None,
+        round_to: None,
     };
     let applied = study::apply(&s2.model, &[p_target], &[12.0]).unwrap();
     assert!((applied.bodies[0].shape.bounds().0[2] - 12.0).abs() < 1e-6);

@@ -83,7 +83,7 @@ fn a_case_lists_the_solid_and_never_overwrites_an_input() {
     });
     let p = d.path().join("plate.json");
     std::fs::write(&p, case.to_string()).unwrap();
-    let go = |p: std::path::PathBuf| run(&Options { case: p, out: d.path().join("out"), root: d.path().into(), gpu: false });
+    let go = |p: std::path::PathBuf| run(&Options { case: p, out: d.path().join("out"), root: d.path().into(), gpu: false, scripts: false });
     let o = go(p);
     assert_eq!(o.exit_code, 0, "{}", o.result);
     assert!(o.result["files"].as_array().unwrap().contains(&json!("plate-topology.step")), "{}", o.result);

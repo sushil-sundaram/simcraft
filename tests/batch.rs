@@ -22,7 +22,7 @@ fn beam(checks: Value) -> Value {
 }
 
 fn opts(dir: &Path, case: &str) -> Options {
-    Options { case: dir.join(case), out: dir.join("out"), root: dir.to_path_buf(), gpu: false }
+    Options { case: dir.join(case), out: dir.join("out"), root: dir.to_path_buf(), gpu: false, scripts: false }
 }
 
 /// Write the case, run it and return (exit code, result.json as written).
@@ -348,7 +348,7 @@ fn memory_estimate_is_an_upper_bound() {
 fn the_gen_design_example_passes_its_own_checks() {
     let d = tempfile::tempdir().unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let o = batch::run(&Options { case: root.join("examples/gen_design.yaml"), out: d.path().to_path_buf(), root: root.to_path_buf(), gpu: false });
+    let o = batch::run(&Options { case: root.join("examples/gen_design.yaml"), out: d.path().to_path_buf(), root: root.to_path_buf(), gpu: false, scripts: false });
     assert_eq!(o.exit_code, 0, "{}", o.result);
     assert_eq!(o.result["warnings"], json!([]));
     assert_eq!(o.result["post"][0]["regions"].as_array().unwrap().len(), 3);

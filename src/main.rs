@@ -4,15 +4,18 @@ const HELP: &str = "SimCraft — FEA simulation
 
 USAGE:
   simcraft [gui] [project.simcraft]         open the desktop app (default)
-  simcraft mcp [--workspace DIR]            run the MCP server on stdio (for Claude Code, Antigravity, …)
-  simcraft serve [--port N] [--workspace DIR]
+  simcraft mcp [--workspace DIR] [--allow-scripts]
+                                            run the MCP server on stdio (for Claude Code, Antigravity, …)
+  simcraft serve [--port N] [--workspace DIR] [--allow-scripts]
                                             headless server for scripts (pysimcraft), no window
-  simcraft run CASE --out DIR [--root DIR] [--gpu] [--workspace DIR]
+  simcraft run CASE --out DIR [--root DIR] [--gpu] [--workspace DIR] [--allow-scripts]
                                             solve a case file (JSON or YAML) without a window and write
                                             DIR/result.json; exits 0 if every check passes, 1 if one
                                             fails, 2 if the run could not complete. Files the case reads
                                             are relative to --root (default: this directory). CPU only
-                                            unless --gpu
+                                            unless --gpu. --allow-scripts lets the case, or with
+                                            mcp and serve the caller, run the build script of a
+                                            linked CAD part (link_cad)
   simcraft run CASE --estimate [--root DIR] [--gpu]
                                             print the memory the case needs, without solving
   simcraft schema                           print every tool with its JSON schema
@@ -31,6 +34,10 @@ Claude Code setup:
   claude mcp add simcraft -- /path/to/simcraft mcp";
 
 fn apply_workspace_arg(args: &[String]) {
+    if args.iter().any(|a| a == "--allow-scripts") {
+        // SAFETY: start-up, single-threaded
+        unsafe { std::env::set_var("SIMCRAFT_ALLOW_SCRIPTS", "1") };
+    }
     if let Some(i) = args.iter().position(|a| a == "--workspace") {
         let Some(dir) = args.get(i + 1) else {
             eprintln!("--workspace needs a directory path");
@@ -124,14 +131,15 @@ fn main() {
 /// `simcraft run`: returns the exit code.
 fn run_case(args: &[String]) -> i32 {
     let usage = |m: &str| {
-        eprintln!("simcraft run: {m}\nusage: simcraft run CASE --out DIR [--root DIR] [--gpu] | simcraft run CASE --estimate [--root DIR] [--gpu]");
+        eprintln!("simcraft run: {m}\nusage: simcraft run CASE --out DIR [--root DIR] [--gpu] [--allow-scripts] | simcraft run CASE --estimate [--root DIR] [--gpu]");
         2
     };
-    let (mut case, mut out, mut root, mut gpu, mut estimate) = (None, None, ".".to_string(), false, false);
+    let (mut case, mut out, mut root, mut gpu, mut estimate, mut scripts) = (None, None, ".".to_string(), false, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--gpu" => gpu = true,
+            "--allow-scripts" => scripts = true,
             "--estimate" => estimate = true,
             "--out" | "--root" | "--workspace" => {
                 let Some(v) = it.next() else { return usage(&format!("{a} needs a directory")) };
@@ -150,7 +158,7 @@ fn run_case(args: &[String]) -> i32 {
     if out.is_none() && !estimate {
         return usage("--out DIR is needed for the results");
     }
-    let opts = batch::Options { case: case.into(), out: out.unwrap_or_default().into(), root: root.into(), gpu };
+    let opts = batch::Options { case: case.into(), out: out.unwrap_or_default().into(), root: root.into(), gpu, scripts };
     if estimate {
         return match batch::estimate(&opts) {
             Ok(v) => {

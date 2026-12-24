@@ -26,6 +26,8 @@ pub struct Options {
     /// Paths a case reads are relative to this directory.
     pub root: PathBuf,
     pub gpu: bool,
+    /// Linked CAD parts may run their build scripts.
+    pub scripts: bool,
 }
 
 pub struct Outcome {
@@ -327,6 +329,37 @@ impl Runner<'_> {
         Ok(p)
     }
 
+    /// Full paths for link_cad, and everything a rebuild depends on as inputs.
+    fn cad_inputs(&mut self, args: &mut Map<String, Value>) -> Result<()> {
+        for k in ["path", "params", "folder"] {
+            let Some(p) = text(args, k) else { continue };
+            let full = self.root.join(&p);
+            if k != "folder" {
+                self.note_input(&p, &full)?;
+            }
+            args.insert(k.into(), json!(full.to_string_lossy()));
+        }
+        let Some(source) = text(args, "path").map(PathBuf::from) else { return Ok(()) };
+        if source.extension().is_some_and(|e| e.eq_ignore_ascii_case("fcstd")) {
+            let has_part = lock(&self.core).model.bodies.iter().any(|b| matches!(b.shape, crate::geometry::Shape::Step { .. }));
+            if !has_part {
+                let name = text(args, "step").unwrap_or_else(|| format!("{}.step", self.id));
+                let p = self.output(&name)?;
+                args.insert("step".into(), json!(p.to_string_lossy()));
+            }
+            return Ok(());
+        }
+        // a script may import its neighbours
+        for e in source.parent().into_iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten()).flatten() {
+            let p = e.path();
+            if p.is_file() && p.extension().is_some_and(|x| ["py", "json", "yaml", "yml", "toml", "csv"].iter().any(|k| x.eq_ignore_ascii_case(k))) {
+                let k = self.key(&p);
+                self.note_input(&k, &p)?;
+            }
+        }
+        Ok(())
+    }
+
     fn set_compute(&self) {
         if !self.opts.gpu {
             lock(&self.core).model.analysis.compute = ComputeMode::Cpu;
@@ -335,6 +368,9 @@ impl Runner<'_> {
 
     fn call(&mut self, label: &str, step: &Step) -> Result<Value> {
         let op = step.op.as_str();
+        if self.estimate && op == "apply_design" && lock(&self.core).study.is_none() {
+            return Ok(Value::Null);
+        }
         if self.estimate && (SOLVES.contains(&op) || NEEDS_RESULT.contains(&op) || op == "save_project") {
             return Ok(Value::Null);
         }
@@ -355,6 +391,18 @@ impl Runner<'_> {
                 self.output(&std::path::Path::new(&name).with_extension("step").to_string_lossy())?;
             }
         }
+        if op == "link_cad" {
+            self.cad_inputs(&mut args)?;
+        }
+        let cad_dir = if op == "apply_design" && lock(&self.core).model.cad.is_some() {
+            let name = text(&args, "export_dir").unwrap_or_else(|| format!("{}-design", self.id));
+            let p = self.output(&name)?;
+            self.files.pop(); // the files in it are listed instead
+            args.insert("export_dir".into(), json!(p.to_string_lossy()));
+            Some(name)
+        } else {
+            None
+        };
         if SEEDED.contains(&op) && !args.contains_key("seed") {
             args.insert("seed".into(), json!(self.seed));
         }
@@ -399,6 +447,13 @@ impl Runner<'_> {
             let p = self.output(&name)?;
             std::fs::write(&p, png).with_context(|| format!("cannot write {}", p.display()))?;
         }
+        let reply: Option<Value> = serde_json::from_str(&out.text).ok().filter(|v: &Value| v.is_object());
+        if let (Some(dir), Some(r)) = (&cad_dir, &reply) {
+            for f in r["files"].as_array().into_iter().flatten().filter_map(|f| Path::new(f.as_str()?).file_name()) {
+                self.files.push(Path::new(dir).join(f).to_string_lossy().into());
+            }
+        }
+        let written: BTreeSet<PathBuf> = self.files.iter().filter_map(|f| std::fs::canonicalize(self.opts.out.join(f)).ok()).collect();
         // CAD a project refers to is an input as well
         let used: Vec<String> = lock(&self.core)
             .model
@@ -411,12 +466,12 @@ impl Runner<'_> {
             .collect();
         for p in used {
             let path = PathBuf::from(&p);
-            if !std::fs::canonicalize(&path).is_ok_and(|c| self.input_files.contains(&c)) {
+            if !std::fs::canonicalize(&path).is_ok_and(|c| self.input_files.contains(&c) || written.contains(&c)) {
                 let k = self.key(&path);
                 self.note_input(&k, &path)?;
             }
         }
-        Ok(serde_json::from_str(&out.text).ok().filter(|v: &Value| v.is_object()).unwrap_or_else(|| json!({"message": out.text})))
+        Ok(reply.unwrap_or_else(|| json!({"message": out.text})))
     }
 
     fn steps(&mut self, key: &str, steps: &[Step]) -> Result<Vec<Value>> {
@@ -577,6 +632,9 @@ fn load<'a>(opts: &'a Options, result: &mut Value, estimate: bool) -> Result<(Ca
     let stem = opts.case.file_stem().and_then(|s| s.to_str()).unwrap_or("case").to_string();
     result["id"] = json!(stem);
     let mut r = Runner { core: crate::session::new_core(), opts, root, id: stem.clone(), seed: 0, inputs: BTreeMap::new(), input_files: BTreeSet::new(), files: vec![], warnings: vec![], estimate };
+    if opts.scripts {
+        r.core.allow_scripts();
+    }
     let k = r.key(&opts.case);
     r.note_input(&k, &opts.case)?;
     result["inputs"] = json!(r.inputs);
@@ -651,6 +709,16 @@ fn execute(case: &Case, r: &mut Runner, result: &mut Value) -> Result<bool> {
         }
     }
     result["mesh"] = solved.get("info").cloned().unwrap_or(Value::Null);
+    if let Some(st) = lock(&r.core).study.as_ref().filter(|st| !st.parameters.is_empty() && st.kind != "convergence") {
+        let mut v = crate::session::study_json(st);
+        drop_times(&mut v);
+        result["study"] = v;
+    }
+    for (s, v) in case.steps.iter().zip(&outs).chain(case.post.iter().zip(&post)).filter(|(s, _)| s.op == "apply_design") {
+        if v["values"].is_object() {
+            result["design"] = json!({"op": s.op, "applied": v["applied"], "values": v["values"]});
+        }
+    }
     result["by_material"] = materials;
     result["post"] = json!(post);
     let pass = checks.iter().all(|c| c["pass"] == json!(true));

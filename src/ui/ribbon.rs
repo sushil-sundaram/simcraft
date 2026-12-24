@@ -73,6 +73,9 @@ impl SimApp {
                     if tool(ui, &p, "📐", "Import STEP", Some(p.weak), true) {
                         self.import_step();
                     }
+                    if tool(ui, &p, "🔗", "Link CAD", Some(p.weak), true) {
+                        self.link_cad();
+                    }
                     if tool(ui, &p, "📂", "Import STL", Some(p.weak), true) {
                         self.import_stl();
                     }
@@ -848,7 +851,7 @@ impl SimApp {
             card(ui, &p, |ui| {
                 ui.label(RichText::new("Parameters (what to vary)").strong());
                 let mut remove = None;
-                for (i, (t, lo, hi, steps)) in self.opt.params.iter_mut().enumerate() {
+                for (i, (t, lo, hi, steps, round)) in self.opt.params.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt(("ptarget", i)).width(150.0).selected_text(t.clone()).show_ui(ui, |ui| {
                             for (name, cur) in &targets {
@@ -868,6 +871,8 @@ impl SimApp {
                             ui.label(RichText::new("steps").small());
                             ui.add(egui::DragValue::new(steps).range(2..=20));
                         }
+                        ui.label(RichText::new("round to").small());
+                        ui.add(egui::DragValue::new(round).speed(0.05).range(0.0..=1000.0).custom_formatter(|v, _| if v == 0.0 { "any".into() } else { format!("{}", crate::results::float(v)) })).on_hover_text("Only use multiples of this: 0.5 for half millimetres, 1 for a count. 0 = any value");
                     });
                 }
                 if let Some(i) = remove {
@@ -876,7 +881,7 @@ impl SimApp {
                 if ui.button("＋ Add parameter").clicked()
                     && let Some((t, cur)) = targets.iter().find(|(t, _)| !self.opt.params.iter().any(|q| &q.0 == t)) {
                         let (lo, hi) = if *cur > 0.0 { (cur * 0.5, cur * 1.5) } else if *cur < 0.0 { (cur * 1.5, cur * 0.5) } else { (-1.0, 1.0) };
-                        self.opt.params.push((t.clone(), lo, hi, 4));
+                        self.opt.params.push((t.clone(), lo, hi, 4, 0.0));
                     }
             });
             ui.add_space(6.0);
@@ -900,7 +905,7 @@ impl SimApp {
                 ui.label(RichText::new(format!("{n} designs will be solved")).small().color(p.weak));
                 let ready = !busy && !self.opt.params.is_empty() && !self.opt.responses.is_empty();
                 if ui.add_enabled(ready, primary(&p, "Run study")).clicked() {
-                    let params: Vec<Value> = self.opt.params.iter().map(|(t, lo, hi, st)| json!({"target": t, "min": lo, "max": hi, "steps": st})).collect();
+                    let params: Vec<Value> = self.opt.params.iter().map(|(t, lo, hi, st, r)| json!({"target": t, "min": lo, "max": hi, "steps": st, "round_to": (*r > 0.0).then_some(r)})).collect();
                     self.start_job("run_parameter_study", json!({"parameters": params, "responses": self.opt.responses}));
                 }
             }
@@ -944,7 +949,7 @@ impl SimApp {
                 });
                 let ready = !busy && !self.opt.params.is_empty() && !self.opt.objective.is_empty();
                 if ui.add_enabled(ready, primary(&p, "Optimize")).clicked() {
-                    let params: Vec<Value> = self.opt.params.iter().map(|(t, lo, hi, _)| json!({"target": t, "min": lo, "max": hi})).collect();
+                    let params: Vec<Value> = self.opt.params.iter().map(|(t, lo, hi, _, r)| json!({"target": t, "min": lo, "max": hi, "round_to": (*r > 0.0).then_some(r)})).collect();
                     let cons: Vec<Value> = self.opt.constraints.iter().map(|(r, le, v)| json!({"response": r, "op": if *le { "<=" } else { ">=" }, "value": v})).collect();
                     let goal = json!({"response": self.opt.objective, "goal": if self.opt.maximize { "maximize" } else { "minimize" }});
                     if self.opt.bayes {

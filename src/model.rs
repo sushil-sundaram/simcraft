@@ -917,6 +917,9 @@ pub struct Model {
     pub mesh: MeshSettings,
     #[serde(default)]
     pub next_id: u32,
+    /// What builds the imported STEP parts, so that studies can vary their dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad: Option<crate::cad::CadLink>,
 }
 
 impl Default for Model {
@@ -930,6 +933,7 @@ impl Default for Model {
             element_size: None,
             mesh: MeshSettings::default(),
             next_id: 1,
+            cad: None,
         }
     }
 }

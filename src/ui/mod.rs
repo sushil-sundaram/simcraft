@@ -541,7 +541,8 @@ pub(super) struct PathUi {
 
 #[derive(Default)]
 pub(super) struct OptUi {
-    pub params: Vec<(String, f64, f64, usize)>,
+    /// Target, from, to, grid steps, and the multiple values are rounded to (0: any value).
+    pub params: Vec<(String, f64, f64, usize, f64)>,
     pub responses: Vec<String>,
     pub objective: String,
     pub maximize: bool,
@@ -896,10 +897,15 @@ impl SimApp {
     }
 
     pub(super) fn start_job(&mut self, tool: &str, args: Value) {
+        self.start_jobs(vec![(tool.to_string(), args)]);
+    }
+
+    /// Run tools one after another in the background, up to the first that fails.
+    pub(super) fn start_jobs(&mut self, jobs: Vec<(String, Value)>) {
         let slot = Arc::new(std::sync::Mutex::new(None));
-        let (core, out, tool) = (self.core.clone(), slot.clone(), tool.to_string());
+        let (core, out) = (self.core.clone(), slot.clone());
         std::thread::spawn(move || {
-            let r = core.call(&tool, &args).map(|_| ()).map_err(|e| format!("{e:#}"));
+            let r = jobs.iter().try_for_each(|(tool, args)| core.call(tool, args).map(|_| ())).map_err(|e| format!("{e:#}"));
             *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
         });
         self.opt.job = Some(slot);
@@ -999,6 +1005,21 @@ impl SimApp {
             self.run("import_stl", json!({"path": p.to_string_lossy()}));
             self.need_fit = true;
         }
+    }
+
+    /// Tie the imported part to its FreeCAD document or build script.
+    pub(super) fn link_cad(&mut self) {
+        let Some(source) = rfd::FileDialog::new().add_filter("FreeCAD document or build script", &["FCStd", "fcstd", "py"]).pick_file() else { return };
+        let mut args = json!({"path": source.to_string_lossy()});
+        if source.extension().is_some_and(|e| e.eq_ignore_ascii_case("py")) {
+            let beside = ["params.json", "params.yaml", "params.yml"].iter().map(|n| source.with_file_name(n)).find(|p| p.is_file());
+            let Some(params) = beside.or_else(|| rfd::FileDialog::new().set_title("The file with the script's numbers").add_filter("Parameters", &["json", "yaml", "yml"]).set_directory(source.parent().unwrap_or(std::path::Path::new("."))).pick_file()) else { return };
+            args["params"] = json!(params.to_string_lossy());
+            // picking the script is the permission to run it
+            self.core.allow_script(&source);
+        }
+        self.start_job("link_cad", args);
+        self.form = Form::Optimize;
     }
 
     pub(super) fn import_step(&mut self) {
@@ -1240,6 +1261,15 @@ impl eframe::App for SimApp {
                 self.opt.lightest = q["lightest"] == json!(true);
                 if let Some(s) = q["process"].as_str() {
                     self.opt.process = s.into();
+                }
+            }
+            if q["form"].as_str() == Some("optimize") {
+                self.sel_body = None;
+                self.sel_load = None;
+                self.form = Form::Optimize;
+                self.props_open = true;
+                if let Ok(p) = serde_json::from_value(q["parameters"].clone()) {
+                    self.opt.params = p;
                 }
             }
             if let Some(t) = q["help"].as_str() {

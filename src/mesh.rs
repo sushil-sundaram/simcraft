@@ -1233,6 +1233,8 @@ impl Mesh {
 
 /// Smallest corner det J (relative to the undistorted cube) a fitted element may have.
 pub const MIN_QUALITY: f64 = 0.05;
+/// What the nodes around an element are moved for when it falls below that.
+const ROOM_QUALITY: f64 = 0.2;
 
 /// Outcome of boundary fitting.
 #[derive(Debug, Default, Clone)]
@@ -1241,6 +1243,8 @@ pub struct FitReport {
     pub max_move_mm: f64,
     pub fitted_elements: usize,
     pub relaxed_elements: usize,
+    /// Surface faces left on the grid because fitting them would squash an element.
+    pub plain_faces: usize,
 }
 
 /// det J of the trilinear map of hex `x` (corners in CORNER order) at ξ ∈ [-1, 1]³.
@@ -1323,7 +1327,36 @@ impl Mesh {
         self.fit_boundary_cancellable(bodies, &NEVER_CANCEL).unwrap_or_default()
     }
 
+    /// Where the fitted layer cannot be made sound (a sloping rib running out into a plate, say), the
+    /// faces around the squashed elements stay on the grid and the rest is fitted again: an inverted
+    /// element makes the model unsolvable, a nearly flat one gives a stress peak that is not there.
     pub fn fit_boundary_cancellable(&mut self, bodies: &[Body], cancel: &AtomicBool) -> Result<FitReport> {
+        let mut plain = vec![false; self.faces.len()];
+        for round in 0.. {
+            let bad = match self.fit_pass(bodies, &plain, cancel)? {
+                Ok(mut rep) => {
+                    rep.plain_faces = plain.iter().filter(|p| **p).count();
+                    return Ok(rep);
+                }
+                Err(nodes) => nodes,
+            };
+            let mut grew = false;
+            for (p, f) in plain.iter_mut().zip(&self.faces) {
+                if !*p && (round >= 12 || f.nodes.iter().any(|n| bad.contains(n))) {
+                    *p = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                plain.fill(true);
+            }
+        }
+        unreachable!("a mesh without fitted faces is sound")
+    }
+
+    /// One fit, leaving the `plain` faces on the grid. When elements stay too distorted the mesh is put
+    /// back as it was and their grid nodes are returned.
+    fn fit_pass(&mut self, bodies: &[Body], plain: &[bool], cancel: &AtomicBool) -> Result<std::result::Result<FitReport, std::collections::HashSet<u32>>> {
         let mut node_h_old = vec![self.h; self.nodes.len()];
         if !self.elem_size_mm.is_empty() {
             node_h_old.fill(f64::INFINITY);
@@ -1350,8 +1383,9 @@ impl Mesh {
         let face_needs: Vec<bool> = self
             .faces
             .iter()
-            .map(|f| {
-                if f.outer {
+            .enumerate()
+            .map(|(fi, f)| {
+                if f.outer || plain[fi] {
                     return false;
                 }
                 let hf = self.elem_h_mm(f.elem as usize);
@@ -1379,13 +1413,33 @@ impl Mesh {
             }
         }
         let mut node_h = node_h_old.clone();
-        for &fi in &solid_faces {
+        // where two surfaces meet in one grid node (a wall one cell thick on the diagonal) each gets
+        // its own outer node: one node cannot lie on both
+        let mut sides = self.surface_sides(&solid_faces);
+        if !self.hanging.is_empty() && !sides.is_empty() {
+            // not between coarse and fine elements: their constraints know one outer node per grid node
+            let tied: std::collections::HashSet<u32> = self.hanging.iter().flat_map(|h| h.parents.iter().map(|p| p.0).chain([h.node])).collect();
+            sides.retain(|(_, n), _| !tied.contains(n));
+        }
+        let mut outer_node: std::collections::HashMap<(u32, u8), u32> = std::collections::HashMap::new();
+        let mut pinched: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut tops: Vec<[u32; 4]> = vec![[0; 4]; solid_faces.len()];
+        for (si, &fi) in solid_faces.iter().enumerate() {
             let f = self.faces[fi].clone();
             let nrm = dir_normal(f.dir);
-            for &n in &f.nodes {
+            for (k, &n) in f.nodes.iter().enumerate() {
                 shrink_dir[n as usize] = add(shrink_dir[n as usize], nrm);
-                if let std::collections::hash_map::Entry::Vacant(v) = prime.entry(n) {
-                    v.insert(self.nodes.len() as u32);
+                let side = sides.get(&(fi as u32, n)).copied().unwrap_or(0);
+                tops[si][k] = *outer_node.entry((n, side)).or_insert(self.nodes.len() as u32);
+                if tops[si][k] as usize == self.nodes.len() {
+                    match prime.entry(n) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(tops[si][k]);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {
+                            pinched.insert(n);
+                        }
+                    }
                     self.nodes.push(self.nodes[n as usize]);
                     if !self.node_lat.is_empty() {
                         self.node_lat.push(self.node_lat[n as usize]);
@@ -1394,6 +1448,7 @@ impl Mesh {
                 }
             }
         }
+        let hanging_old = self.hanging.len();
         // Duplicate hanging constraints onto extruded `prime` surface nodes so fitted boundaries stay conforming.
         if !self.hanging.is_empty() && !prime.is_empty() {
             let orig_h = self.hanging.clone();
@@ -1411,10 +1466,9 @@ impl Mesh {
         // edges (pairs of old nodes) used by pillowed faces → count, to find exposed pillow sides
         let ekey = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
         let mut edge_use: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
-        for &fi in &solid_faces {
-            let nds = self.faces[fi].nodes;
+        for top in &tops {
             for k in 0..4 {
-                *edge_use.entry(ekey(nds[k], nds[(k + 1) % 4])).or_insert(0) += 1;
+                *edge_use.entry(ekey(top[k], top[(k + 1) % 4])).or_insert(0) += 1;
             }
         }
         // non-pillowed faces by edge (to give exposed pillow sides their patch)
@@ -1427,11 +1481,12 @@ impl Mesh {
                 plain_by_edge.insert(ekey(f.nodes[k], f.nodes[(k + 1) % 4]), fi);
             }
         }
+        let (faces_old, elems_old) = (self.faces.len(), self.elems.len());
+        let face_elem: Vec<u32> = solid_faces.iter().map(|&fi| self.faces[fi].elem).collect();
         let mut new_faces: Vec<BFace> = Vec::new();
-        for &fi in &solid_faces {
+        for (&fi, &top) in solid_faces.iter().zip(&tops) {
             let f = self.faces[fi].clone();
             let e = f.elem as usize;
-            let top = f.nodes.map(|n| prime[&n]);
             // face nodes are counter-clockwise seen from outside: bottom (voxel face) → top (outer)
             self.elems.push([f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3], top[0], top[1], top[2], top[3]]);
             self.elem_mat.push(self.elem_mat[e]);
@@ -1446,12 +1501,13 @@ impl Mesh {
             // exposed side faces where the pillow meets an unfitted (grid-aligned) patch
             for k in 0..4 {
                 let (a, b) = (f.nodes[k], f.nodes[(k + 1) % 4]);
-                if edge_use.get(&ekey(a, b)).copied().unwrap_or(0) >= 2 {
+                let (ta, tb) = (top[k], top[(k + 1) % 4]);
+                if edge_use.get(&ekey(ta, tb)).copied().unwrap_or(0) >= 2 {
                     continue;
                 }
                 let Some(&pf) = plain_by_edge.get(&ekey(a, b)) else { continue };
                 let plain = self.faces[pf].clone();
-                let mut quad = [a, b, prime[&b], prime[&a]];
+                let mut quad = [a, b, tb, ta];
                 let pts = quad.map(|n| self.nodes[n as usize]);
                 let nrm = cross(sub(pts[2], pts[0]), sub(pts[3], pts[1]));
                 let want = dir_normal(plain.dir);
@@ -1459,7 +1515,7 @@ impl Mesh {
                 let side_out = sub(add(pts[0], pts[1]), add(self.nodes[f.nodes[(k + 2) % 4] as usize], self.nodes[f.nodes[(k + 3) % 4] as usize]));
                 let ok = if norm(nrm) > 1e-12 { dot(nrm, want) > 0.0 } else { dot(cross(sub(pts[1], pts[0]), dir_normal(f.dir)), side_out) > 0.0 };
                 if !ok {
-                    quad = [b, a, prime[&a], prime[&b]];
+                    quad = [b, a, ta, tb];
                 }
                 new_faces.push(BFace { elem: pe, nodes: quad, dir: plain.dir, patch: plain.patch, center: [0.0; 3], outer: false });
             }
@@ -1559,6 +1615,9 @@ impl Mesh {
         {
             for (&old, &pr) in prime.iter() {
                 let o = old as usize;
+                if pinched.contains(&old) {
+                    continue; // stays between its two surfaces
+                }
                 let mut sd = shrink_dir[o];
                 for pnrm in &plane_normals[o] {
                     sd = sub(sd, scale(*pnrm, dot(sd, *pnrm)));
@@ -1628,9 +1687,90 @@ impl Mesh {
         };
         let touched = |e: usize, d: &[V3]| self.elems[e].iter().any(|&n| norm(d[n as usize]) > 0.0);
         let mut relaxed = vec![false; ne];
-        for round in 0..8 {
+        let squashed = |d: &[V3]| -> Vec<usize> { (0..ne).filter(|&e| touched(e, d) && quality(e, d) < MIN_QUALITY).collect() };
+        // nodes around a squashed element move to give it room, surface nodes along their surface; not
+        // those that carry the shape of an unfitted face, another body or a hanging node
+        let mut node_elems: Vec<Vec<u32>> = Vec::new();
+        let mut fixed: Vec<bool> = Vec::new();
+        for round in 0..16 {
             check_cancel(cancel)?;
-            let bad: Vec<usize> = (0..ne).filter(|&e| touched(e, &d) && quality(e, &d) < MIN_QUALITY).collect();
+            let mut bad = squashed(&d);
+            if bad.is_empty() {
+                break;
+            }
+            if node_elems.is_empty() {
+                node_elems = vec![Vec::new(); nn];
+                for (e, en) in self.elems.iter().enumerate() {
+                    for &n in en {
+                        node_elems[n as usize].push(e as u32);
+                    }
+                }
+                fixed = (0..nn)
+                    .map(|n| {
+                        let kind = |e: u32| (self.elem_body[e as usize], self.elem_region[e as usize], self.elem_mat[e as usize]);
+                        let mixed = node_elems[n].windows(2).any(|w| kind(w[0]) != kind(w[1]));
+                        mixed || (n < n_old && !node_patches[n].is_empty() && !prime.contains_key(&(n as u32)))
+                    })
+                    .collect();
+                for f in self.faces.iter().filter(|f| f.outer) {
+                    f.nodes.iter().for_each(|&n| fixed[n as usize] = true);
+                }
+                for hn in &self.hanging {
+                    fixed[hn.node as usize] = true;
+                    hn.parents.iter().for_each(|p| fixed[p.0 as usize] = true);
+                }
+            }
+            let mut around: Vec<u32> = bad.iter().flat_map(|&e| self.elems[e]).filter(|&n| !fixed[n as usize]).collect();
+            around.sort_unstable();
+            around.dedup();
+            // how far the elements at a node are from having room
+            let lack = |n: usize, d: &[V3]| -> f64 { node_elems[n].iter().map(|&e| (ROOM_QUALITY - quality(e as usize, d)).max(0.0).powi(2)).sum() };
+            for sweep in 0..36 {
+                check_cancel(cancel)?;
+                let mut better = false;
+                for &n in &around {
+                    let n = n as usize;
+                    let mut now = lack(n, &d);
+                    if now == 0.0 {
+                        continue;
+                    }
+                    let step = node_h[n] * [0.2, 0.08, 0.03][sweep % 3];
+                    for k in 0..26 {
+                        let k = k + (k >= 13) as usize;
+                        let mv = scale([(k % 3) as f64 - 1.0, (k / 3 % 3) as f64 - 1.0, (k / 9) as f64 - 1.0], step);
+                        let old = d[n];
+                        let mut to = add(old, mv);
+                        if n >= n_old {
+                            // a surface node slides along its surfaces
+                            let mut q = add(base[n], to);
+                            for _ in 0..4 {
+                                for &p in &node_patches[n] {
+                                    let (bi, lp) = self.patch_src[p as usize];
+                                    q = bodies.get(bi as usize).and_then(|b| b.shape.project(lp as usize, q)).unwrap_or(q);
+                                }
+                            }
+                            to = sub(q, base[n]);
+                            if norm(to) > 1.5 * node_h[n] {
+                                continue;
+                            }
+                        } else if plane_normals[n].iter().any(|nr| dot(*nr, mv).abs() > 1e-9 * step) {
+                            continue;
+                        }
+                        d[n] = to;
+                        let t = lack(n, &d);
+                        if t < now - 1e-9 {
+                            now = t;
+                            better = true;
+                        } else {
+                            d[n] = old;
+                        }
+                    }
+                }
+                if !better && sweep % 3 == 2 {
+                    break;
+                }
+            }
+            bad = squashed(&d);
             if bad.is_empty() {
                 break;
             }
@@ -1646,13 +1786,42 @@ impl Mesh {
                             d[n] = scale(d[n], (0.5f64).max(0.1 * nh / l));
                         }
                     } else {
-                        d[n] = if round >= 6 { [0.0; 3] } else { scale(d[n], 0.5) };
+                        // a little at a time: every bit is shape lost
+                        d[n] = if round >= 14 { [0.0; 3] } else { scale(d[n], if n >= n_old { 0.85 } else { 0.5 }) };
+                        fixed[n] |= n >= n_old;
                     }
                 }
             }
             if !self.hanging.is_empty() {
                 sync_hanging(&mut d, &self.hanging);
             }
+        }
+        let bad: Vec<usize> = if solid_faces.is_empty() { vec![] } else { (0..ne).filter(|&e| touched(e, &d) && quality(e, &d) < MIN_QUALITY).collect() };
+        if !bad.is_empty() {
+            let grid: std::collections::HashMap<u32, u32> = outer_node.iter().map(|(&(o, _), &p)| (p, o)).collect();
+            let nodes = bad.iter().flat_map(|&e| self.elems[e]).map(|n| grid.get(&n).copied().unwrap_or(n)).collect();
+            for (&fi, &e) in solid_faces.iter().zip(&face_elem) {
+                let p = self.elems[self.faces[fi].elem as usize];
+                self.faces[fi].nodes = [p[0], p[1], p[2], p[3]];
+                self.faces[fi].elem = e;
+            }
+            self.faces.truncate(faces_old);
+            self.elems.truncate(elems_old);
+            self.elem_mat.truncate(elems_old);
+            self.elem_region.truncate(elems_old);
+            self.elem_body.truncate(elems_old);
+            self.elem_cell.truncate(elems_old);
+            if !self.elem_size_mm.is_empty() {
+                self.elem_size_mm.truncate(elems_old);
+                self.elem_level.truncate(elems_old);
+            }
+            self.nodes.truncate(n_old);
+            if !self.node_lat.is_empty() {
+                self.node_lat.truncate(n_old);
+            }
+            self.hanging.truncate(hanging_old);
+            self.fitted = pre_fitted;
+            return Ok(Err(nodes));
         }
         let mut rep = FitReport::default();
         for n in 0..nn {
@@ -1678,7 +1847,51 @@ impl Mesh {
             let a = scale(cross(sub(q[2], q[0]), sub(q[3], q[1])), 0.5);
             self.patches[f.patch as usize].area_mm2 += norm(a);
         }
-        Ok(rep)
+        Ok(Ok(rep))
+    }
+
+    /// For nodes where the surface touches itself: which side each (face, node) belongs to. Faces are on
+    /// one side when they follow each other around the node, across the void where four share an edge.
+    /// Nodes with a single side are left out.
+    fn surface_sides(&self, faces: &[usize]) -> std::collections::HashMap<(u32, u32), u8> {
+        let mut around: std::collections::HashMap<u32, Vec<u32>> = faces.iter().flat_map(|&f| self.faces[f].nodes).map(|n| (n, vec![])).collect();
+        for &fi in faces {
+            for n in self.faces[fi].nodes {
+                if let Some(v) = around.get_mut(&n) {
+                    v.push(fi as u32);
+                }
+            }
+        }
+        let void = |fi: u32| {
+            let f = &self.faces[fi as usize];
+            let mid = scale(f.nodes.iter().fold([0.0; 3], |a, &n| add(a, self.nodes[n as usize])), 0.25);
+            add(mid, scale(dir_normal(f.dir), 0.5 * self.elem_h_mm(f.elem as usize)))
+        };
+        let next = |fi: u32, n: u32| {
+            let q = self.faces[fi as usize].nodes;
+            let k = q.iter().position(|&m| m == n).unwrap_or(0);
+            [q[(k + 1) % 4], q[(k + 3) % 4]]
+        };
+        let mut out = std::collections::HashMap::new();
+        for (&n, fs) in &around {
+            let mut side: Vec<u8> = (0..fs.len()).map(|i| i as u8).collect();
+            for i in 0..fs.len() {
+                for j in 0..i {
+                    let Some(m) = next(fs[i], n).into_iter().find(|m| next(fs[j], n).contains(m)) else { continue };
+                    let crossing = fs.iter().filter(|&&f| next(f, n).contains(&m)).count() > 2;
+                    let h = self.elem_h_mm(self.faces[fs[i] as usize].elem as usize);
+                    if crossing && norm(sub(void(fs[i]), void(fs[j]))) > 0.2 * h {
+                        continue;
+                    }
+                    let (a, b) = (side[i], side[j]);
+                    side.iter_mut().filter(|s| **s == a).for_each(|s| *s = b);
+                }
+            }
+            if side.iter().any(|&s| s != side[0]) {
+                out.extend(fs.iter().zip(side).map(|(&f, s)| ((f, n), s)));
+            }
+        }
+        out
     }
 
     /// Resolve face selectors into boundary face indices.

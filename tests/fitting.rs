@@ -199,3 +199,58 @@ fn thin_parts_do_not_vanish() {
     assert!(m["elements"].as_u64().unwrap() > 0);
     assert!(m.to_string().contains("plain voxels"), "expected a fallback warning: {m}");
 }
+
+/// A sloping rib that runs out into a plate: the fitted layer has no room at its toe. Elements used to
+/// stay inverted there (unsolvable) or nearly flat (a stress peak that is not there).
+#[test]
+fn no_squashed_elements_where_a_rib_runs_out() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rib_toe.step");
+    let mut moves = vec![];
+    for h in [1.0, 1.4, 1.5] {
+        let c = simcraft::session::new_core();
+        for (t, a) in [
+            ("import_step", json!({"path": path, "name": "B", "material": "Aluminum 6061-T6"})),
+            ("set_mesh", json!({"element_size_mm": h})),
+        ] {
+            c.call(t, &a).unwrap();
+        }
+        let model = c.session.lock().unwrap().model.clone();
+        let m = simcraft::mesh::build_for(&model, h, 10_000_000).unwrap();
+        let g = 1.0;
+        let worst = (0..m.elems.len())
+            .flat_map(|e| (0..8).map(move |k| (e, [if k & 1 > 0 { g } else { -g }, if k & 2 > 0 { g } else { -g }, if k & 4 > 0 { g } else { -g }])))
+            .map(|(e, xi)| simcraft::mesh::hex_det_j(&m.elem_nodes(e), xi) / (h / 2.0f64).powi(3))
+            .fold(f64::INFINITY, f64::min);
+        assert!(worst > 0.04, "h = {h}: smallest corner {worst}");
+        let face = |n: [f64; 3], x: f64| m.patches.iter().find(|p| p.normal.iter().zip(n).all(|(a, b)| (a - b).abs() < 0.01) && (p.centroid[0] - x).abs() < 0.1).unwrap().name.clone();
+        c.call("add_fixed_support", &json!({"faces": [face([-1.0, 0.0, 0.0], 0.0)]})).unwrap();
+        c.call("add_force", &json!({"faces": [face([1.0, 0.0, 0.0], 50.0)], "vector": [0, 0, -300]})).unwrap();
+        let r: serde_json::Value = serde_json::from_str(&c.call("solve", &json!({})).unwrap().text).unwrap();
+        moves.push(r["fields"]["total_deformation"]["max"].as_f64().unwrap());
+    }
+    assert!(moves.iter().all(|m| (m / moves[0] - 1.0).abs() < 0.1), "{moves:?}");
+}
+
+/// A tube wall of 2.5 coarse elements: on the diagonal its bore and outside meet in one grid node, which
+/// used to fold the elements there. Radial growth under pressure against Lamé (plane strain).
+#[test]
+fn a_thin_wall_on_the_diagonal_keeps_both_surfaces() {
+    let (a, b, p, l) = (10.0f64, 15.0f64, 5.0, 4.0);
+    for h in [2.0, 1.3] {
+        let c = new_core();
+        call(&c, "add_cylinder", json!({"name": "Pipe", "base": [0, 0, 0], "axis": "z", "radius": b, "height": l, "material": "Aluminum 6061-T6"}));
+        call(&c, "add_cylinder", json!({"name": "Bore", "base": [0, 0, 0], "axis": "z", "radius": a, "height": l, "operation": "subtract"}));
+        call(&c, "add_box", json!({"name": "CutX", "min": [-30, -30, 0], "size": [30, 60, l], "operation": "subtract"}));
+        call(&c, "add_box", json!({"name": "CutY", "min": [-30, -30, 0], "size": [60, 30, l], "operation": "subtract"}));
+        call(&c, "set_mesh", json!({"element_size_mm": h}));
+        call(&c, "add_symmetry", json!({"faces": ["CutX.xmax", "CutY.ymax", "Pipe.bottom", "Pipe.top"]}));
+        call(&c, "add_pressure", json!({"faces": ["Bore.side"], "value_mpa": p}));
+        let m = c.session.lock().unwrap().model.clone();
+        let mat = m.materials().into_iter().find(|m| m.name == "Aluminum 6061-T6").unwrap();
+        let (e, nu) = (mat.youngs_modulus_gpa * 1e3, mat.poisson_ratio);
+        let want = (1.0 + nu) * p * a * a / (e * (b * b - a * a)) * ((1.0 - 2.0 * nu) * a + b * b / a);
+        let got = fmax(&call(&c, "solve", json!({})), "total_deformation");
+        println!("h {h}: {got:.6} against {want:.6}");
+        assert!(err(got, want) < 0.05, "h {h}: {got} against {want}");
+    }
+}

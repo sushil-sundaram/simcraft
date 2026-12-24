@@ -65,7 +65,7 @@ Turns "find the stiffest shape" into checked, buildable outcomes that a script c
 | P3.4 | Manufacturing limits: smallest and largest member, print overhang, powder escape, milling directions and tool size, extrusion, flat sheet; each measured on the finished shape; `examples/gen_printed.yaml` (`tests/topology_making.rs`; design in `docs/superpowers/specs/2026-12-23-manufacturing-limits-design.md`). Bent sheet is not covered; lattice infill is a step of its own (P3.5b) | done |
 | P3.5 | STEP solid of the result for FreeCAD and other CAD (`step: true`): outlines of lines and arcs for extruded, sheet and one-direction milled shapes, a smoothed closed solid for the others, original faces exact; the written file is read back and solved again (`tests/topology_step.rs`; design in `docs/superpowers/specs/2026-12-24-step-export-design.md`). Smooth curved patches for free-form shapes are not covered | done |
 | P3.5b | Lattice infill for printed parts | planned |
-| P3.6 | Optimise a FreeCAD part's own parameters through a rebuild callback | planned |
+| P3.6 | Optimise a FreeCAD part's own parameters: `link_cad` ties a STEP part to its build script or FreeCAD document, studies rebuild it for each design in a copy and loads stay on their faces; `examples/tuned_bracket.yaml` (`tests/cad_link.rs`; design in `docs/superpowers/specs/2026-12-24-freecad-loop-design.md`). Values are not written back into the source; sheet bodies are not covered | done |
 | P3.7 | Many outcomes: material × process, Pareto front, rough cost and time | planned |
 
 Later: motor torque and cogging, high-permeability magnetostatics, imported PCB traces in the FDTD grid,
