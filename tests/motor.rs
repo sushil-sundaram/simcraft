@@ -157,7 +157,7 @@ mod field {
                 }
             };
             p.edge_value = Some(Box::new(edge));
-            let f = p.solve(shift, &vec![0.0; m.tris.len()], true, None, Progress::noop()).unwrap();
+            let f = p.solve(shift, &vec![0.0; m.tris.len()], true, None, None, Progress::noop()).unwrap();
             let exact = br / MU0 * area * b0 * c1;
             let t = p.torque(&f);
             println!("turn {:.0}°: {t:.3} of {exact:.3}", turn.to_degrees());
@@ -191,7 +191,7 @@ mod field {
             }
             simcraft::motor::run::magnetise(&m, &s, &mut mat);
             let p = FieldProblem::new(&m, vec![Steel::new(&iron(1e7), 1.0).unwrap()], mat);
-            let f = p.solve(0, &vec![0.0; m.tris.len()], true, None, Progress::noop()).unwrap();
+            let f = p.solve(0, &vec![0.0; m.tris.len()], true, None, None, Progress::noop()).unwrap();
             // first harmonic of B_r at the stator side of the ring, from A on that circle
             let r = m.ring_radii[1];
             let l = m.ring_stator.len();
@@ -254,7 +254,7 @@ mod field {
         let phi = 0.055; // Wb/m, about 1.5 T mean
         let ro = s.radii()[3] * 1e-3;
         p.edge_value = Some(Box::new(move |q| if q[0].hypot(q[1]) > 0.9 * ro { phi } else { 0.0 }));
-        let f = p.solve(0, &vec![0.0; m.tris.len()], false, None, Progress::noop()).unwrap();
+        let f = p.solve(0, &vec![0.0; m.tris.len()], false, None, None, Progress::noop()).unwrap();
         // B(r) from H·r = c with c chosen to carry the flux
         let [r1, r2] = m.ring_radii;
         let rsh = s.radii()[4] * 1e-3;
@@ -324,5 +324,152 @@ mod field {
         }
         let bad = Material { bh_curve: vec![[10.0, 1.0], [5.0, 1.2]], ..m19() };
         assert!(Steel::new(&bad, 1.0).is_err());
+    }
+}
+
+mod runs {
+    use super::*;
+    use simcraft::fem::{Cancelled, Progress};
+    use simcraft::material::{Material, library};
+    use simcraft::motor::Quality;
+    use simcraft::motor::run::{MotorResult, run};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn solve(s: &MotorSpec) -> MotorResult {
+        run(s, &library(), Progress::noop()).unwrap()
+    }
+    fn coarse(s: MotorSpec) -> MotorSpec {
+        MotorSpec { mesh_quality: Quality::Coarse, steps: 12, ..s }
+    }
+    fn close(a: f64, b: f64, tol: f64) {
+        assert!((a - b).abs() <= tol * b.abs(), "{a} and {b} differ by {:.3} %", 100.0 * (a / b - 1.0));
+    }
+
+    /// Work done by the current equals the work of the torque.
+    #[test]
+    fn energy_balances() {
+        let mut linear: Vec<Material> = library();
+        linear.iter_mut().for_each(|m| m.bh_curve.clear());
+        for s in [ishak(), outrunner(), MotorSpec { slots: 9, poles: 8, ..coarse(ishak()) }, MotorSpec { layers: 1, advance_angle: 20.0, ..ishak() }] {
+            for (lib, tol) in [(&linear, 0.005), (&library(), 0.01)] {
+                let r = run(&s, lib, Progress::noop()).unwrap();
+                let (a, b) = (r.get("Average torque").unwrap(), r.get("Torque from EMF and current").unwrap());
+                println!("{}/{}: {a:.4} N·m, {b:.4} N·m, {:.1} s, {:?}", s.slots, s.poles, r.seconds, r.warnings);
+                assert!(a > 0.0);
+                close(a, b, tol);
+            }
+        }
+    }
+
+    #[test]
+    fn cogging_averages_zero_and_scales() {
+        let s = coarse(ishak());
+        let r = solve(&s);
+        assert!(r.get("Average cogging torque").unwrap().abs() < 0.01 * r.get("Cogging torque").unwrap(), "{}", r.get("Average cogging torque").unwrap());
+        // steel stays the same, so EMF follows speed and torque follows length
+        let fast = solve(&MotorSpec { speed_rpm: 2.0 * s.speed_rpm, ..s.clone() });
+        close(fast.get("Back-EMF, first harmonic").unwrap(), 2.0 * r.get("Back-EMF, first harmonic").unwrap(), 1e-9);
+        assert!(fast.get("Stator iron loss").unwrap() > 2.0 * r.get("Stator iron loss").unwrap());
+        let long = solve(&MotorSpec { length: 2.0 * s.length, ..s.clone() });
+        close(long.get("Average torque").unwrap(), 2.0 * r.get("Average torque").unwrap(), 1e-9);
+        // torque per amp and volts per speed are the same constant, but for saturation
+        let (kt, l) = (r.get("Torque constant").unwrap(), r.get("Magnet flux linkage").unwrap());
+        close(kt, 1.5 * 5.0 * l, 0.03);
+        // two layers of parallel wire: half the volts, a quarter of the ohms
+        let par = solve(&MotorSpec { parallel_paths: 2, current: 2.0 * s.current, ..s.clone() });
+        close(par.get("Average torque").unwrap(), r.get("Average torque").unwrap(), 1e-6);
+        close(par.get("Phase resistance").unwrap(), r.get("Phase resistance").unwrap() / 4.0, 1e-9);
+    }
+
+    /// The folded curve must equal the torque solved directly 60° later.
+    #[test]
+    fn torque_repeats_every_60_degrees() {
+        use simcraft::motor::{mesh::build, run::Machine};
+        let s = coarse(ishak());
+        let m = build(&s).unwrap();
+        let lib = library();
+        let k = Machine::new(&s, &m, lib.iter().find(|x| x.name == s.steel).unwrap()).unwrap();
+        // 60 electrical degrees are a sixth of a pole pair
+        let sixth = m.divisions / (s.poles as usize / 2) / 6;
+        assert_eq!(m.divisions % (3 * s.poles as usize), 0);
+        for at in [7, 31] {
+            let t = |i| k.torque(&k.solve(i, [0.0; 3], None, Progress::noop()).unwrap());
+            let (a, b) = (t(at), t(at + sixth));
+            assert!((a - b).abs() < 1e-3, "{a} {b}");
+        }
+        let i = |a: f64| [0.0, 120.0, 240.0].map(|p: f64| 10.0 * (a - p).to_radians().cos());
+        // the winding's order decides whether the field turns with the rotor for +60° or -60° of current
+        let t = |shift, a| k.torque(&k.solve(shift, i(a), None, Progress::noop()).unwrap());
+        let a = t(7, 25.0);
+        let (b, c) = (t(7 + sixth, 85.0), t(7 + sixth, -35.0));
+        assert!((a - b).abs().min((a - c).abs()) < 2e-3 * a.abs(), "{a} {b} {c}");
+    }
+
+    #[test]
+    fn no_current_cancel_and_threads() {
+        let s = coarse(ishak());
+        let r = solve(&MotorSpec { current: 0.0, ..s.clone() });
+        assert!(r.get("Torque constant").is_none() && r.get("Average torque").is_none() && r.get("Cogging torque").is_some());
+        let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| solve(&s));
+        let many = solve(&s);
+        for (a, b) in one.quantities.iter().zip(&many.quantities) {
+            assert_eq!((a.name, a.value), (b.name, b.value));
+        }
+        let stop = AtomicBool::new(false);
+        let cb = |f: f64, _: &str| if f > 0.2 { stop.store(true, Ordering::Relaxed) };
+        let e = run(&s, &library(), Progress::new(&stop, &cb)).err().unwrap();
+        assert!(e.is::<Cancelled>(), "{e:#}");
+        let e = run(&MotorSpec { steel: "Cheese".into(), ..s }, &library(), Progress::noop()).err().unwrap().to_string();
+        assert!(e.contains("M19"), "{e}");
+    }
+}
+
+/// Machine A of Ishak, Zhu & Howe (2005) against its published numbers. The ranges were fixed before the first run.
+mod measured {
+    use super::*;
+    use rayon::prelude::*;
+    use simcraft::fem::Progress;
+    use simcraft::material::library;
+    use simcraft::motor::Quality;
+    use simcraft::motor::mesh::build;
+    use simcraft::motor::run::{Machine, run};
+
+    #[test]
+    fn matches_the_published_motor() {
+        let s = ishak();
+        let lib = library();
+        let r = run(&s, &lib, Progress::noop()).unwrap();
+        let get = |n: &str| r.get(n).unwrap();
+        // highest torque with 10 A through two phases in series
+        let m = build(&s).unwrap();
+        let k = Machine::new(&s, &m, lib.iter().find(|x| x.name == s.steel).unwrap()).unwrap();
+        let t: Vec<f64> = (0..m.steps).into_par_iter().map(|i| k.torque(&k.solve(i * k.stride(), [10.0, -10.0, 0.0], None, Progress::noop()).unwrap()).abs()).collect();
+        let highest = t.iter().fold(0.0f64, |a, b| a.max(*b));
+        println!("EMF {:.2?} V, resistance {:.3} Ω, mutual {:.3} mH, {:.1} s", &r.emf_harmonics[..4], get("Phase resistance"), 1e3 * get("Mutual inductance"), r.seconds);
+        let mut bad = vec![];
+        for (what, v, lo, hi) in [
+            ("EMF first harmonic [V]", get("Back-EMF, first harmonic"), 15.39 * 0.95, 15.39 * 1.05),
+            ("torque, two phases at 10 A [N·m]", highest, 5.8, 6.6),
+            ("cogging peak [N·m]", 0.5 * get("Cogging torque"), 0.07, 0.15),
+            ("self inductance [mH]", 1e3 * get("Self inductance"), 2.8, 3.6),
+        ] {
+            println!("{what}: {v:.4}, accepted {lo:.3} to {hi:.3}");
+            if !(v >= lo && v <= hi) {
+                bad.push(what);
+            }
+        }
+        assert!(bad.is_empty(), "outside the accepted range: {bad:?}");
+    }
+
+    #[test]
+    fn normal_mesh_is_fine_enough() {
+        for s in [ishak(), outrunner()] {
+            let r = [Quality::Coarse, Quality::Normal, Quality::Fine].map(|q| run(&MotorSpec { mesh_quality: q, ..s.clone() }, &library(), Progress::noop()).unwrap());
+            for r in &r {
+                println!("{} nodes, {:.1} s: torque {:.4}, cogging {:.4}", r.mesh.nodes.len(), r.seconds, r.get("Average torque").unwrap(), r.get("Cogging torque").unwrap());
+            }
+            let d = |n: &str| (r[1].get(n).unwrap() / r[2].get(n).unwrap() - 1.0).abs();
+            assert!(d("Average torque") < 0.01 && d("Cogging torque") < 0.1);
+        }
     }
 }

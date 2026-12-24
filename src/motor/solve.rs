@@ -39,6 +39,8 @@ const TOLERANCE: f64 = 1e-7;
 pub struct Field {
     /// Potential at the mesh's nodes [Wb/m], the rotor's in its own frame.
     pub a: Vec<f64>,
+    /// Potential at the ring's own nodes.
+    ring: Vec<f64>,
     /// Mean radial × tangential stress in the ring, as torque per length for this part of the section [N].
     torque: f64,
     pub shift: usize,
@@ -134,8 +136,9 @@ impl<'a> FieldProblem<'a> {
     }
 
     /// `j`: current density of each triangle [A/m²]; `magnets`: whether they are switched on;
-    /// `frozen`: reluctivity at each integration point, instead of solving for the steel.
-    pub fn solve(&self, shift: usize, j: &[f64], magnets: bool, frozen: Option<&[[f64; 3]]>, prog: Progress) -> Result<Field> {
+    /// `frozen`: reluctivity at each integration point, instead of solving for the steel;
+    /// `start`: a field at the same rotor position to begin from.
+    pub fn solve(&self, shift: usize, j: &[f64], magnets: bool, frozen: Option<&[[f64; 3]]>, start: Option<&Field>, prog: Progress) -> Result<Field> {
         let ring = self.ring(shift);
         let n = self.n + 2 * self.mesh.part_divisions;
         let tri_dof = |t: usize| self.mesh.tris[t].map(|i| self.dof[i as usize]);
@@ -271,8 +274,16 @@ impl<'a> FieldProblem<'a> {
                 a = factor(&k0)?.solve(&f);
             }
         } else if scale > 0.0 || !edge.is_empty() {
+            let scale = scale.max(residual(&a).1);
+            if let Some(s) = start.filter(|s| s.shift == shift) {
+                for (i, d) in self.dof.iter().enumerate() {
+                    if d.0 != NONE {
+                        a[d.0 as usize] = s.a[i] * d.1;
+                    }
+                }
+                a[self.n..].copy_from_slice(&s.ring);
+            }
             let (mut r, mut norm) = residual(&a);
-            let scale = scale.max(norm);
             while !(norm <= TOLERANCE * scale) {
                 prog.check()?;
                 newton += 1;
@@ -327,7 +338,7 @@ impl<'a> FieldProblem<'a> {
         }
         let nodal = (0..self.mesh.nodes.len()).map(|i| if self.dof[i].0 == NONE { given(i as u32) } else { a[self.dof[i].0 as usize] * self.dof[i].1 }).collect();
         // (r2 − r1) is negative for an outer rotor, whose torque has the opposite sign
-        Ok(Field { a: nodal, torque: torque / (MU0 * (r2 - r1)), shift, newton })
+        Ok(Field { a: nodal, ring: a[self.n..].to_vec(), torque: torque / (MU0 * (r2 - r1)), shift, newton })
     }
 
     /// Flux density at the integration points of triangle t, in its own frame.
