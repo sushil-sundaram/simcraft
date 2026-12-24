@@ -323,6 +323,7 @@ fn memory_estimate_is_an_upper_bound() {
         ("iterative", block(1.25, "static_structural", remote)),
         ("multigrid", block(0.8, "static_structural", force)),
         ("thermal", block(0.8, "steady_thermal", heat)),
+        ("motor", json!({"steps": [{"op": "set_motor", "steps": 12}]})),
         ("modal", block(4.0, "modal", json!([{"op": "add_fixed_support", "faces": ["B.xmin"]}]))),
     ] {
         let f = format!("{name}.json");

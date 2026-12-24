@@ -154,6 +154,7 @@ pub fn analysis_topic(key: &str) -> &'static str {
     match key {
         "steady_thermal" | "transient_thermal" | "thermal_stress" => "Thermal",
         "electrostatic" | "current_flow" | "thermal_electric" | "magnetostatic" | "eddy_current" | "induction_heating" => "Electromagnetic",
+        "motor" => "Motors",
         "full_wave_em" | "microwave_heating" => "Full-wave electromagnetics",
         "fluid" | "conjugate_heat_transfer" => "Fluids",
         _ => "Structural",

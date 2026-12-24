@@ -107,8 +107,10 @@ impl SimApp {
                 draw_view_cube(self, ui, rect, &painter);
                 painter.text(rect.left_top() + vec2(14.0, 14.0), Align2::LEFT_TOP, "Live ghost preview — drag X/Y/Z handles or click Create", FontId::proportional(13.0), p.weak);
             } else {
+                let motor = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.analysis.kind == crate::model::AnalysisType::Motor;
                 let (title, sub) = match &self.mesh_err {
                     Some((_, e)) => ("⚠  Geometry / mesh notice".to_string(), e.clone()),
+                    None if motor => ("Motor section".into(), "SETUP ▸ Motor opens its numbers, picture and results".into()),
                     None => ("Start a new simulation".into(), "GEOMETRY ▸ Box / Cylinder / Import STL      or      Examples ▸ Cantilever bracket".into()),
                 };
                 painter.text(rect.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, title, FontId::proportional(22.0), p.text);

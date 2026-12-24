@@ -1825,8 +1825,64 @@ END-ISO-10303-21;
             }),
         });
     }
+    motor_cases(&mut v);
     let _ = (al, ptfe);
     v
+}
+
+/// Machine A of Ishak, Zhu & Howe (2005). Published: dimensions, turns, magnets; tooth tips from its Fig. 1(a), which
+/// is to scale. Assumed: M19 steel, 0.95 stacking, recoil permeability 1.05, parallel magnets.
+pub fn ishak_motor() -> Value {
+    json!({"slots": 12, "poles": 10, "length": 50, "bore_diameter": 57, "air_gap": 1, "magnet_thickness": 3, "magnet_arc": 1, "remanence": 1.2, "stator_yoke_diameter": 100, "rotor_yoke_diameter": 34,
+        "yoke_thickness": 3.7, "tooth_width": 7.1, "slot_opening": 2, "tip_height": 2.6, "tip_angle": 0, "turns_per_coil": 33, "slot_fill": 0.38, "speed_rpm": 400})
+}
+
+fn motor_cases(v: &mut Vec<Case>) {
+    let quality = |q: f64| if q > 1.2 { "coarse" } else if q > 0.8 { "normal" } else { "fine" };
+    let get = |r: &Value, n: &str| r["quantities"].as_array().into_iter().flatten().find(|q| q["name"] == json!(n)).and_then(|q| q["value"].as_f64()).ok_or_else(|| anyhow!("no {n}"));
+    v.push(Case {
+        id: "motor_measured",
+        group: "Electromagnetics",
+        title: "Three-phase motor, 12 slots and 10 poles: built and measured",
+        source: "Ishak, Zhu & Howe 2005, IEEE Trans. Ind. Appl. 41(2): measured EMF (read from Fig. 12), cogging (Fig. 14) and inductance (Table IV)",
+        sizes: vec![1.5, 1.0],
+        size_unit: "mesh",
+        quick: false,
+        metrics: vec![
+            m("motor_measured.emf", "phase EMF at 400 rpm, first harmonic", 14.53, "V", 0.05),
+            m("motor_measured.cogging", "cogging torque, peak", 0.09, "N·m", 0.25),
+            m("motor_measured.self", "self inductance", 2.91, "mH", 0.10),
+            m("motor_measured.mutual", "mutual inductance", -0.32, "mH", 0.10),
+        ],
+        run: Box::new(move |q| {
+            let c = new_core();
+            let mut a = ishak_motor();
+            a["mesh_quality"] = json!(quality(q));
+            a["current"] = json!(0);
+            let r = script(&c, &[("set_motor", a), ("solve", json!({}))])?;
+            out(vec![get(&r, "Back-EMF, first harmonic")?, 0.5 * get(&r, "Cogging torque")?, 1e3 * get(&r, "Self inductance")?, 1e3 * get(&r, "Mutual inductance")?], &r)
+        }),
+    });
+    v.push(Case {
+        id: "motor_formula",
+        group: "Electromagnetics",
+        title: "The same motor with ideal steel against the authors' field formula",
+        source: "Ishak, Zhu & Howe 2005, Table III",
+        sizes: vec![1.5],
+        size_unit: "mesh",
+        quick: true,
+        metrics: vec![m("motor_formula.emf1", "phase EMF at 400 rpm, harmonic 1", 15.39, "V", 0.01), m("motor_formula.emf3", "phase EMF at 400 rpm, harmonic 3", 1.89, "V", 0.03)],
+        run: Box::new(move |q| {
+            let c = new_core();
+            let mut a = ishak_motor();
+            a["mesh_quality"] = json!(quality(q));
+            a["current"] = json!(0);
+            a["steel"] = json!("Ideal");
+            let r = script(&c, &[("define_material", json!({"name": "Ideal", "relative_permeability": 1e5})), ("set_motor", a), ("solve", json!({}))])?;
+            let e = |i: usize| r["emf_harmonics_v"][i]["amplitude"].as_f64().ok_or_else(|| anyhow!("no harmonics"));
+            out(vec![e(0)?, e(1)?], &r)
+        }),
+    });
 }
 
 // ------------------------------------------------------------------ runner

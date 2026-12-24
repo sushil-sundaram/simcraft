@@ -1,0 +1,605 @@
+use simcraft::motor::winding::{layout, sector};
+use simcraft::motor::{MotorSpec, Rotor};
+
+/// Machine A of Ishak, Zhu & Howe (2005). The tooth tips are measured from its Fig. 1(a), which is to scale; steel
+/// and recoil permeability are not published.
+fn ishak() -> MotorSpec {
+    MotorSpec {
+        length: 50.0,
+        bore_diameter: 57.0,
+        air_gap: 1.0,
+        magnet_thickness: 3.0,
+        magnet_arc: 1.0,
+        remanence: 1.2,
+        stator_yoke_diameter: 100.0,
+        rotor_yoke_diameter: 34.0,
+        yoke_thickness: 3.7,
+        tooth_width: 7.1,
+        tip_height: 2.6,
+        tip_angle: 0.0,
+        turns_per_coil: 33,
+        slot_fill: 0.38,
+        speed_rpm: 400.0,
+        ..Default::default()
+    }
+}
+
+fn outrunner() -> MotorSpec {
+    MotorSpec { rotor: Rotor::Outer, slots: 12, poles: 14, bore_diameter: 50.0, air_gap: 0.5, magnet_thickness: 2.5, stator_yoke_diameter: 20.0, rotor_yoke_diameter: 62.0, yoke_thickness: 3.0, tooth_width: 4.5, slot_opening: 1.5, tip_height: 0.8, ..Default::default() }
+}
+
+#[test]
+fn winding_factors_and_repeats() {
+    for (s, p, l, f, rep) in [(12, 10, 2, 0.933, (2, true)), (12, 10, 1, 0.966, (2, true)), (9, 8, 2, 0.945, (1, false)), (12, 8, 2, 0.866, (4, false)), (12, 14, 2, 0.933, (2, true)), (36, 42, 2, 0.933, (6, true))] {
+        let w = layout(s, p, 1, l).unwrap();
+        assert!((w.factor - f).abs() < 1e-3, "{s}/{p}: {}", w.factor);
+        assert_eq!(sector(&w, s, p), rep, "{s}/{p}");
+        // every phase has as many sides out as in
+        for ph in 0..3 {
+            let v: Vec<i32> = w.sides.iter().flatten().filter(|c| c.phase == ph).map(|c| c.sign as i32).collect();
+            assert_eq!((v.len(), v.iter().sum::<i32>()), (2 * s as usize / 3, 0));
+        }
+    }
+    // full-pitch distributed winding, one slot per pole and phase
+    assert!((layout(24, 8, 3, 1).unwrap().factor - 1.0).abs() < 1e-9);
+    let e = layout(10, 8, 1, 2).unwrap_err().to_string();
+    assert!(e.contains("9 or 12"), "{e}");
+}
+
+#[test]
+fn impossible_motors_name_the_field() {
+    ishak().check().unwrap();
+    outrunner().check().unwrap();
+    MotorSpec::default().check().unwrap();
+    // the paper gives 192 mm² for a slot
+    let a = ishak().coil_space().unwrap();
+    assert!((a - 192.0).abs() < 12.0, "{a}");
+    let cases: Vec<(MotorSpec, &str)> = vec![
+        (MotorSpec { tooth_width: 15.0, ..ishak() }, "tooth_width"),
+        (MotorSpec { slot_opening: 15.0, ..ishak() }, "slot_opening"),
+        (MotorSpec { yoke_thickness: 21.0, ..ishak() }, "yoke_thickness"),
+        (MotorSpec { rotor_yoke_diameter: 50.0, ..ishak() }, "rotor_yoke_diameter"),
+        (MotorSpec { magnet_arc: 1.2, ..ishak() }, "magnet_arc"),
+        (MotorSpec { air_gap: 0.0, ..ishak() }, "air_gap"),
+        (MotorSpec { length: f64::NAN, ..ishak() }, "length"),
+        (MotorSpec { parallel_paths: 3, ..ishak() }, "parallel_paths"),
+        (MotorSpec { tip_height: 17.5, tip_angle: 20.0, ..ishak() }, "tip_height"),
+    ];
+    for (m, field) in cases {
+        let e = m.check().unwrap_err().to_string();
+        assert!(e.contains(field), "{field}: {e}");
+    }
+    let m: MotorSpec = serde_json::from_str(r#"{"slots": 12.0}"#).unwrap();
+    assert_eq!(m.slots, 12);
+    assert!(serde_json::from_str::<MotorSpec>(r#"{"slots": 12.5}"#).is_err());
+    assert!(serde_json::from_str::<MotorSpec>(r#"{"tooth_widht": 5}"#).is_err());
+}
+
+fn thin_arc() -> MotorSpec {
+    MotorSpec { magnet_arc: 0.3, ..ishak() }
+}
+
+#[test]
+fn mesh_covers_the_shape() {
+    use simcraft::motor::mesh::{Region, build, build_part};
+    use std::f64::consts::PI;
+    for (name, s) in [("ishak", ishak()), ("outrunner", outrunner()), ("thin arc", thin_arc()), ("small gap between magnets", MotorSpec { magnet_arc: 0.97, ..ishak() }), ("9/8", MotorSpec { slots: 9, poles: 8, ..Default::default() })] {
+        let m = build(&s).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        println!("{name}: {} nodes, {} triangles, {} divisions, {} steps, repeats {}, smallest angle {:.1}", m.nodes.len(), m.tris.len(), m.divisions, m.steps, m.repeats, m.smallest_angle());
+        assert!(m.smallest_angle() > 10.0, "{name}: {}", m.smallest_angle());
+        let area = |f: &dyn Fn(&Region) -> bool| (0..m.tris.len()).filter(|&t| f(&m.region[t])).map(|t| m.area(t)).sum::<f64>() * 1e6 * m.repeats as f64;
+        let [_, rm, rr, rso, rsh] = s.radii();
+        let ry = s.slot().unwrap().r_yoke;
+        let same = |what: &str, a: f64, b: f64| assert!((a / b - 1.0).abs() < 1e-3, "{name} {what}: {a} instead of {b}");
+        same("magnets", area(&|r| matches!(r, Region::Magnet { .. })), PI * (rm * rm - rr * rr).abs() * s.magnet_arc);
+        same("rotor iron", area(&|r| *r == Region::RotorSteel), PI * (rr * rr - rsh * rsh).abs());
+        same("coils", area(&|r| matches!(r, Region::Coil { .. })), s.coil_space().unwrap() * s.slots as f64);
+        same("one half slot", area(&|r| *r == Region::Coil { slot: 0, h: 1 }), s.coil_space().unwrap() / 2.0 * m.repeats as f64);
+        assert!(area(&|r| *r == Region::StatorSteel) > PI * (rso * rso - ry * ry).abs());
+        let ring = PI * (m.ring_radii[0].powi(2) - m.ring_radii[1].powi(2)).abs() * 1e6;
+        let far = [rso, rsh].map(|r| r * r);
+        same("everything", area(&|_| true), PI * (far[0] - far[1]).abs() - ring);
+        assert!(m.divisions.is_multiple_of(s.poles as usize * m.steps));
+        assert_eq!((m.pairs.is_empty(), m.ring_stator.len()), (m.repeats == 1, 2 * m.part_divisions));
+        let whole = build_part(&s, true).unwrap();
+        assert_eq!(whole.tris.len(), m.tris.len() * m.repeats as usize);
+    }
+}
+
+mod field {
+    use super::*;
+    use simcraft::fem::Progress;
+    use simcraft::fields::MU0;
+    use simcraft::material::{M19_BH, Material, library};
+    use simcraft::motor::mesh::{MotorMesh, Region, build, build_part};
+    use simcraft::motor::solve::{FieldProblem, Material2d};
+    use simcraft::motor::steel::Steel;
+    use std::f64::consts::PI;
+
+    fn m19() -> Material {
+        library().into_iter().find(|m| m.name.contains("M19")).unwrap()
+    }
+    fn iron(mu: f64) -> Material {
+        Material { bh_curve: vec![], relative_permeability: mu, ..m19() }
+    }
+    fn plain(m: &MotorMesh, steel: bool) -> Vec<Material2d> {
+        m.region.iter().map(|r| Material2d { steel: (steel && matches!(r, Region::StatorSteel | Region::RotorSteel)).then_some(0), nu: 1.0 / MU0, remanence: [0.0; 2] }).collect()
+    }
+
+    /// Everything inside the magnets' radius is magnetised one way, μ = μ0 everywhere, in a uniform field:
+    /// the torque on it is M × B per volume.
+    #[test]
+    fn magnet_in_a_uniform_field() {
+        let s = MotorSpec { slots: 6, poles: 2, magnet_arc: 1.0, coil_span: 1, ..Default::default() };
+        let m = build_part(&s, true).unwrap();
+        let [_, rm, rr, ro, _] = s.radii().map(|r| r * 1e-3);
+        let (br, b0) = (1.2, 0.5);
+        let mut mat = plain(&m, false);
+        for (t, r) in m.region.iter().enumerate() {
+            if matches!(r, Region::Magnet { .. }) {
+                mat[t].remanence = [br, 0.0];
+            }
+        }
+        let area = PI * (rm * rm - rr * rr);
+        for quarter in 0..4 {
+            let shift = m.divisions / 8 + quarter * m.divisions / 4;
+            let turn = 2.0 * PI * shift as f64 / m.divisions as f64;
+            let mut p = FieldProblem::new(&m, vec![], plain(&m, false));
+            p.mat = m.region.iter().zip(&mat).map(|(_, x)| Material2d { steel: None, nu: x.nu, remanence: x.remanence }).collect();
+            // uniform field along y plus the magnet's own dipole field at the outer edge; zero at the shaft side
+            // is replaced by the field inside a uniformly magnetised ring
+            let (s1, c1) = turn.sin_cos();
+            let edge = move |q: [f64; 2]| {
+                let r = q[0].hypot(q[1]);
+                if r > 0.9 * ro {
+                    // A = −B0·x for a field along y; dipole moment per length m = Br/μ0 · area
+                    -b0 * q[0] + br * area / (2.0 * PI) * (c1 * q[1] - s1 * q[0]) / (r * r)
+                } else {
+                    // in the rotor's frame: the outer field turned back; a ring magnetised one way has no field in its hole
+                    -b0 * (q[0] * c1 - q[1] * s1)
+                }
+            };
+            p.edge_value = Some(Box::new(edge));
+            let f = p.solve(shift, &vec![0.0; m.tris.len()], true, None, None, Progress::noop()).unwrap();
+            let exact = br / MU0 * area * b0 * c1;
+            let t = p.torque(&f);
+            println!("turn {:.0}°: {t:.3} of {exact:.3}", turn.to_degrees());
+            assert!((t / exact - 1.0).abs() < 1e-3, "{t} instead of {exact}");
+        }
+    }
+
+    /// Field of magnets in a gap without slots, iron of infinite permeability (Zhu & Howe 1993), radial
+    /// magnetisation: potential of each harmonic solved from its boundary conditions.
+    #[test]
+    fn gap_field_without_slots() {
+        for s in [ishak(), outrunner(), thin_arc()] {
+            let s = MotorSpec { magnetization: simcraft::motor::Magnetization::Radial, recoil_permeability: 1.05, ..s };
+            let m = build(&s).unwrap();
+            let pp = s.poles as f64 / 2.0;
+            let mut mat = plain(&m, true);
+            for (t, r) in m.region.iter().enumerate() {
+                if let Region::Coil { .. } = r {
+                    mat[t].steel = Some(0);
+                }
+                if let Region::Magnet { pole } = r {
+                    mat[t].nu = 1.0 / (MU0 * s.recoil_permeability);
+                    let _ = pole;
+                }
+                // fill the slot openings
+                let p = m.corners(t);
+                let c = (p[0][0] + p[1][0] + p[2][0]).hypot(p[0][1] + p[1][1] + p[2][1]) / 3.0 * 1e3;
+                if t < m.stator_tris && s.outward() * (c - s.radii()[0]) > 0.0 {
+                    mat[t].steel = Some(0);
+                }
+            }
+            simcraft::motor::run::magnetise(&m, &s, &mut mat);
+            let p = FieldProblem::new(&m, vec![Steel::new(&iron(1e7), 1.0).unwrap()], mat);
+            let f = p.solve(0, &vec![0.0; m.tris.len()], true, None, None, Progress::noop()).unwrap();
+            // first harmonic of B_r at the stator side of the ring, from A on that circle
+            let r = m.ring_radii[1];
+            let l = m.ring_stator.len();
+            let (mut c, mut d) = (0.0, 0.0);
+            for (k, i) in m.ring_stator.iter().enumerate() {
+                let t = pp * PI * k as f64 / m.divisions as f64;
+                c += f.a[*i as usize] * t.cos() * 2.0 / l as f64;
+                d += f.a[*i as usize] * t.sin() * 2.0 / l as f64;
+            }
+            let got = c.hypot(d) * pp / r;
+            // exact: scalar potential in magnet (μr) and air between iron at Rr and Rs, source M_n = first harmonic of Br
+            let [rs, rm, rr, ..] = s.radii().map(|x| x * 1e-3);
+            let bn = 4.0 / PI * s.remanence * (s.magnet_arc * PI / 2.0).sin();
+            let exact = radial_harmonic(pp, bn, s.recoil_permeability, rs, rm, rr, r);
+            println!("{}/{}: {got:.5} T, exact {exact:.5} T", s.slots, s.poles);
+            assert!((got / exact - 1.0).abs() < 0.01, "{got} instead of {exact}");
+        }
+    }
+
+    /// φ = particular + homogeneous in the magnet, homogeneous in the air, zero at both irons. Solved as a
+    /// 4 × 4 system, so that it shares nothing with the code under test.
+    fn radial_harmonic(p: f64, bn: f64, mu: f64, rs: f64, rm: f64, rr: f64, r: f64) -> f64 {
+        // ∇·(μr ∇φ) = ∇·(Br)/μ0 with Br = bn r̂ cos pθ: φ_part = bn r / (μr (1 − p²)) (φ in T·m)
+        let c = bn / (mu * (1.0 - p * p));
+        let part = |x: f64| c * x;
+        // unknowns: magnet a (r/rm)^p + b (r/rm)^-p; air d, e
+        let g = |x: f64, s: f64| (x / rm).powf(s * p);
+        let mut m = [
+            [g(rr, 1.0), g(rr, -1.0), 0.0, 0.0, -part(rr)],
+            [0.0, 0.0, g(rs, 1.0), g(rs, -1.0), 0.0],
+            [1.0, 1.0, -1.0, -1.0, -part(rm)],
+            // B_r continuous: −μr φ' + bn (magnet) = −φ' (air)
+            [-mu * p / rm, mu * p / rm, p / rm, -p / rm, mu * c - bn],
+        ];
+        for i in 0..4 {
+            let k = (i..4).max_by(|&a, &b| m[a][i].abs().total_cmp(&m[b][i].abs())).unwrap();
+            m.swap(i, k);
+            for j in 0..4 {
+                if j != i {
+                    let q = m[j][i] / m[i][i];
+                    for l in 0..5 {
+                        m[j][l] -= q * m[i][l];
+                    }
+                }
+            }
+        }
+        let (d, e) = (m[2][4] / m[2][2], m[3][4] / m[3][3]);
+        (p / r * (d * g(r, 1.0) - e * g(r, -1.0))).abs()
+    }
+
+    /// A given flux around a steel ring: H·r is the same at every radius, and B follows from the curve.
+    #[test]
+    fn saturated_ring() {
+        let s = MotorSpec { rotor_yoke_diameter: 10.0, ..Default::default() };
+        let m = build_part(&s, true).unwrap();
+        // everything becomes steel except the ring in the gap; potential 0 at the shaft side and Φ at the outer edge
+        let steel = Steel::new(&m19(), 1.0).unwrap();
+        let mat = m.region.iter().map(|_| Material2d { steel: Some(0), nu: 1.0 / MU0, remanence: [0.0; 2] }).collect();
+        let mut p = FieldProblem::new(&m, vec![steel.clone()], mat);
+        let phi = 0.055; // Wb/m, about 1.5 T mean
+        let ro = s.radii()[3] * 1e-3;
+        p.edge_value = Some(Box::new(move |q| if q[0].hypot(q[1]) > 0.9 * ro { phi } else { 0.0 }));
+        let f = p.solve(0, &vec![0.0; m.tris.len()], false, None, None, Progress::noop()).unwrap();
+        // B(r) from H·r = c with c chosen to carry the flux
+        let [r1, r2] = m.ring_radii;
+        let rsh = s.radii()[4] * 1e-3;
+        let b_of = |h: f64| { let (mut lo, mut hi) = (0.0, 5.0); for _ in 0..80 { let x = 0.5 * (lo + hi); if steel.h(x).0 < h { lo = x } else { hi = x } } lo };
+        let flux = |c: f64| { let n = 4000; (0..n).map(|i| { let r = rsh + (ro - rsh) * (i as f64 + 0.5) / n as f64; (if r > r1 && r < r2 { MU0 * c / r } else { b_of(c / r) }) * (ro - rsh) / n as f64 }).sum::<f64>() };
+        let (mut lo, mut hi) = (0.0, 1e5);
+        for _ in 0..60 { let c = 0.5 * (lo + hi); if flux(c) < phi { lo = c } else { hi = c } }
+        let mut worst: f64 = 0.0;
+        for t in (0..m.tris.len()).step_by(37) {
+            let c = m.corners(t);
+            let r = (0..3).map(|k| c[k][0]).sum::<f64>().hypot((0..3).map(|k| c[k][1]).sum::<f64>()) / 3.0;
+            let b = p.flux(&f, t).iter().map(|b| b[0].hypot(b[1])).sum::<f64>() / 3.0;
+            worst = worst.max((b / b_of(lo / r) - 1.0).abs());
+        }
+        println!("H·r = {lo:.1} A, {} Newton steps, largest difference {:.3} %", f.newton, worst * 100.0);
+        assert!(worst < 0.005, "{worst}");
+    }
+
+    /// The motor's own sparse solver against the general one.
+    #[test]
+    fn sparse_solver_agrees() {
+        use simcraft::motor::sparse2d::Pattern;
+        use simcraft::sparse::{Factor, NodeSparse};
+        let n = 40;
+        let id = |i: usize, j: usize| (i * n + j) as u32;
+        let mut edges = vec![(id(0, 3), id(n - 1, 5))];
+        for i in 0..n {
+            for j in 0..n {
+                if i + 1 < n { edges.push((id(i, j), id(i + 1, j))); }
+                if j + 1 < n { edges.push((id(i, j), id(i, j + 1))); }
+            }
+        }
+        let at: Vec<[f64; 2]> = (0..n * n).map(|k| [(k / n) as f64, (k % n) as f64]).collect();
+        let p = Pattern::new(n * n, &edges, &at);
+        let (mut v, mut k) = (p.zeros(), NodeSparse::new_with_edges(n * n, &[], &edges, 1));
+        for (q, &(a, b)) in edges.iter().enumerate() {
+            let w = 1.0 + (q * 7919 % 13) as f64;
+            for (r, c, s) in [(a, a, w), (b, b, w), (a, b, -w)] {
+                v[p.place(r, c)] += s;
+                k.add_block(r as usize, c as usize, &[s]);
+                if r != c { k.add_block(c as usize, r as usize, &[s]); }
+            }
+        }
+        v[p.place(7, 7)] += 1.0;
+        k.add_block(7, 7, &[1.0]);
+        let f: Vec<f64> = (0..n * n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
+        let (x, y) = (p.factor(&v).unwrap().solve(&f), Factor::new(&k, usize::MAX, f64::MAX).unwrap().unwrap().solve(&f));
+        let big = y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(x.iter().zip(&y).all(|(a, b)| (a - b).abs() < 1e-9 * big));
+        let mut back = vec![0.0; n * n];
+        p.product(&v, &x, &mut back);
+        assert!(back.iter().zip(&f).all(|(a, b)| (a - b).abs() < 1e-7));
+        assert!(p.factor_entries() < 40_000, "{}", p.factor_entries());
+    }
+
+    #[test]
+    fn steel_curve_passes_its_points() {
+        let s = Steel::new(&m19(), 1.0).unwrap();
+        for [h, b] in M19_BH {
+            assert!((s.h(b).0 / h - 1.0).abs() < 0.02, "{b} T: {} instead of {h}", s.h(b).0);
+        }
+        let mut last = 0.0;
+        for i in 1..3000 {
+            let (h, d) = s.h(i as f64 * 1e-3);
+            assert!(h > last && d > 0.0);
+            last = h;
+        }
+        let bad = Material { bh_curve: vec![[10.0, 1.0], [5.0, 1.2]], ..m19() };
+        assert!(Steel::new(&bad, 1.0).is_err());
+    }
+}
+
+mod runs {
+    use super::*;
+    use simcraft::fem::{Cancelled, Progress};
+    use simcraft::material::{Material, library};
+    use simcraft::motor::Quality;
+    use simcraft::motor::run::{MotorResult, run};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn solve(s: &MotorSpec) -> MotorResult {
+        run(s, &library(), Progress::noop()).unwrap()
+    }
+    fn coarse(s: MotorSpec) -> MotorSpec {
+        MotorSpec { mesh_quality: Quality::Coarse, steps: 12, ..s }
+    }
+    fn close(a: f64, b: f64, tol: f64) {
+        assert!((a - b).abs() <= tol * b.abs(), "{a} and {b} differ by {:.3} %", 100.0 * (a / b - 1.0));
+    }
+
+    /// Work done by the current equals the work of the torque.
+    #[test]
+    fn energy_balances() {
+        let mut linear: Vec<Material> = library();
+        linear.iter_mut().for_each(|m| m.bh_curve.clear());
+        for s in [ishak(), outrunner(), MotorSpec { slots: 9, poles: 8, ..coarse(ishak()) }, MotorSpec { layers: 1, advance_angle: 20.0, ..ishak() }] {
+            for (lib, tol) in [(&linear, 0.005), (&library(), 0.01)] {
+                let r = run(&s, lib, Progress::noop()).unwrap();
+                let (a, b) = (r.get("Average torque").unwrap(), r.get("Torque from EMF and current").unwrap());
+                println!("{}/{}: {a:.4} N·m, {b:.4} N·m, {:.1} s, {:?}", s.slots, s.poles, r.seconds, r.warnings);
+                assert!(a > 0.0);
+                close(a, b, tol);
+            }
+        }
+    }
+
+    #[test]
+    fn cogging_averages_zero_and_scales() {
+        let s = coarse(ishak());
+        let r = solve(&s);
+        assert!(r.get("Average cogging torque").unwrap().abs() < 0.01 * r.get("Cogging torque").unwrap(), "{}", r.get("Average cogging torque").unwrap());
+        // steel stays the same, so EMF follows speed and torque follows length
+        let fast = solve(&MotorSpec { speed_rpm: 2.0 * s.speed_rpm, ..s.clone() });
+        close(fast.get("Back-EMF, first harmonic").unwrap(), 2.0 * r.get("Back-EMF, first harmonic").unwrap(), 1e-9);
+        assert!(fast.get("Stator iron loss").unwrap() > 2.0 * r.get("Stator iron loss").unwrap());
+        let long = solve(&MotorSpec { length: 2.0 * s.length, ..s.clone() });
+        close(long.get("Average torque").unwrap(), 2.0 * r.get("Average torque").unwrap(), 1e-9);
+        // torque per amp and volts per speed are the same constant, but for saturation
+        let (kt, l) = (r.get("Torque constant").unwrap(), r.get("Magnet flux linkage").unwrap());
+        close(kt, 1.5 * 5.0 * l, 0.03);
+        // two layers of parallel wire: half the volts, a quarter of the ohms
+        let par = solve(&MotorSpec { parallel_paths: 2, current: 2.0 * s.current, ..s.clone() });
+        close(par.get("Average torque").unwrap(), r.get("Average torque").unwrap(), 1e-6);
+        close(par.get("Phase resistance").unwrap(), r.get("Phase resistance").unwrap() / 4.0, 1e-9);
+    }
+
+    /// The folded curve must equal the torque solved directly 60° later.
+    #[test]
+    fn torque_repeats_every_60_degrees() {
+        use simcraft::motor::{mesh::build, run::Machine};
+        let s = coarse(ishak());
+        let m = build(&s).unwrap();
+        let lib = library();
+        let k = Machine::new(&s, &m, lib.iter().find(|x| x.name == s.steel).unwrap()).unwrap();
+        // 60 electrical degrees are a sixth of a pole pair
+        let sixth = m.divisions / (s.poles as usize / 2) / 6;
+        assert_eq!(m.divisions % (3 * s.poles as usize), 0);
+        for at in [7, 31] {
+            let t = |i| k.torque(&k.solve(i, [0.0; 3], None, Progress::noop()).unwrap());
+            let (a, b) = (t(at), t(at + sixth));
+            assert!((a - b).abs() < 1e-3, "{a} {b}");
+        }
+        let i = |a: f64| [0.0, 120.0, 240.0].map(|p: f64| 10.0 * (a - p).to_radians().cos());
+        // the winding's order decides whether the field turns with the rotor for +60° or -60° of current
+        let t = |shift, a| k.torque(&k.solve(shift, i(a), None, Progress::noop()).unwrap());
+        let a = t(7, 25.0);
+        let (b, c) = (t(7 + sixth, 85.0), t(7 + sixth, -35.0));
+        assert!((a - b).abs().min((a - c).abs()) < 2e-3 * a.abs(), "{a} {b} {c}");
+    }
+
+    #[test]
+    fn no_current_cancel_and_threads() {
+        let s = coarse(ishak());
+        let r = solve(&MotorSpec { current: 0.0, ..s.clone() });
+        assert!(r.get("Torque constant").is_none() && r.get("Average torque").is_none() && r.get("Cogging torque").is_some());
+        let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| solve(&s));
+        let many = solve(&s);
+        for (a, b) in one.quantities.iter().zip(&many.quantities) {
+            assert_eq!((a.name, a.value), (b.name, b.value));
+        }
+        let stop = AtomicBool::new(false);
+        let cb = |f: f64, _: &str| if f > 0.2 { stop.store(true, Ordering::Relaxed) };
+        let e = run(&s, &library(), Progress::new(&stop, &cb)).err().unwrap();
+        assert!(e.is::<Cancelled>(), "{e:#}");
+        let e = run(&MotorSpec { steel: "Cheese".into(), ..s }, &library(), Progress::noop()).err().unwrap().to_string();
+        assert!(e.contains("M19"), "{e}");
+    }
+}
+
+/// Machine A of Ishak, Zhu & Howe (2005) against its published numbers. The ranges were fixed before the first run,
+/// except that EMF was then compared with the formula's 15.39 V; see the design for that correction.
+mod measured {
+    use super::*;
+    use rayon::prelude::*;
+    use simcraft::fem::Progress;
+    use simcraft::material::library;
+    use simcraft::motor::Quality;
+    use simcraft::motor::mesh::build;
+    use simcraft::motor::run::{Machine, run};
+
+    #[test]
+    fn matches_the_published_motor() {
+        let s = ishak();
+        let lib = library();
+        let r = run(&s, &lib, Progress::noop()).unwrap();
+        let get = |n: &str| r.get(n).unwrap();
+        let mut perfect = library();
+        perfect.iter_mut().for_each(|m| (m.bh_curve, m.relative_permeability) = (vec![], 1e5));
+        let ideal = run(&MotorSpec { current: 0.0, mesh_quality: Quality::Coarse, ..s.clone() }, &perfect, Progress::noop()).unwrap();
+        // highest torque with 10 A through two phases in series
+        let m = build(&s).unwrap();
+        let k = Machine::new(&s, &m, lib.iter().find(|x| x.name == s.steel).unwrap()).unwrap();
+        let t: Vec<f64> = (0..m.steps).into_par_iter().map(|i| k.torque(&k.solve(i * k.stride(), [10.0, -10.0, 0.0], None, Progress::noop()).unwrap()).abs()).collect();
+        let highest = t.iter().fold(0.0f64, |a, b| a.max(*b));
+        println!("EMF {:.2?} V, resistance {:.3} Ω, mutual {:.3} mH, {:.1} s", &r.emf_harmonics[..4], get("Phase resistance"), 1e3 * get("Mutual inductance"), r.seconds);
+        let mut bad = vec![];
+        for (what, v, lo, hi) in [
+            ("EMF first harmonic [V]", get("Back-EMF, first harmonic"), 14.53 * 0.95, 14.53 * 1.05),
+            ("EMF with ideal steel [V]", ideal.get("Back-EMF, first harmonic").unwrap(), 15.39 * 0.99, 15.39 * 1.01),
+            ("torque, two phases at 10 A [N·m]", highest, 5.8, 6.6),
+            ("cogging peak [N·m]", 0.5 * get("Cogging torque"), 0.07, 0.15),
+            ("self inductance [mH]", 1e3 * get("Self inductance"), 2.8, 3.6),
+        ] {
+            println!("{what}: {v:.4}, accepted {lo:.3} to {hi:.3}");
+            if !(v >= lo && v <= hi) {
+                bad.push(what);
+            }
+        }
+        assert!(bad.is_empty(), "outside the accepted range: {bad:?}");
+    }
+
+    #[test]
+    fn normal_mesh_is_fine_enough() {
+        for s in [ishak(), outrunner()] {
+            let r = [Quality::Normal, Quality::Fine].map(|q| run(&MotorSpec { mesh_quality: q, steps: 12, ..s.clone() }, &library(), Progress::noop()).unwrap());
+            for r in &r {
+                println!("{} nodes, {:.1} s: torque {:.4}, cogging {:.4}", r.mesh.nodes.len(), r.seconds, r.get("Average torque").unwrap(), r.get("Cogging torque").unwrap());
+            }
+            let d = |n: &str| (r[0].get(n).unwrap() / r[1].get(n).unwrap() - 1.0).abs();
+            assert!(d("Average torque") < 0.01 && d("Cogging torque") < 0.1);
+        }
+    }
+}
+
+/// Through the tools that the window, MCP and `simcraft run` share.
+mod app {
+    use serde_json::{Value, json};
+    use simcraft::batch::{self, Options};
+    use simcraft::session::{Shared, new_core};
+
+    fn call(c: &Shared, tool: &str, a: Value) -> Value {
+        let o = c.call(tool, &a).unwrap_or_else(|e| panic!("{tool}: {e:#}"));
+        serde_json::from_str(&o.text).unwrap_or(json!(o.text))
+    }
+    fn refused(c: &Shared, tool: &str, a: Value) -> String {
+        format!("{:#}", c.call(tool, &a).err().unwrap_or_else(|| panic!("{tool} should refuse")))
+    }
+    fn quantity(v: &Value, name: &str) -> f64 {
+        v["quantities"].as_array().unwrap().iter().find(|q| q["name"] == json!(name)).unwrap_or_else(|| panic!("{name}"))["value"].as_f64().unwrap()
+    }
+    /// Fast settings for tests of everything around the solver.
+    fn quick() -> Value {
+        json!({"mesh_quality": "coarse", "steps": 8})
+    }
+
+    #[test]
+    fn set_solve_read_undo_and_projects() {
+        let c = new_core();
+        // a motor without any 3D body is work worth saving and handing over
+        assert!(!c.session.lock().unwrap().model.has_parts());
+        let r = call(&c, "set_motor", quick());
+        assert!(c.session.lock().unwrap().model.has_parts());
+        assert!(refused(&c, "render_image", json!({"field": "cheese"})).contains("unknown field"));
+        assert!((r["winding_factor"].as_f64().unwrap() - 0.933).abs() < 1e-3, "{r}");
+        assert!(refused(&c, "get_results", json!({})).contains("solve"));
+        assert!(c.call("render_image", &json!({})).unwrap().image_png.is_some()); // the shape, before solving
+        let first = call(&c, "solve", json!({}));
+        let t = quantity(&first, "Average torque");
+        assert!(t > 0.5, "{t}");
+        let got = call(&c, "get_results", json!({}));
+        assert_eq!(quantity(&got, "Average torque"), t);
+        assert!(got["stale"].is_null() && got["curves"]["series"].as_object().unwrap().len() == 4, "{}", got["curves"]);
+        let img = c.call("render_image", &json!({"position": 3, "width": 500, "height": 500})).unwrap();
+        assert!(img.text.contains("position 3 of") && img.image_png.unwrap().len() > 5000);
+        assert!(refused(&c, "render_image", json!({"position": 99})).contains("position"));
+        assert!(refused(&c, "render_image", json!({"field": "von_mises"})).contains("magnetic_flux_density"));
+        for tool in ["probe", "plot_path", "export_vtk", "fatigue_life", "topology_optimize", "mesh_convergence"] {
+            let e = refused(&c, tool, json!({"point": [0, 0, 0]}));
+            assert!(e.contains("3D"), "{tool}: {e}");
+        }
+        // a wrong value changes nothing
+        for (bad, word) in [(json!({"tooth_width": 40}), "tooth_width"), (json!({"slots": 10}), "slots"), (json!({"tooth_widht": 5}), "tooth_widht"), (json!({"steel": "Cheese"}), "Cheese")] {
+            assert!(refused(&c, "set_motor", bad).contains(word));
+        }
+        assert!(call(&c, "get_results", json!({}))["stale"].is_null());
+        call(&c, "set_motor", json!({"air_gap": 1.0}));
+        assert!(call(&c, "get_results", json!({}))["stale"].is_string());
+        call(&c, "undo", json!({}));
+        let m = call(&c, "get_model", json!({}));
+        assert_eq!((m["motor"]["air_gap"].as_f64(), m["motor_results"].as_str()), (Some(0.8), Some("available")));
+        // another steel under the same name also makes the result old
+        call(&c, "define_material", json!({"name": "Electrical Steel (M19)", "based_on": "Electrical Steel (M19)", "bh_curve": [[100, 0.8], [1000, 1.3], [10000, 1.7]]}));
+        assert!(call(&c, "get_results", json!({}))["stale"].is_string());
+        assert!(refused(&c, "define_material", json!({"name": "X", "bh_curve": [[100, 1.0], [50, 1.2]]})).contains("rise"));
+
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("m.simcraft").to_string_lossy().to_string();
+        call(&c, "save_project", json!({"path": p}));
+        let c2 = new_core();
+        call(&c2, "open_project", json!({"path": p}));
+        assert_eq!(call(&c2, "get_model", json!({}))["motor"], call(&c, "get_model", json!({}))["motor"]);
+        assert!(refused(&c2, "get_results", json!({})).contains("solve"));
+        // files from before the motor existed
+        std::fs::write(&p, json!({"simcraft": 1, "model": {"bodies": [], "loads": []}}).to_string()).unwrap();
+        call(&c2, "open_project", json!({"path": p}));
+        assert!(call(&c2, "get_model", json!({}))["motor"].is_null());
+        call(&c2, "set_analysis", json!({"type": "motor"}));
+        assert!(refused(&c2, "solve", json!({})).contains("set_motor"));
+        assert_eq!(call(&c2, "preflight", json!({}))["ready"], json!(false));
+        let html = d.path().join("r.html").to_string_lossy().to_string();
+        call(&c, "make_report", json!({"path": html, "checks": [{"response": "quantity:Cogging torque", "op": "<=", "value": 100}]}));
+        let h = std::fs::read_to_string(&html).unwrap();
+        assert!(h.contains("PASS") && h.contains("Average torque") && h.contains("Back-EMF") && h.contains("tooth_width"));
+        // the 3D model is still there and separate
+        call(&c, "add_box", json!({"name": "B", "size": [10, 10, 10]}));
+        call(&c, "set_analysis", json!({"type": "modal"}));
+        assert!(refused(&c, "get_results", json!({})).contains("solve"));
+    }
+
+    #[test]
+    fn studies_vary_the_motor() {
+        let c = new_core();
+        call(&c, "set_motor", quick());
+        let t = call(&c, "list_parameter_targets", json!({})).to_string();
+        assert!(t.contains("motor.tooth_width") && t.contains("quantity:Cogging torque"));
+        // 10 slots cannot be wound, 9 and 12 can; the study goes on
+        let s = call(&c, "run_parameter_study", json!({"parameters": [{"target": "motor.slots", "min": 9, "max": 12, "steps": 4}], "responses": ["quantity:Average torque", "mass"]}));
+        let runs = s["runs"].as_array().unwrap();
+        assert_eq!(runs.iter().map(|r| r["error"].is_null()).collect::<Vec<_>>(), [true, false, false, true], "{s}");
+        assert!(runs[1].to_string().contains("equal phases"), "{}", runs[1]);
+        let o = call(&c, "optimize_design", json!({"parameters": [{"target": "motor.slot_opening", "min": 1.0, "max": 5.0}, {"target": "motor.tooth_width", "min": 4.0, "max": 9.0}],
+            "objective": {"response": "quantity:Average torque", "goal": "maximize"}, "constraints": [{"response": "quantity:Cogging torque", "op": "<=", "value": 0.05}], "max_evaluations": 12}));
+        let best = o["runs"].as_array().unwrap().iter().filter(|r| r["feasible"] == json!(true)).count();
+        assert!(best > 0, "{o}");
+        call(&c, "apply_design", json!({}));
+        let r = call(&c, "solve", json!({}));
+        assert!(quantity(&r, "Cogging torque") <= 0.05 + 1e-9);
+        assert!(refused(&c, "run_parameter_study", json!({"parameters": [{"target": "motor.colour", "min": 1, "max": 2}], "responses": ["mass"]})).contains("tooth_width"));
+    }
+
+    #[test]
+    fn batch_checks_a_motor() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |limit: f64| {
+            let case = json!({"id": "m", "steps": [{"op": "set_motor", "mesh_quality": "coarse", "steps": 8}], "render": ["magnetic_flux_density"],
+                "checks": [{"name": "cogging", "quantity": "Cogging torque", "op": "<=", "value": limit}]});
+            std::fs::write(d.path().join("c.json"), case.to_string()).unwrap();
+            batch::run(&Options { case: d.path().join("c.json"), out: d.path().join("out"), root: d.path().to_path_buf(), gpu: false, scripts: false })
+        };
+        let good = run(10.0);
+        assert_eq!(good.exit_code, 0, "{}", good.result);
+        assert!(good.result["curves"]["series"].is_object() && d.path().join("out/m_magnetic_flux_density.png").exists());
+        assert_eq!(run(1e-6).exit_code, 1);
+    }
+}

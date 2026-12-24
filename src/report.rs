@@ -17,8 +17,11 @@ use std::fmt::Write;
 pub struct ReportInput<'a> {
     pub title: String,
     pub model: &'a Model,
-    pub mesh: &'a Mesh,
+    /// Not needed for a motor.
+    pub mesh: Option<&'a Mesh>,
     pub results: Option<&'a Results>,
+    /// Shown instead of the 3D model when the analysis is a motor.
+    pub motor: Option<&'a crate::motor::MotorResult>,
     pub display: &'a Display,
     pub study: Option<&'a Study>,
     pub plan: Option<&'a Plan>,
@@ -158,7 +161,6 @@ img{width:100%;border:1px solid var(--line);border-radius:8px}figcaption{color:v
 
 pub fn build_html(inp: &ReportInput) -> Result<String> {
     let m = inp.model;
-    let mesh = inp.mesh;
     let mut h = String::new();
     let _ = write!(h, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{CSS}</style></head><body><main>", esc(&inp.title));
     let _ = write!(h, "<h1>{}</h1><div class=\"meta\">{} · {} · generated {} by SimCraft {}</div>", esc(&inp.title), esc(m.analysis.kind.label()), esc(inp.project.as_deref().unwrap_or("unsaved project")), now_utc(), env!("CARGO_PKG_VERSION"));
@@ -166,170 +168,10 @@ pub fn build_html(inp: &ReportInput) -> Result<String> {
         h += "<p class=\"warn\">⚠ The setup changed after these results were computed; solve again before relying on them.</p>";
     }
 
-    // summary cards
-    let summary = inp.results.map(|r| r.summary(mesh));
-    h += "<div class=\"cards\">";
-    let card = |h: &mut String, k: &str, v: String| {
-        let _ = write!(h, "<div class=\"card\"><div class=\"k\">{}</div><div class=\"v\">{}</div></div>", esc(k), v);
-    };
-    card(&mut h, "Analysis", esc(m.analysis.kind.label()));
-    card(&mut h, "Elements", format!("{}", mesh.elems.len()));
-    if let Some(r) = inp.results {
-        card(&mut h, "Mass", format!("{} kg", num(r.info.mass_kg)));
-        card(&mut h, "Solve time", format!("{} s", num(r.info.seconds)));
-    }
-    h += "</div>";
-
-    // checks
-    let mut checks = inp.checks.clone();
-    let mut default_check = false;
-    if checks.is_empty() && inp.results.is_some_and(|r| r.has(Field::SafetyFactor)) {
-        checks.push(Constraint { response: "min:safety_factor".into(), op: ">=".into(), value: 1.0 });
-        default_check = true;
-    }
-    if let (Some(sum), Some(r), false) = (&summary, inp.results, checks.is_empty()) {
-        h += "<h2>Checks</h2><table><tr><th>Check</th><th>Limit</th><th>Result</th><th>Status</th></tr>";
-        let mut all = true;
-        for c in &checks {
-            let v = crate::study::response(sum, r.info.mass_kg, mesh.volume_mm3(), &c.response);
-            let (val, ok) = match v {
-                Ok(x) => (num(x), if c.op.starts_with('<') { x <= c.value } else { x >= c.value }),
-                Err(_) => ("—".into(), false),
-            };
-            all &= ok;
-            let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{} {}</td><td class=\"n\">{val}</td><td class=\"{}\">{}</td></tr>", esc(&c.response), esc(&c.op.replace("<=", "≤").replace(">=", "≥")), num(c.value), if ok { "pass" } else { "fail" }, if ok { "PASS" } else { "FAIL" });
-        }
-        h += "</table>";
-        let _ = write!(h, "<p class=\"{}\">{}</p>", if all { "pass" } else { "fail" }, if all { "All checks passed." } else { "One or more checks failed." });
-        if default_check {
-            h += "<p class=\"meta\">Default check (yield safety factor ≥ 1). Pass your own limits to make_report to replace it.</p>";
-        }
-    }
-
-    // views
-    h += "<h2>Views</h2><div class=\"figs\">";
-    let hl: HashSet<u32> = HashSet::new();
-    let mut views: Vec<(Display, &str, String)> = Vec::new();
-    let mut setup = inp.display.clone();
-    setup.show_results = false;
-    setup.section = None;
-    setup.dark = false;
-    views.push((setup, "iso", "Model, supports and loads".into()));
-    if let Some(r) = inp.results {
-        let mut d = inp.display.clone();
-        d.dark = false;
-        d.show_results = true;
-        // structural results lead with stress; otherwise use the field shown in the app
-        let f = if r.has(Field::VonMises) && r.modes.is_empty() {
-            Field::VonMises
-        } else if r.has(d.field) {
-            d.field
-        } else {
-            r.available_fields().first().copied().unwrap_or(Field::TotalDeformation)
-        };
-        d.field = f;
-        let label = format!("{} [{}]", f.label(), f.unit());
-        views.push((d.clone(), "iso", format!("{label} — isometric")));
-        views.push((d.clone(), "front", format!("{label} — front")));
-        if r.has(Field::TotalDeformation) && f != Field::TotalDeformation && r.modes.is_empty() {
-            let mut dd = d.clone();
-            dd.field = Field::TotalDeformation;
-            views.push((dd, "iso", "Total Deformation [mm] — isometric".into()));
-        } else {
-            views.push((d, "top", format!("{label} — top")));
-        }
-    }
-    for (d, view, caption) in views {
-        let scene = render::build_scene(mesh, m, inp.results, &d, &hl, 1.0);
-        let mut cam = Camera::default();
-        cam.set_view(view);
-        cam.fit(scene.lo, scene.hi, 900.0, 560.0);
-        let unit = if d.show_results { d.field.unit() } else { "" };
-        let png = render::render_png(&scene, &cam, 900, 560, d.show_mesh, unit, false)?;
-        h += &png_tag(&png, &caption);
-    }
-    h += "</div>";
-
-    // geometry & materials
-    h += "<h2>Geometry</h2><table><tr><th>Body</th><th>Role</th><th>Shape</th><th>Material</th></tr>";
-    for b in &m.bodies {
-        let role = match (b.role, b.op) {
-            (Role::Enclosure, _) => "enclosure",
-            (Role::Keep | Role::KeepOut | Role::Start, _) => b.role.label(),
-            (_, Op::Subtract) => "cut",
-            _ => "solid",
-        };
-        let _ = write!(h, "<tr><td>{}</td><td>{role}</td><td>{}</td><td>{}</td></tr>", esc(&b.name), shape_desc(&b.shape), if b.op == Op::Add { esc(&b.material) } else { "—".into() });
-    }
-    h += "</table>";
-    let lib = m.materials();
-    let used: Vec<&crate::material::Material> = lib.iter().filter(|mat| m.bodies.iter().any(|b| b.op == Op::Add && b.material == mat.name)).collect();
-    if !used.is_empty() {
-        h += "<h2>Materials</h2><table><tr><th>Material</th><th>E (GPa)</th><th>ν</th><th>ρ (kg/m³)</th><th>Yield (MPa)</th><th>k (W/m·K)</th><th>α (1/K)</th></tr>";
-        for mat in used {
-            let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>", esc(&mat.name), num(mat.youngs_modulus_gpa), num(mat.poisson_ratio), num(mat.density), num(mat.yield_strength_mpa), num(mat.thermal_conductivity), num(mat.thermal_expansion));
-        }
-        h += "</table>";
-    }
-
-    // loads & mesh
-    h += "<h2>Supports and loads</h2>";
-    if m.loads.is_empty() {
-        h += "<p class=\"meta\">None.</p>";
+    if m.analysis.kind == crate::model::AnalysisType::Motor {
+        motor_part(&mut h, inp)?;
     } else {
-        h += "<table><tr><th>#</th><th>Type</th><th>Definition</th><th>Used</th></tr>";
-        for l in &m.loads {
-            let used = l.load.applies_to(m.analysis.kind);
-            let _ = write!(h, "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", l.id, esc(l.load.label()), esc(&l.load.summary()), if used { "yes" } else { "<span class=\"warn\">ignored by this analysis</span>" });
-        }
-        h += "</table>";
-    }
-    let _ = write!(h, "<h2>Mesh</h2><table><tr><th>Element size</th><th>Elements</th><th>Nodes</th><th>Solid volume</th></tr><tr><td class=\"n\">{} mm</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{} mm³</td></tr></table>", num(mesh.h), mesh.elems.len(), mesh.nodes.len(), num(mesh.volume_mm3()));
-    if !mesh.warnings.is_empty() {
-        let _ = write!(h, "<p class=\"warn\">{}</p>", esc(&mesh.warnings.join("; ")));
-    }
-
-    // results
-    if let (Some(r), Some(sum)) = (inp.results, &summary) {
-        h += "<h2>Results</h2>";
-        if let Some(fields) = sum["fields"].as_object() {
-            h += "<table><tr><th>Result</th><th>Min</th><th>Max</th><th>Unit</th><th>Max at (mm)</th></tr>";
-            for (_, v) in fields {
-                let at = v["max_at_mm"].as_array().map(|a| a.iter().map(|x| num(x.as_f64().unwrap_or(0.0))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{}</td><td class=\"n\">{at}</td></tr>", esc(v["label"].as_str().unwrap_or("")), num(v["min"].as_f64().unwrap_or(0.0)), num(v["max"].as_f64().unwrap_or(0.0)), esc(v["unit"].as_str().unwrap_or("")));
-            }
-            h += "</table>";
-        }
-        if !r.modes.is_empty() {
-            h += "<h3>Modes</h3><table><tr><th>Mode</th><th>Value</th></tr>";
-            for i in 0..r.modes.len() {
-                let _ = write!(h, "<tr><td>{}</td><td>{}</td></tr>", i + 1, esc(&r.step_label(i)));
-            }
-            h += "</table>";
-        }
-        if !r.reactions.is_empty() {
-            h += "<h3>Reactions</h3><table><tr><th>#</th><th>Support</th><th>Value</th></tr>";
-            for rc in &r.reactions {
-                let _ = write!(h, "<tr><td>{}</td><td>{}</td><td class=\"n\">({}, {}, {})</td></tr>", rc.load_id, esc(&rc.label), num(rc.value[0]), num(rc.value[1]), num(rc.value[2]));
-            }
-            h += "</table>";
-        }
-        if !r.quantities.is_empty() {
-            h += "<h3>Quantities</h3><table><tr><th>Quantity</th><th>Value</th><th>Unit</th></tr>";
-            for q in &r.quantities {
-                let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td>{}</td></tr>", esc(&q.name), num(q.value), esc(&q.unit));
-            }
-            h += "</table>";
-        }
-        if r.history.len() > 1 {
-            let _ = write!(h, "<h3>History</h3>{}", svg_chart(&r.history, if r.analysis == crate::model::AnalysisType::NonlinearStructural { "load factor" } else { "time [s]" }, &r.history_label, true));
-        }
-        if !r.warnings.is_empty() {
-            let _ = write!(h, "<h3>Warnings</h3><ul>{}</ul>", r.warnings.iter().map(|w| format!("<li class=\"warn\">{}</li>", esc(w))).collect::<String>());
-        }
-        let _ = write!(h, "<p class=\"meta\">Solver: {} · {} DOF · linear solve {} s · total {} s</p>", esc(&r.info.solver), r.info.dofs, num(r.info.linear_solve_seconds), num(r.info.seconds));
-    } else {
-        h += "<h2>Results</h2><p class=\"meta\">Not solved yet.</p>";
+        model_part(&mut h, inp, inp.mesh.ok_or_else(|| anyhow::anyhow!("no mesh to report on"))?)?;
     }
 
     // study
@@ -387,4 +229,216 @@ pub fn build_html(inp: &ReportInput) -> Result<String> {
     }
     let _ = write!(h, "<footer>Units: mm, N, MPa, °C unless noted. Generated by SimCraft {}.</footer></main></body></html>", env!("CARGO_PKG_VERSION"));
     Ok(h)
+}
+
+/// Table of limits and whether they are met; values that cannot be found fail.
+fn checks_table(h: &mut String, checks: &[Constraint], value: &dyn Fn(&str) -> Result<f64>) {
+    *h += "<h2>Checks</h2><table><tr><th>Check</th><th>Limit</th><th>Result</th><th>Status</th></tr>";
+    let mut all = true;
+    for c in checks {
+        let (val, ok) = match value(&c.response) {
+            Ok(x) => (num(x), if c.op.starts_with('<') { x <= c.value } else { x >= c.value }),
+            Err(_) => ("—".into(), false),
+        };
+        all &= ok;
+        let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{} {}</td><td class=\"n\">{val}</td><td class=\"{}\">{}</td></tr>", esc(&c.response), esc(&c.op.replace("<=", "≤").replace(">=", "≥")), num(c.value), if ok { "pass" } else { "fail" }, if ok { "PASS" } else { "FAIL" });
+    }
+    *h += "</table>";
+    let _ = write!(h, "<p class=\"{}\">{}</p>", if all { "pass" } else { "fail" }, if all { "All checks passed." } else { "One or more checks failed." });
+}
+
+/// The motor's numbers, picture, results and curves.
+fn motor_part(h: &mut String, inp: &ReportInput) -> Result<()> {
+    if let Some(r) = inp.motor {
+        if !inp.checks.is_empty() {
+            let (sum, mass) = (r.summary(), r.get("Active mass").unwrap_or(f64::NAN));
+            checks_table(h, &inp.checks, &|k| crate::study::response(&sum, mass, f64::NAN, k));
+        }
+        *h += "<h2>Section</h2><div class=\"figs\">";
+        let draw = |f| crate::motor::picture::draw(&r.spec, &r.mesh, f, true, 900, 900, false).png(false);
+        *h += &png_tag(&draw(None)?, "Steel grey, magnets red and blue, coils coloured by phase");
+        *h += &png_tag(&draw(Some((r, 0)))?, "Flux density [T] and flux lines at the first rotor position");
+        *h += "</div><h2>Results</h2><table><tr><th>Quantity</th><th>Value</th><th>Unit</th></tr>";
+        for q in &r.quantities {
+            let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td>{}</td></tr>", esc(q.name), num(q.value), esc(q.unit));
+        }
+        *h += "</table>";
+        for c in &r.curves {
+            let pts: Vec<(f64, f64)> = c.points.iter().map(|p| (p[0], p[1])).collect();
+            let _ = write!(h, "<h3>{}</h3>{}", esc(c.name), svg_chart(&pts, "rotor angle [electrical °]", &format!("{} [{}]", c.name, c.unit), true));
+        }
+        if !r.warnings.is_empty() {
+            let _ = write!(h, "<h3>Warnings</h3><ul>{}</ul>", r.warnings.iter().map(|w| format!("<li class=\"warn\">{}</li>", esc(w))).collect::<String>());
+        }
+        let _ = write!(h, "<p class=\"meta\">2D section, stack ends not included · {} nodes · {} rotor positions · {} s</p>", r.mesh.nodes.len(), r.mesh.steps, num(r.seconds));
+    } else {
+        *h += "<h2>Results</h2><p class=\"meta\">Not solved yet.</p>";
+    }
+    if let Some(Ok(serde_json::Value::Object(o))) = inp.motor.map(|r| &r.spec).or(inp.model.motor.as_ref()).map(serde_json::to_value) {
+        *h += "<h2>Motor</h2><table><tr><th>Field</th><th>Value</th></tr>";
+        for (k, v) in o {
+            let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td></tr>", esc(&k), esc(&v.as_str().map_or(v.to_string(), String::from)));
+        }
+        *h += "</table>";
+    }
+    Ok(())
+}
+
+/// Checks, views, model tables and results of the 3D model.
+fn model_part(h: &mut String, inp: &ReportInput, mesh: &Mesh) -> Result<()> {
+    let m = inp.model;
+    // summary cards
+    let summary = inp.results.map(|r| r.summary(mesh));
+    *h += "<div class=\"cards\">";
+    let card = |h: &mut String, k: &str, v: String| {
+        let _ = write!(h, "<div class=\"card\"><div class=\"k\">{}</div><div class=\"v\">{}</div></div>", esc(k), v);
+    };
+    card(h, "Analysis", esc(m.analysis.kind.label()));
+    card(h, "Elements", format!("{}", mesh.elems.len()));
+    if let Some(r) = inp.results {
+        card(h, "Mass", format!("{} kg", num(r.info.mass_kg)));
+        card(h, "Solve time", format!("{} s", num(r.info.seconds)));
+    }
+    *h += "</div>";
+
+    // checks
+    let mut checks = inp.checks.clone();
+    let mut default_check = false;
+    if checks.is_empty() && inp.results.is_some_and(|r| r.has(Field::SafetyFactor)) {
+        checks.push(Constraint { response: "min:safety_factor".into(), op: ">=".into(), value: 1.0 });
+        default_check = true;
+    }
+    if let (Some(sum), Some(r), false) = (&summary, inp.results, checks.is_empty()) {
+        checks_table(h, &checks, &|k| crate::study::response(sum, r.info.mass_kg, mesh.volume_mm3(), k));
+        if default_check {
+            *h += "<p class=\"meta\">Default check (yield safety factor ≥ 1). Pass your own limits to make_report to replace it.</p>";
+        }
+    }
+
+    // views
+    *h += "<h2>Views</h2><div class=\"figs\">";
+    let hl: HashSet<u32> = HashSet::new();
+    let mut views: Vec<(Display, &str, String)> = Vec::new();
+    let mut setup = inp.display.clone();
+    setup.show_results = false;
+    setup.section = None;
+    setup.dark = false;
+    views.push((setup, "iso", "Model, supports and loads".into()));
+    if let Some(r) = inp.results {
+        let mut d = inp.display.clone();
+        d.dark = false;
+        d.show_results = true;
+        // structural results lead with stress; otherwise use the field shown in the app
+        let f = if r.has(Field::VonMises) && r.modes.is_empty() {
+            Field::VonMises
+        } else if r.has(d.field) {
+            d.field
+        } else {
+            r.available_fields().first().copied().unwrap_or(Field::TotalDeformation)
+        };
+        d.field = f;
+        let label = format!("{} [{}]", f.label(), f.unit());
+        views.push((d.clone(), "iso", format!("{label} — isometric")));
+        views.push((d.clone(), "front", format!("{label} — front")));
+        if r.has(Field::TotalDeformation) && f != Field::TotalDeformation && r.modes.is_empty() {
+            let mut dd = d.clone();
+            dd.field = Field::TotalDeformation;
+            views.push((dd, "iso", "Total Deformation [mm] — isometric".into()));
+        } else {
+            views.push((d, "top", format!("{label} — top")));
+        }
+    }
+    for (d, view, caption) in views {
+        let scene = render::build_scene(mesh, m, inp.results, &d, &hl, 1.0);
+        let mut cam = Camera::default();
+        cam.set_view(view);
+        cam.fit(scene.lo, scene.hi, 900.0, 560.0);
+        let unit = if d.show_results { d.field.unit() } else { "" };
+        let png = render::render_png(&scene, &cam, 900, 560, d.show_mesh, unit, false)?;
+        *h += &png_tag(&png, &caption);
+    }
+    *h += "</div>";
+
+    // geometry & materials
+    *h += "<h2>Geometry</h2><table><tr><th>Body</th><th>Role</th><th>Shape</th><th>Material</th></tr>";
+    for b in &m.bodies {
+        let role = match (b.role, b.op) {
+            (Role::Enclosure, _) => "enclosure",
+            (Role::Keep | Role::KeepOut | Role::Start, _) => b.role.label(),
+            (_, Op::Subtract) => "cut",
+            _ => "solid",
+        };
+        let _ = write!(h, "<tr><td>{}</td><td>{role}</td><td>{}</td><td>{}</td></tr>", esc(&b.name), shape_desc(&b.shape), if b.op == Op::Add { esc(&b.material) } else { "—".into() });
+    }
+    *h += "</table>";
+    let lib = m.materials();
+    let used: Vec<&crate::material::Material> = lib.iter().filter(|mat| m.bodies.iter().any(|b| b.op == Op::Add && b.material == mat.name)).collect();
+    if !used.is_empty() {
+        *h += "<h2>Materials</h2><table><tr><th>Material</th><th>E (GPa)</th><th>ν</th><th>ρ (kg/m³)</th><th>Yield (MPa)</th><th>k (W/m·K)</th><th>α (1/K)</th></tr>";
+        for mat in used {
+            let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>", esc(&mat.name), num(mat.youngs_modulus_gpa), num(mat.poisson_ratio), num(mat.density), num(mat.yield_strength_mpa), num(mat.thermal_conductivity), num(mat.thermal_expansion));
+        }
+        *h += "</table>";
+    }
+
+    // loads & mesh
+    *h += "<h2>Supports and loads</h2>";
+    if m.loads.is_empty() {
+        *h += "<p class=\"meta\">None.</p>";
+    } else {
+        *h += "<table><tr><th>#</th><th>Type</th><th>Definition</th><th>Used</th></tr>";
+        for l in &m.loads {
+            let used = l.load.applies_to(m.analysis.kind);
+            let _ = write!(h, "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", l.id, esc(l.load.label()), esc(&l.load.summary()), if used { "yes" } else { "<span class=\"warn\">ignored by this analysis</span>" });
+        }
+        *h += "</table>";
+    }
+    let _ = write!(h, "<h2>Mesh</h2><table><tr><th>Element size</th><th>Elements</th><th>Nodes</th><th>Solid volume</th></tr><tr><td class=\"n\">{} mm</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{} mm³</td></tr></table>", num(mesh.h), mesh.elems.len(), mesh.nodes.len(), num(mesh.volume_mm3()));
+    if !mesh.warnings.is_empty() {
+        let _ = write!(h, "<p class=\"warn\">{}</p>", esc(&mesh.warnings.join("; ")));
+    }
+
+    // results
+    if let (Some(r), Some(sum)) = (inp.results, &summary) {
+        *h += "<h2>Results</h2>";
+        if let Some(fields) = sum["fields"].as_object() {
+            *h += "<table><tr><th>Result</th><th>Min</th><th>Max</th><th>Unit</th><th>Max at (mm)</th></tr>";
+            for (_, v) in fields {
+                let at = v["max_at_mm"].as_array().map(|a| a.iter().map(|x| num(x.as_f64().unwrap_or(0.0))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{}</td><td class=\"n\">{at}</td></tr>", esc(v["label"].as_str().unwrap_or("")), num(v["min"].as_f64().unwrap_or(0.0)), num(v["max"].as_f64().unwrap_or(0.0)), esc(v["unit"].as_str().unwrap_or("")));
+            }
+            *h += "</table>";
+        }
+        if !r.modes.is_empty() {
+            *h += "<h3>Modes</h3><table><tr><th>Mode</th><th>Value</th></tr>";
+            for i in 0..r.modes.len() {
+                let _ = write!(h, "<tr><td>{}</td><td>{}</td></tr>", i + 1, esc(&r.step_label(i)));
+            }
+            *h += "</table>";
+        }
+        if !r.reactions.is_empty() {
+            *h += "<h3>Reactions</h3><table><tr><th>#</th><th>Support</th><th>Value</th></tr>";
+            for rc in &r.reactions {
+                let _ = write!(h, "<tr><td>{}</td><td>{}</td><td class=\"n\">({}, {}, {})</td></tr>", rc.load_id, esc(&rc.label), num(rc.value[0]), num(rc.value[1]), num(rc.value[2]));
+            }
+            *h += "</table>";
+        }
+        if !r.quantities.is_empty() {
+            *h += "<h3>Quantities</h3><table><tr><th>Quantity</th><th>Value</th><th>Unit</th></tr>";
+            for q in &r.quantities {
+                let _ = write!(h, "<tr><td>{}</td><td class=\"n\">{}</td><td>{}</td></tr>", esc(&q.name), num(q.value), esc(&q.unit));
+            }
+            *h += "</table>";
+        }
+        if r.history.len() > 1 {
+            let _ = write!(h, "<h3>History</h3>{}", svg_chart(&r.history, if r.analysis == crate::model::AnalysisType::NonlinearStructural { "load factor" } else { "time [s]" }, &r.history_label, true));
+        }
+        if !r.warnings.is_empty() {
+            let _ = write!(h, "<h3>Warnings</h3><ul>{}</ul>", r.warnings.iter().map(|w| format!("<li class=\"warn\">{}</li>", esc(w))).collect::<String>());
+        }
+        let _ = write!(h, "<p class=\"meta\">Solver: {} · {} DOF · linear solve {} s · total {} s</p>", esc(&r.info.solver), r.info.dofs, num(r.info.linear_solve_seconds), num(r.info.seconds));
+    } else {
+        *h += "<h2>Results</h2><p class=\"meta\">Not solved yet.</p>";
+    }
+    Ok(())
 }

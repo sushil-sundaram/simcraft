@@ -67,8 +67,9 @@ Turns "find the stiffest shape" into checked, buildable outcomes that a script c
 | P3.5b | Lattice infill for printed parts | planned |
 | P3.6 | Optimise a FreeCAD part's own parameters: `link_cad` ties a STEP part to its build script or FreeCAD document, studies rebuild it for each design in a copy and loads stay on their faces; `examples/tuned_bracket.yaml` (`tests/cad_link.rs`; design in `docs/superpowers/specs/2026-12-24-freecad-loop-design.md`). Values are not written back into the source; sheet bodies are not covered | done |
 | P3.7 | Many outcomes: material × process, Pareto front, rough cost and time | planned |
+| P3.8 | Motor as a 2D section: torque, ripple, cogging, back-EMF, inductance and losses of surface-magnet motors with saturating steel, checked against a measured motor; `set_motor`, Motor tab, studies over `motor.<field>`, `examples/joint_motor.yaml` (`tests/motor.rs`; design in `docs/superpowers/specs/2026-12-24-motor-section-design.md`). Stack ends, heat, magnet loss, buried magnets and axial flux are not covered | done |
 
-Later: motor torque and cogging, high-permeability magnetostatics, imported PCB traces in the FDTD grid,
+Later: high-permeability magnetostatics, imported PCB traces in the FDTD grid,
 AC power integrity, component 3D models, benchmark results published with each release.
 
 See also the **Platform, Security, UX & Architecture track** below (`P2.S`, `P2.A1`, `P2.A2`, `P2.U`, `P2.W`; checklist in `todo.md`) — `P2.S` and `P2.A1` are prerequisites before `P2.3` (STEP) and `P2.5` (octree).
@@ -435,8 +436,8 @@ Full line-by-line checklists live in `todo.md`. Two deployment targets were audi
 
 ### Not planned (for now)
 
-Explicit dynamics (drop tests), composites lay-ups, multiphase / compressible CFD, motors (transient
-magnetics with motion), acoustics, piezoelectrics, battery electrochemistry and distributed (cluster)
+Explicit dynamics (drop tests), composites lay-ups, multiphase / compressible CFD, motors in 3D
+(end effects, buried magnets, axial flux; round surface-magnet motors are P3.8), acoustics, piezoelectrics, battery electrochemistry and distributed (cluster)
 solving. Each is large and serves a narrower audience; revisit after P2.8.
 
 ## 0. Do first: security of the local bridge (S)

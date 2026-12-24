@@ -512,6 +512,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
 
     use AnalysisType::*;
     match kind {
+        Motor => bail!("the motor section has its own solver"),
         StaticStructural if model.analysis.large_deflection => crate::hyper::solve(model, mesh, prog, &mut res)?,
         StaticStructural => {
             if let Some(m) = mesh.used_materials().find(|m| m.hyperelastic.is_some()) {

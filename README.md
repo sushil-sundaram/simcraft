@@ -16,7 +16,7 @@ cargo build --release
 the local-AI Planner and MCP setup.
 
 ## Highlights
-- 19 analyses plus fatigue across structural, thermal, electromagnetic and fluid physics, validated against theory.
+- 23 analyses plus fatigue across structural, thermal, electromagnetic and fluid physics, validated against theory.
 - **GPU acceleration**: large iterative solves run as double-precision Vulkan compute on the GPU
   (6–7× faster linear solves on an RTX 3070 Ti), with automatic CPU fallback.
 - **Optimization studies**: parameter sweeps, constrained design optimization (minimise mass subject to
@@ -61,6 +61,7 @@ current density and the IPC-2221 temperature rise of each track, with vias betwe
 | | **DC Current Flow** | potential, current density, Joule heat, resistance |
 | | **Thermal-Electric** (Joule heating) | all of the above + temperature |
 | | **Magnetostatic** (coils, permanent magnets, iron) | B and H fields, stored energy |
+| | **Motor (2D section)** — surface-magnet motors, inner or outer rotor, saturating steel | torque, ripple, cogging, back-EMF, inductance, copper and iron loss, efficiency |
 | | **Full-Wave EM (FDTD, GPU)** — metal cavity or open boundary, RF ports | E field, absorbed power density, SAR, power per body; open boundary: far-field pattern, directivity/gain, radiated power, EMI field at 3 m / 10 m vs FCC / CISPR 32 class B |
 | | **Microwave Heating** (full-wave EM → transient heat) | temperature history, hot/cold spots, absorbed power |
 | Fluids | **Fluid Flow (CFD)** — steady incompressible, laminar or LVEL turbulence, moving walls | velocity (+ components), pressure, drag/lift, flow rates, Reynolds number |
@@ -97,6 +98,7 @@ density, permanent magnet, velocity inlet, pressure outlet.
 - **Large deflection and rubber (P2.9)**: geometrically nonlinear static structural with neo-Hookean, Mooney–Rivlin and Yeoh materials (fit to test data), follower pressure for pneumatic soft actuators, load-level frames at true scale (Bisshopp–Drucker cantilever within 0.5 %, post-buckled column 0.7 %).
 - **Eddy currents and induction heating (P2.10)**: AC coils with skin effect, eddy-current losses, coil inductance and AC resistance (nodal A,v–A formulation, complex FGMRES with a geometric-multigrid preconditioner), flux-normal symmetry planes, and transient induction heating of the conductors (round bar vs Bessel solution 0.8–1.9 %, slab vs exact series 2.5 %, inductance vs magnetostatics 0.7 %).
 - **Broadband EM (P2.6)**: one pulsed FDTD run gives S-parameters, input impedance, VSWR and resonances at lumped ports, plus the radiated-emissions spectrum at 3 m / 10 m against FCC / CISPR limits, in free space or over a ground plane with an antenna-height scan (dipole: Rin 70.6 Ω at resonance, radiated = delivered within 1.6 %).
+- **Motors (P3.8)**: 2D section of round three-phase motors with surface magnets, described by numbers; every one can be varied in a study (`examples/joint_motor.yaml` finds a light joint motor in about a minute)
 
 ### Validation (`cargo test --release`)
 | Case | SimCraft | Theory |
@@ -117,6 +119,8 @@ density, permanent magnet, velocity inlet, pressure outlet.
 | Eddy loss, 4 × 24 mm slab, δ = 1.5 mm | +2.5 % | exact Fourier series |
 | Coil A_L, eddy (50 Hz) vs magnetostatic | 48.34 / 48.03 nH | Wheeler 50.39 nH |
 | Induction heating, adiabatic mean ΔT | 17.91 K | 17.97 K (E / ρcV) |
+| Motor 12s/10p, built and measured: phase EMF, 400 rpm | 14.52 V | 14.53 V (Ishak et al. 2005) |
+| The same motor: cogging peak / self inductance | 0.094 N·m / 3.05 mH | 0.09 N·m / 2.91 mH (measured) |
 | Shell plate 100 × 100 × 1 mm, simply supported, 0.01 MPa: centre w / σ | 0.22215 mm / 28.77 MPa | 0.22180 mm / 28.74 MPa (Navier) |
 | Shell plate, clamped edges: centre w | 0.06909 mm | 0.06880 mm (0.00126 qa⁴/D) |
 | Shell plate 200 × 200 × 2 mm, simply supported: first frequency | 239.29 Hz | 239.93 Hz (Kirchhoff) |
@@ -163,9 +167,9 @@ density, permanent magnet, velocity inlet, pressure outlet.
 | Cantilever Richardson extrapolation (3 coarse meshes, 4 → 2 mm) | 2.6617 mm | 2.6719 mm (Timoshenko, 0.38 %) |
 
 ### Benchmarks (`simcraft bench`)
-55 reference cases (NAFEMS LE1 and T4, closed forms, Hertz & Coulomb contact, RBE3 remote moment, large-deflection elastica and rubber, eddy currents and induction heating, shells (Kirchhoff plate, Scordelis–Lo, pinched cylinder), Ghia, de Vahl Davis, Dean, waveguide and dipole
-fields, KiCad copper, cylindrical paths and Richardson convergence), each at several mesh sizes → `bench-out/bench.html` with error-vs-unknowns
-plots and convergence order. `--quick` (39 cases) gates every CI run; `--template` /
+57 reference cases (NAFEMS LE1 and T4, closed forms, Hertz & Coulomb contact, RBE3 remote moment, large-deflection elastica and rubber, eddy currents and induction heating, shells (Kirchhoff plate, Scordelis–Lo, pinched cylinder), Ghia, de Vahl Davis, Dean, waveguide and dipole
+fields, a measured motor, KiCad copper, cylindrical paths and Richardson convergence), each at several mesh sizes → `bench-out/bench.html` with error-vs-unknowns
+plots and convergence order. `--quick` (40 cases) gates every CI run; `--template` /
 `--compare FILE` put another solver's results (e.g. Ansys) next to SimCraft's in the same report.
 
 ### Limitations
@@ -213,7 +217,7 @@ faces that the agent reads with `get_selection`. When no window is open the MCP 
 `launch_gui` opens the window and carries the current model over.
 
 Tools: `get_model`, `new_model`, `add_box`, `add_cylinder`, `add_sphere`, `import_stl`, `import_step`, `add_enclosure`,
-`remove_body`, `list_materials`, `define_material`, `set_material`, `set_analysis`, `list_faces`,
+`remove_body`, `list_materials`, `define_material`, `set_material`, `set_analysis`, `set_motor`, `list_faces`,
 `add_fixed_support`, `add_displacement`, `add_compression_only_support`, `add_symmetry`, `add_force`,
 `add_pressure`, `add_gravity`, `add_temperature`, `add_heat_flux`, `add_convection`, `add_heat_generation`,
 `add_voltage`, `add_current`, `add_coil`, `add_magnet`, `add_inlet`, `add_outlet`, `add_moving_wall`, `remove_load`,

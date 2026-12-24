@@ -5,6 +5,7 @@ mod charts;
 mod dialogs;
 mod gl_viewport;
 mod header;
+mod motor;
 mod overlays;
 mod properties;
 mod ribbon;
@@ -436,17 +437,19 @@ impl Default for Forms {
 pub(super) enum DrawerTab {
     Charts,
     Study,
+    Motor,
     Pcb,
     Planner,
     Help,
 }
 
 impl DrawerTab {
-    pub(super) const ALL: [DrawerTab; 5] = [DrawerTab::Charts, DrawerTab::Study, DrawerTab::Pcb, DrawerTab::Planner, DrawerTab::Help];
+    pub(super) const ALL: [DrawerTab; 6] = [DrawerTab::Charts, DrawerTab::Study, DrawerTab::Motor, DrawerTab::Pcb, DrawerTab::Planner, DrawerTab::Help];
     pub(super) fn label(self) -> &'static str {
         match self {
             DrawerTab::Charts => "📈 Charts & Path",
             DrawerTab::Study => "📊 Studies",
+            DrawerTab::Motor => "🌀 Motor",
             DrawerTab::Pcb => "🔌 PCB DC",
             DrawerTab::Planner => "✨ Copilot",
             DrawerTab::Help => "📖 Guide",
@@ -663,6 +666,7 @@ pub struct SimApp {
     pub(super) show_chart: bool,
     pub(super) help: HelpUi,
     pub(super) pcb: PcbUi,
+    pub(super) motor: motor::MotorUi,
     pub(super) probe_mode: bool,
     pub(super) probes: Vec<(u32, u64)>,
     pub(super) allow_close: bool,
@@ -745,6 +749,7 @@ impl SimApp {
             show_chart: false,
             help: HelpUi::default(),
             pcb: PcbUi { current: 1.0, temp: 20.0, ..Default::default() },
+            motor: motor::MotorUi::default(),
             probe_mode: false,
             probes: Vec::new(),
             allow_close: false,
@@ -883,7 +888,11 @@ impl SimApp {
         std::thread::spawn(move || {
             let _ = core.call("solve", &json!({}));
         });
-        self.tab = Tab::Results;
+        if self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.analysis.kind == AnalysisType::Motor {
+            self.open_drawer(DrawerTab::Motor);
+        } else {
+            self.tab = Tab::Results;
+        }
     }
 
     fn sync_theme(&mut self, ctx: &egui::Context) {
@@ -1295,6 +1304,10 @@ impl eframe::App for SimApp {
             if let Some(t) = q["help_search"].as_str() {
                 self.open_drawer(DrawerTab::Help);
                 self.help.query = t.to_string();
+            }
+            if let Some(m) = q.get("motor") {
+                self.open_drawer(DrawerTab::Motor);
+                self.motor.position = m["position"].as_u64().unwrap_or(0) as usize;
             }
             if q["show_chart"].as_bool() == Some(true) {
                 self.open_drawer(DrawerTab::Charts);

@@ -1,0 +1,48 @@
+# Lightest motor for a robot joint that gives the torque without getting hot or jerky.
+#   simcraft run joint_motor.yaml --out out
+# A round three-phase motor with surface magnets, solved as a 2D section. Millimetres, amperes, tesla.
+id: joint_motor
+title: Joint motor, 12 slots and 14 poles, outer rotor
+steps:
+  - op: set_motor
+    rotor: outer
+    slots: 12
+    poles: 14
+    length: 15
+    bore_diameter: 60
+    air_gap: 0.6
+    magnet_thickness: 3
+    magnet_arc: 0.9
+    stator_yoke_diameter: 28
+    rotor_yoke_diameter: 73
+    yoke_thickness: 3.5
+    tooth_width: 5
+    slot_opening: 2
+    tip_height: 1
+    turns_per_coil: 20
+    slot_fill: 0.4
+    current: 15
+    speed_rpm: 300
+    mesh_quality: coarse          # quick while searching; the winner is checked with fine
+    steps: 12
+  - op: surrogate_optimize
+    parameters:
+      - {target: motor.length, min: 10, max: 20, round_to: 0.5}        # whole number of 0.5 mm sheets
+      - {target: motor.tooth_width, min: 3.5, max: 7, round_to: 0.1}
+      - {target: motor.magnet_arc, min: 0.7, max: 1, round_to: 0.01}
+      - {target: motor.slot_opening, min: 1.2, max: 3, round_to: 0.1}
+    objective: {response: mass, goal: minimize}
+    constraints:                  # a little stricter than the checks, for the coarse mesh
+      - {response: "quantity:Average torque", op: ">=", value: 1.52}
+      - {response: "quantity:Copper loss", op: "<=", value: 39.5}
+      - {response: "quantity:Cogging torque", op: "<=", value: 0.045}
+    max_solves: 24
+  - {op: apply_design}
+  - {op: set_motor, mesh_quality: fine, steps: 24}       # solved and checked as the last step
+post:
+  - {op: make_report}
+checks:
+  - {name: torque, quantity: Average torque, op: ">=", value: 1.5}
+  - {name: heat in the winding, quantity: Copper loss, op: "<=", value: 40}
+  - {name: cogging, quantity: Cogging torque, op: "<=", value: 0.05}
+render: [magnetic_flux_density]

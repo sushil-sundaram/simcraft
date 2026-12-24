@@ -804,6 +804,12 @@ pub fn background(dark: bool) -> ([f32; 3], [f32; 3]) {
     if dark { ([0.17, 0.19, 0.23], [0.075, 0.08, 0.095]) } else { ([0.80, 0.85, 0.92], [0.975, 0.98, 0.99]) }
 }
 
+/// One flat colour close to the background.
+pub fn background_mid(dark: bool) -> [u8; 3] {
+    let (a, b) = background(dark);
+    std::array::from_fn(|i| ((a[i] + b[i]) * 127.5) as u8)
+}
+
 pub fn rasterize(scene: &Scene, cam: &Camera, w: usize, h: usize, show_mesh: bool, dark: bool) -> Frame {
     let (bg_top, bg_bottom) = background(dark);
     let mut rgba = vec![0u8; w * h * 4];
@@ -1040,7 +1046,6 @@ pub fn fmt_val(v: f64) -> String {
 }
 
 pub fn render_png(scene: &Scene, cam: &Camera, w: usize, h: usize, show_mesh: bool, unit: &str, dark: bool) -> Result<Vec<u8>> {
-    let tc = if dark { [225, 228, 235] } else { [20, 20, 30] };
     let ss = 2; // supersampling
     let mut c2 = *cam;
     c2.zoom *= ss as f64;
@@ -1059,36 +1064,46 @@ pub fn render_png(scene: &Scene, cam: &Camera, w: usize, h: usize, show_mesh: bo
             }
         }
     }
-    if let Some((mn, mx)) = scene.range {
-        let (lx, ly, bw, bh) = (14usize, 30usize, 22usize, 22usize);
-        let sc = if w >= 900 { 2 } else { 1 };
-        for b in 0..9 {
-            let col = if scene.reversed { BANDS[b] } else { BANDS[8 - b] };
-            for y in ly + b * bh..ly + (b + 1) * bh {
-                for x in lx..lx + bw {
-                    if x < w && y < h {
-                        let o = (y * w + x) * 4;
-                        img[o..o + 3].copy_from_slice(&col);
-                    }
+    if let Some(range) = scene.range {
+        draw_legend(&mut img, w, h, range, scene.reversed, unit, dark);
+    }
+    png_bytes(&img, w, h)
+}
+
+/// Colour bar with nine bands at the top left.
+pub fn draw_legend(img: &mut [u8], w: usize, h: usize, (mn, mx): (f64, f64), reversed: bool, unit: &str, dark: bool) {
+    let tc = if dark { [225, 228, 235] } else { [20, 20, 30] };
+    let (lx, ly, bw, bh) = (14usize, 30usize, 22usize, 22usize);
+    let sc = if w >= 900 { 2 } else { 1 };
+    for b in 0..9 {
+        let col = if reversed { BANDS[b] } else { BANDS[8 - b] };
+        for y in ly + b * bh..ly + (b + 1) * bh {
+            for x in lx..lx + bw {
+                if x < w && y < h {
+                    let o = (y * w + x) * 4;
+                    img[o..o + 3].copy_from_slice(&col);
                 }
             }
         }
-        for b in 0..=9 {
-            let mut v = mx - (mx - mn) * b as f64 / 9.0;
-            if v.abs() < 1e-9 * mx.abs().max(mn.abs()) {
-                v = 0.0;
-            }
-            draw_text(&mut img, w, h, lx + bw + 6, (ly + b * bh).saturating_sub(3), &fmt_val(v), sc, tc);
-        }
-        draw_text(&mut img, w, h, lx, 10, unit, sc, tc);
     }
+    for b in 0..=9 {
+        let mut v = mx - (mx - mn) * b as f64 / 9.0;
+        if v.abs() < 1e-9 * mx.abs().max(mn.abs()) {
+            v = 0.0;
+        }
+        draw_text(img, w, h, lx + bw + 6, (ly + b * bh).saturating_sub(3), &fmt_val(v), sc, tc);
+    }
+    draw_text(img, w, h, lx, 10, unit, sc, tc);
+}
+
+pub fn png_bytes(img: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut wr = enc.write_header()?;
-        wr.write_image_data(&img)?;
+        wr.write_image_data(img)?;
     }
     Ok(out)
 }
