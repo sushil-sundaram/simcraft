@@ -103,6 +103,7 @@ density, permanent magnet, velocity inlet, pressure outlet.
 - **Broadband EM (P2.6)**: one pulsed FDTD run gives S-parameters, input impedance, VSWR and resonances at lumped ports, plus the radiated-emissions spectrum at 3 m / 10 m against FCC / CISPR limits, in free space or over a ground plane with an antenna-height scan (dipole: Rin 70.6 Ω at resonance, radiated = delivered within 1.6 %).
 - **Motors (P3.8)**: 2D section of round three-phase motors with surface magnets, described by numbers; every one can be varied in a study (`examples/joint_motor.yaml` finds a light joint motor in about a minute)
 - **More motors (P4.9)**: magnets buried in the rotor, flat or in a V, with the current angle of most torque (2004 Prius motor: torque within 8.2 % once the magnets fit its measured voltage), and flat (axial-flux) motors with one or two rotors or stators (a built motor: voltage 8 % high, because edge effects are left out)
+- **Drop tests (P4.10)**: a part falls on a hard floor, on a face or a corner: peak stress, permanent bending, force on the floor, further corners (rods shot at a wall in published tests: final length within 3.7 %). Cracks are not followed
 - **Printed parts (P3.9)**: safety factors that know the layers: full strength along them, less between them, from the way up the part is printed; `compare_build_directions` finds the strongest way up from one solve
 
 ### Validation (`cargo test --release`)

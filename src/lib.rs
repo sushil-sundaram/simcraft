@@ -11,6 +11,7 @@ pub mod cad;
 pub mod cfd;
 pub mod cost;
 pub mod design;
+pub mod drop;
 pub mod dynamics;
 pub mod eddy;
 pub mod vector_mg;

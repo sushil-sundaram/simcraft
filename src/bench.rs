@@ -852,6 +852,56 @@ END-ISO-10303-21;
         });
     }
 
+    v.push(Case {
+        id: "drop_bar_wave",
+        group: "Structural",
+        title: "Elastic bar landing on its end at 2 m/s: time on the floor and mean force",
+        source: "One-dimensional wave: time 2L/c, force ρ c v A, c = √(E/ρ)",
+        sizes: vec![2.5, 1.25],
+        size_unit: "mm",
+        quick: true,
+        metrics: vec![m("drop_bar_wave.time", "contact time", 0.0392792, "ms", 0.04), m("drop_bar_wave.force", "mean force on the floor", 687.386, "N", 0.04)],
+        run: Box::new(|hh| {
+            let c = new_core();
+            let r = script(&c, &[
+                ("define_material", json!({"name": "M", "youngs_modulus_gpa": 70, "poisson_ratio": 0, "density": 2700, "yield_strength_mpa": 0, "ultimate_strength_mpa": 0})),
+                ("add_box", json!({"name": "Bar", "size": [5, 5, 100], "material": "M"})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("set_analysis", json!({"type": "drop_test", "impact_speed": 2})),
+                ("solve", json!({})),
+            ])?;
+            out(vec![qty(&r, "Contact time")?, qty(&r, "Average force on the floor")?], &r)
+        }),
+    });
+    v.push(Case {
+        id: "drop_rod_measured",
+        group: "Structural",
+        title: "6061-T6 rod shot at a wall at 275 m/s: length and foot afterwards",
+        source: "Wilkins & Guinan 1973, read from Figure 41 of B. Banerjee's collection of Taylor tests; 324 MPa yield, straight-line hardening of 170 MPa, no friction",
+        sizes: vec![1.2, 0.8],
+        size_unit: "mm",
+        quick: false,
+        metrics: vec![m("drop_rod_measured.length", "final length", 38.6, "mm", 0.05), m("drop_rod_measured.foot", "final foot diameter", 12.7, "mm", 0.10)],
+        run: Box::new(|hh| {
+            let c = new_core();
+            let r = script(&c, &[
+                ("define_material", json!({"name": "M", "youngs_modulus_gpa": 68.9, "poisson_ratio": 0.33, "density": 2703, "yield_strength_mpa": 324, "ultimate_strength_mpa": 400, "tangent_modulus_gpa": 0.16958})),
+                ("add_cylinder", json!({"name": "Rod", "base": [0, 0, 0], "axis": "z", "radius": 3.81, "height": 46.94, "material": "M"})),
+                ("set_mesh", json!({"element_size_mm": hh})),
+                ("set_analysis", json!({"type": "drop_test", "impact_speed": 275, "floor_friction": 0})),
+                ("solve", json!({})),
+            ])?;
+            let s = c.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (Some(mesh), Some(d)) = (s.mesh.as_ref(), s.results.as_ref().and_then(|r| r.disp.as_ref())) else { bail!("no result") };
+            let (mut lo, mut hi, mut foot) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+            for (x, u) in mesh.nodes.iter().zip(d) {
+                let z = x[2] + u[2];
+                (lo, hi, foot) = (lo.min(z), hi.max(z), foot.max(2.0 * (x[0] + u[0]).hypot(x[1] + u[1])));
+            }
+            out(vec![hi - lo, foot], &r)
+        }),
+    });
+
     // ---------------------------------------------------------------- thermal
     v.push(Case {
         id: "nafems_t4",

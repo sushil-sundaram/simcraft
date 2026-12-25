@@ -89,33 +89,49 @@ pub fn layers_of(model: &Model, mesh: &Mesh, e: usize) -> Option<Layers> {
 /// Lowest safety factor at each node over the materials that meet there. `strength` is the material's own one, for
 /// bodies without layers; `envelope` marks stresses without signs.
 pub fn safety(model: &Model, mesh: &Mesh, stress: &[[f64; 6]], vm: &[f64], envelope: bool, strength: impl Fn(&Material) -> f64) -> Vec<f64> {
-    let mut plain = vec![f64::INFINITY; vm.len()];
-    let mut layered: Vec<((u16, u16), Layers, Vec<bool>)> = vec![];
-    for (e, en) in mesh.elems.iter().enumerate() {
-        let key = (mesh.elem_mat[e], mesh.elem_body.get(e).copied().unwrap_or(0));
-        let at = layered.iter().position(|l| l.0 == key).or_else(|| {
-            layered.push((key, layers_of(model, mesh, e)?, vec![false; vm.len()]));
-            Some(layered.len() - 1)
-        });
-        match at {
-            Some(i) => en.iter().for_each(|&n| layered[i].2[n as usize] = true),
-            None => {
-                let y = strength(&mesh.materials[key.0 as usize]);
-                en.iter().for_each(|&n| plain[n as usize] = plain[n as usize].min(y));
+    Judge::new(model, mesh, vm.len(), strength).safety(stress, vm, envelope)
+}
+
+/// The strengths that meet at each node, worked out once for many looks at the stresses.
+pub struct Judge {
+    plain: Vec<f64>,
+    layered: Vec<((u16, u16), Layers, Vec<bool>)>,
+}
+
+impl Judge {
+    pub fn new(model: &Model, mesh: &Mesh, nodes: usize, strength: impl Fn(&Material) -> f64) -> Judge {
+        let mut plain = vec![f64::INFINITY; nodes];
+        let mut layered: Vec<((u16, u16), Layers, Vec<bool>)> = vec![];
+        for (e, en) in mesh.elems.iter().enumerate() {
+            let key = (mesh.elem_mat[e], mesh.elem_body.get(e).copied().unwrap_or(0));
+            let at = layered.iter().position(|l| l.0 == key).or_else(|| {
+                layered.push((key, layers_of(model, mesh, e)?, vec![false; nodes]));
+                Some(layered.len() - 1)
+            });
+            match at {
+                Some(i) => en.iter().for_each(|&n| layered[i].2[n as usize] = true),
+                None => {
+                    let y = strength(&mesh.materials[key.0 as usize]);
+                    en.iter().for_each(|&n| plain[n as usize] = plain[n as usize].min(y));
+                }
             }
         }
+        Judge { plain, layered }
     }
-    (0..vm.len())
-        .into_par_iter()
-        .map(|n| {
-            let mut v = safety_factor(vm[n], plain[n]);
-            for (_, l, _) in layered.iter().filter(|l| l.2[n]) {
-                let w = if envelope { l.worst_signs(&stress[n]) } else { l.safety(&stress[n]) };
-                v = if v.is_nan() || w.is_nan() { f64::NAN } else { v.min(w) };
-            }
-            v
-        })
-        .collect()
+
+    pub fn safety(&self, stress: &[[f64; 6]], vm: &[f64], envelope: bool) -> Vec<f64> {
+        (0..vm.len())
+            .into_par_iter()
+            .map(|n| {
+                let mut v = safety_factor(vm[n], self.plain[n]);
+                for (_, l, _) in self.layered.iter().filter(|l| l.2[n]) {
+                    let w = if envelope { l.worst_signs(&stress[n]) } else { l.safety(&stress[n]) };
+                    v = if v.is_nan() || w.is_nan() { f64::NAN } else { v.min(w) };
+                }
+                v
+            })
+            .collect()
+    }
 }
 
 /// The lowest safety factor of printed bodies for layers across each axis, from solved stresses.

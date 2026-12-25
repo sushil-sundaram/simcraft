@@ -338,6 +338,23 @@ impl SimApp {
                             num(ui, "End time", st.end_time, "end_time", st.end_time * 0.02, " s", &mut changes);
                             num(ui, "Time steps", st.time_steps as f64, "time_steps", 1.0, "", &mut changes);
                         }
+                        if kind == AnalysisType::DropTest {
+                            num(ui, "Drop height", st.drop_height_mm, "drop_height_mm", 10.0, " mm", &mut changes);
+                            num(ui, "or speed (0 = from height)", st.impact_speed, "impact_speed", 0.1, " m/s", &mut changes);
+                            num(ui, "Floor friction", st.floor_friction, "floor_friction", 0.01, "", &mut changes);
+                            num(ui, "Time (0 = automatic)", st.drop_time_ms, "drop_time_ms", 0.05, " ms", &mut changes);
+                            ui.horizontal(|ui| {
+                                ui.label("Falls towards").on_hover_text("The floor is square to this direction. [1, 1, -1] lands on a corner.");
+                                let mut d = st.drop_direction;
+                                let mut moved = false;
+                                for (v, l) in d.iter_mut().zip(["x ", "y ", "z "]) {
+                                    moved |= ui.add(egui::DragValue::new(v).speed(0.02).range(-1.0..=1.0).prefix(l)).changed();
+                                }
+                                if moved && crate::geometry::norm(d) > 1e-6 {
+                                    self.run("set_analysis", json!({"drop_direction": d}));
+                                }
+                            });
+                        }
                         if matches!(kind, AnalysisType::FullWaveEm | AnalysisType::MicrowaveHeating) {
                             num(ui, "Frequency", st.frequency_hz / 1e9, "frequency_ghz", 0.01, " GHz", &mut changes);
                             num(ui, "Max RF periods", st.max_periods as f64, "max_periods", 10.0, "", &mut changes);

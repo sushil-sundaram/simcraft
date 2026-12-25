@@ -383,6 +383,7 @@ pub fn suggested_responses(model: &Model) -> Vec<String> {
     let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     r.extend(match k {
         StaticStructural | TransientStructural | NonlinearStructural | ThermalStress => f(&["max:von_mises", "min:safety_factor", "max:total_deformation", "min:deformation_z", "max:max_principal", "max:hoop_stress", "min:radial_stress", "max:axial_stress"]),
+        DropTest => f(&["max:von_mises", "min:safety_factor", "quantity:Highest force on the floor", "quantity:Permanent bending", "quantity:Highest plastic strain"]),
         Modal => f(&["frequency:1", "frequency:2", "frequency:3"]),
         LinearBuckling => f(&["load_multiplier:1", "max:von_mises"]),
         HarmonicResponse => f(&["quantity:Peak displacement amplitude", "quantity:Peak response frequency", "max:von_mises"]),

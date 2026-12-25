@@ -533,6 +533,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
         RandomVibration => crate::vibration::random(model, mesh, prog, &mut res)?,
         LinearBuckling => crate::dynamics::buckling(model, mesh, prog, &mut res)?,
         TransientStructural => crate::dynamics::transient_structural(model, mesh, prog, &mut res)?,
+        DropTest => crate::drop::solve(model, mesh, prog, &mut res)?,
         NonlinearStructural => crate::dynamics::plasticity(model, mesh, prog, &mut res)?,
         TransientThermal => crate::dynamics::transient_thermal(model, mesh, prog, &mut res)?,
         FullWaveEm => {
