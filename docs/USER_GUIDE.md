@@ -277,7 +277,23 @@ Then either:
   temperature) and an outlet, or gravity for natural convection — the airflow is computed.
 
 Results show the board and part temperatures; the report lists the hottest part. Structural and
-field analyses use the laminate's properties (copper is homogenised for heat only).
+field analyses use the laminate's properties (copper is homogenised for heat, and for **Bending** below).
+
+#### Bending of the board (bow and twist)
+
+**SOLVE ▸ PCB ▸ Bending** (MCP and `simcraft run`: `board_bending`) shows how the board bends when it cools or heats up.
+Copper and laminate change size by different amounts, so a board with more copper on one side curls.
+- Give the temperature where the board is flat (**Flat at**, about where the laminate softens, 150 °C by default) and the one
+  now: 20 °C in the room, 85 in use, 245 in reflow. One side can be warmer, or the temperatures come from a thermal solution
+  of the same model (**Temperatures from the thermal solution**).
+- The board is a layered plate on its outline. Every cell has the real copper share of every layer, at the height that the
+  board's stack-up gives. A layer with 50 % copper in fine traces counts as half as stiff and half as strong in its pull.
+- **Bow** and **Twist** are in % as in IPC-TM-650 2.4.22 (0.75 % is the usual limit for boards with surface-mount parts),
+  **Out of flat** is the highest less the lowest point.
+- **The laminate's expansion decides most.** Copper has 17·10⁻⁶ 1/K, laminates 12 to 17 along the board: enter your
+  laminate's value with **MATERIAL** (`define_material`, `thermal_expansion`).
+- Not covered: the parts' own stiffness and shrinkage, creep of the laminate and yielding of the copper, screws (the board
+  lies free), sag by its own weight, and stress left from pressing.
 
 #### DC current in a net (IR drop, current density, IPC-2221)
 

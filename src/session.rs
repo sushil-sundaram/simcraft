@@ -1044,7 +1044,7 @@ fn field_arg(a: &Value) -> Result<Option<Field>> {
 }
 
 /// Tools that read the 3D mesh and its results.
-const THREE_D_TOOLS: [&str; 7] = ["print_warp", "motion_fatigue", "probe", "compare_build_directions", "plot_path", "export_vtk", "fatigue_life"];
+const THREE_D_TOOLS: [&str; 8] = ["board_bending", "print_warp", "motion_fatigue", "probe", "compare_build_directions", "plot_path", "export_vtk", "fatigue_life"];
 
 fn tool_may_mutate(tool: &str) -> bool {
     matches!(
@@ -1167,6 +1167,9 @@ impl Core {
         }
         if matches!(tool, "make_test_kit" | "record_test" | "fit_to_tests" | "suggest_test") {
             return self.run_job(tool, || self.real_tests(tool, a));
+        }
+        if tool == "board_bending" {
+            return self.run_job(tool, || self.board_bending(a));
         }
         if tool == "print_warp" {
             return self.run_job(tool, || self.print_warp(a));
@@ -3359,6 +3362,84 @@ impl Core {
         Ok(Output::json(summary))
     }
 
+    fn board_bending(&self, a: &Value) -> Result<Output> {
+        use crate::kicad::bend;
+        let start = std::time::Instant::now();
+        let get = |k: &str, d: f64| Ok::<_, anyhow::Error>(number(a, k, "board_bending")?.unwrap_or(d));
+        let (from, to, side) = (get("from_c", 150.0)?, get("to_c", 20.0)?, get("top_minus_bottom_c", 0.0)?);
+        let solution = match opt_str(a, "temperatures").unwrap_or("even") {
+            "even" => false,
+            "solution" => true,
+            t => bail!("temperatures must be 'even' or 'solution', got '{t}'"),
+        };
+        let cb = |f: f64, m: &str| self.say(f, m);
+        let before = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.results.clone().filter(|r| !s.results_stale && r.temp.is_some()).zip(s.mesh.clone())
+        };
+        if solution && before.is_none() {
+            bail!("there is no thermal solution of this model: solve a steady thermal analysis first, or give from_c and to_c");
+        }
+        let (model, mesh, rev) = self.prepare_mesh(false, &cb)?;
+        let (body, data, offset, others) = {
+            let name = opt_str(a, "body");
+            let found = model.bodies.iter().find_map(|b| match &b.shape {
+                Shape::Pcb { data: Some(d), offset, .. } if name.is_none_or(|n| n.eq_ignore_ascii_case(&b.name)) => Some((b, d.clone(), *offset)),
+                _ => None,
+            });
+            let Some((b, d, o)) = found else { bail!("no circuit board in the model: bring one in with import_kicad") };
+            (b.clone(), d, o, model.bodies.iter().filter(|x| x.role.is_solid() && x.name != b.name).count())
+        };
+        let (laminate, copper) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.resolve_material(&body.material)?, s.resolve_material("Copper C101")?)
+        };
+        let cu = bend::Copper { youngs_gpa: copper.youngs_modulus_gpa, poisson: copper.poisson_ratio, expansion: copper.thermal_expansion };
+        let temps = |x: f64, y: f64| -> [f64; 2] {
+            match &before {
+                Some((r, m)) if solution => {
+                    // two heights inside the board, carried on to its faces
+                    let t = data.thickness;
+                    let at = [0.25, 0.75].map(|k| [x + offset[0], y + offset[1], offset[2] + k * t]);
+                    let field = r.temp.as_deref().unwrap_or(&[]);
+                    let v = m.sample_path(field, &at);
+                    let near = |i: usize| v[i].unwrap_or_else(|| field[m.nearest_node(at[i])]);
+                    let (p, q) = (near(0), near(1));
+                    [p - 0.5 * (q - p) - from, q + 0.5 * (q - p) - from]
+                }
+                _ => [to - from - side / 2.0, to - from + side / 2.0],
+            }
+        };
+        let b = bend::bend(&data, &laminate, &cu, number(a, "cell_mm", "board_bending")?, &temps, fem::Progress::new(&self.cancel, &cb))?;
+        let mut res = crate::results::Results::new(model.analysis.kind);
+        res.disp = Some(bend::on_mesh(&b, &data, offset, &mesh.nodes));
+        for (name, value, unit) in [("Out of flat", b.flat_mm, "mm"), ("Bow along x", b.bow[0], "%"), ("Bow along y", b.bow[1], "%"), ("Twist", b.twist, "%"), ("Bow and twist", b.bow[0].max(b.bow[1]).max(b.twist), "%")] {
+            res.quantities.push(crate::results::Quantity { name: name.into(), value, unit: unit.into() });
+        }
+        res.info.solver = "layered plate, direct (CPU)".into();
+        (res.info.elements, res.info.element_size_mm, res.info.seconds) = (b.cells, b.cell_mm(), start.elapsed().as_secs_f64());
+        res.note = if solution { format!("with the solved temperatures, flat at {from} °C") } else { format!("at {to} °C, flat at {from} °C") };
+        res.warnings.push(format!("The board is taken to be flat and free of stress at {from} °C (from_c), about where the laminate softens. Its expansion decides most: {} has {:.1e} 1/K, so enter your laminate's own value.", laminate.name, laminate.thermal_expansion));
+        if others > 0 {
+            res.warnings.push("The parts ride along: their stiffness and shrinkage are left out.".into());
+        }
+        if b.left_out > 0 {
+            res.warnings.push(format!("{} cells hang on by less than a cell's edge and are left out: use a smaller cell_mm.", b.left_out));
+        }
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.geom_rev != rev {
+            bail!("geometry changed during the solve; try again");
+        }
+        let summary = res.summary(&mesh);
+        s.display.field = Field::DeformationZ;
+        s.display.show_results = true;
+        s.results = Some(Arc::new(res));
+        s.results_stale = false;
+        s.revision += 1;
+        s.log("Board bending computed".to_string());
+        Ok(Output::json(summary))
+    }
+
     fn print_warp(&self, a: &Value) -> Result<Output> {
         let d = crate::warp::Options::default();
         let held = match opt_str(a, "bed").unwrap_or("held") {
@@ -3950,6 +4031,12 @@ pub fn tool_defs() -> Vec<Value> {
         t("predict_surrogate", "Instant what-if: estimate every study response at new parameter values from the surrogate (with ±2σ uncertainty), without solving. Labelled 'not verified'; confirm with apply_design {values} + solve.", json!({"values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "{parameter target: value}; missing parameters use the middle of their range"}}), &["values"]),
         t("optimize_design", "Find parameter values that minimise or maximise a response subject to constraints, e.g. minimise mass with min:safety_factor >= 2. Latin-hypercube exploration + bounded Nelder-Mead. Use apply_design to adopt the result.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}, "round_to": {"type": "number", "description": "only use multiples of this, e.g. 0.5 (mm) or 1 for a count"}}, "required": ["target", "min", "max"]}}, "objective": {"type": "object", "properties": {"response": {"type": "string"}, "goal": {"type": "string", "enum": ["minimize", "maximize"]}}, "required": ["response"]}, "constraints": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}}, "max_evaluations": {"type": "integer", "description": "default 30"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "objective"]),
         t("topology_optimize", "SIMP topology optimization of the current Static Structural, Thermal Stress or Steady Thermal setup. Without limits: the stiffest material layout (Steady Thermal: the best heat path) at the given volume fraction. With limits: the lightest shape that meets them. Elements under loads/supports and bodies that make heat stay solid. Loads can be split into cases (the loads' 'case'): the shape must work in each. The finished shape is solved again on its own mesh and every limit is judged on that ('limits' in the answer, with 'met'). The design space comes from the bodies' roles: design (may be removed), keep (always solid), keep_out (always empty, with clearance_mm), start (where the first material goes). Reports mass, connected pieces and whether each region was respected. Shows the density field and exports the shape as an STL, and with 'step' as a STEP solid.", json!({"volume_fraction": {"type": "number", "description": "fraction to keep of the material that may be removed; keep regions come on top (default 0.4). Not together with limits"}, "iterations": {"type": "integer", "description": "default 40, with limits or manufacturing 80 (with limits plus up to 60 to correct the shape after checking it)"}, "load_cases": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "weight": {"type": "number", "description": "importance when looking for the stiffest shape (default 1)"}, "temperature_c": {"type": "number", "description": "uniform part temperature in this case (Static Structural)"}}, "required": ["name"]}, "description": "Weights and temperatures of load cases; only needed to change a default"}, "limits": {"type": "object", "properties": {"stress_mpa": {"type": "number", "description": "highest von Mises stress"}, "safety_factor": {"type": "number", "description": "instead of stress_mpa: yield strength / stress, per material"}, "stress_away_from": {"type": "array", "items": {"type": "string"}, "description": "faces near which stress is not judged (corners of a fixed support, where stress grows without end as elements shrink)"}, "stress_away_mm": {"type": "number", "description": "how near (default 2 elements)"}, "displacement": {"type": "array", "items": {"type": "object", "properties": {"faces": {"type": "array", "items": {"type": "string"}}, "max_mm": {"type": "number"}, "direction": {"description": "x, y, z or a vector: only movement along it (default: total movement)"}}, "required": ["faces", "max_mm"]}, "description": "largest movement of faces; the elements at these faces stay"}, "frequency_hz": {"type": "number", "description": "lowest allowed first natural frequency"}, "buckling_factor": {"type": "number", "description": "how many times each case's loads the part must take before it buckles, e.g. 3 (Static Structural, Thermal Stress). Matters for thin parts under compression; adds about as much time as a second solve per step"}, "temperature_c": {"type": "number", "description": "highest temperature (Steady Thermal, Thermal Stress)"}}, "description": "Every limit holds in every load case. Finds the lightest shape that meets them"}, "filter_radius_mm": {"type": "number", "description": "default 1.6 × element size (with a lattice at least half a cell)"}, "lattice": {"type": "object", "properties": {"cell_mm": {"type": "number", "description": "size of one gyroid cell (default 8)"}, "skin_mm": {"type": "number", "description": "thickness of the solid skin (default 1.2)"}, "min_wall_mm": {"type": "number", "description": "thinnest lattice wall the printer makes; sets the lowest density (default 0.8)"}, "max_density": {"type": "number", "description": "densest lattice, up to 0.8 (default 0.6)"}, "graded": {"type": "boolean", "description": "denser where the load is high (default true); false: the same everywhere"}, "openings": {"type": "object", "properties": {"faces": {"type": "array", "items": {"type": "string"}}, "diameter_mm": {"type": "number", "description": "default 5"}}, "required": ["faces"], "description": "one hole is drilled into each of these faces to let powder out"}}, "description": "Instead of removing material from the outside: the outer shape stays, with a solid skin and a gyroid lattice inside, for printing (process fdm, sls or none; no step). Give {} for the defaults. volume_fraction is then the share of the whole solid part's weight (default: the middle of what is possible). The part must be thick, at least two cells between the skins. Stress is judged at its peak in the walls. Writes one closed STL and beside it a .section.png picture of a cut"}, "export_path": {"type": "string"}, "step": {"type": "boolean", "description": "also write the shape as a CAD solid for FreeCAD and others: a .step file next to the STL. Original flat faces and whole holes stay exact, extruded and sheet shapes get outlines of lines and arcs. The file is read back and solved again ('STEP: …' in the answer)"}, "manufacturing": {"type": "object", "properties": {"process": {"type": "string", "enum": ["fdm", "sls", "milling", "extrusion", "sheet"], "description": "fdm: printed layer by layer, nothing overhangs too far. sls: powder bed, no enclosed cavities. milling: a tool reaches all empty space. extrusion: one profile along an axis. sheet: one flat cut sheet (no bends)"}, "min_member_mm": {"type": "number", "description": "thinnest wall or strut (needs elements of half this size)"}, "max_member_mm": {"type": "number", "description": "thickest wall or strut, not counting keep regions"}, "direction": {"type": "string", "description": "fdm: from the bed upwards, \"+z\" (default), \"-z\", \"+x\", …"}, "max_overhang_deg": {"type": "number", "description": "fdm: largest overhang from the vertical (default 45; held to 27, 35, 45, 55 or 63)"}, "directions": {"type": "array", "items": {"type": "string"}, "description": "milling: the sides the tool comes from, e.g. [\"+z\", \"-z\"]"}, "tool_diameter_mm": {"type": "number", "description": "milling: smallest tool, so no pocket or inner corner is tighter (default: one element)"}, "axis": {"type": "string", "enum": ["x", "y", "z"], "description": "extrusion: along the profile; sheet: across its thickness"}, "thickness_mm": {"type": "number", "description": "sheet: a whole number of elements"}, "at_mm": {"type": "number", "description": "sheet: position of its lower face (default: where the loads are)"}}, "description": "How the part will be made. The optimiser only looks for shapes that can be made this way, and the finished shape is measured against each rule (in 'limits', with 'met')"}, "keep_faces": {"type": "array", "items": {"type": "string"}, "description": "Faces with a solid layer behind them (bearing seats, mating faces)"}, "keep_depth_mm": {"type": "number", "description": "Thickness of that layer (default 2 elements)"}, "mirror": {"type": "array", "items": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number"}}, "required": ["axis", "at"]}, "description": "Mirror planes, at most one per axis, e.g. [{\"axis\": \"y\", \"at\": 30}]"}, "repeat": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "center": v3s("A point on the axis, mm"), "count": {"type": "integer"}}, "required": ["axis", "center", "count"], "description": "Equal copies around an axis (not together with mirror). Exact for 2 and 4 when the elements line up, otherwise to within an element."}}), &[]),
+        t("board_bending", "How a circuit board bends from uneven copper when its temperature changes. A layered plate on the imported board's outline: every cell has the real copper coverage of each layer at its real height. Gives bow and twist in % (IPC-TM-650 2.4.22; 0.75 % is the usual limit for boards with surface-mount parts) and how far the board is out of flat. The board lies free; parts ride along.", json!({
+            "from_c": {"type": "number", "description": "°C where the board is flat and free of stress (default 150, about the laminate's glass transition)"}, "to_c": {"type": "number", "description": "°C of the board now, e.g. 20 (default), 85 in use or 245 in reflow"},
+            "top_minus_bottom_c": {"type": "number", "description": "how much warmer the top is than the bottom (default 0)"},
+            "temperatures": {"type": "string", "enum": ["even", "solution"], "description": "even (default): to_c everywhere; solution: from the thermal solution on show"},
+            "cell_mm": {"type": "number", "description": "cell size of the plate (default: about 5000 cells)"}, "body": {"type": "string", "description": "the board, if there are several"}
+        }), &[]),
         t("print_warp", "How a printed plastic part warps. Builds the mesh up layer by layer along the body's build_direction (default +z): each layer turns solid hot and shrinks onto the colder part below while the bed holds it; then the part cools and is let go. Gives the corner lift, the shrinkage and the pull of the bed, and can write the shape bent the other way as STL. Elastic and approximate until a measured lift is given. Loads and supports of the model are not used.", json!({
             "solid_c": {"type": "number", "description": "°C where the plastic turns solid (default by the material's name: PLA 60, PETG 80, ASA 100, ABS 105, PC 145, nylon 150)"},
             "bed_c": {"type": "number", "description": "bed °C (default by the material's name)"}, "chamber_c": {"type": "number", "description": "air around the part while printing, °C (default 25)"}, "room_c": {"type": "number", "description": "°C after cooling (default 20)"},

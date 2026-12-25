@@ -46,9 +46,9 @@ const INTERACTIVE: [&str; 4] = ["screenshot_gui", "plan_simulation", "list_local
 /// Tools that need no model and answer with quantities.
 const BY_NUMBERS: [&str; 3] = ["design_gears", "bearing_life", "design_joint"];
 /// Tools whose answer is the solution that checks look at.
-const RESULT: [&str; 3] = ["print_warp", "solve", "motion_fatigue"];
+const RESULT: [&str; 4] = ["board_bending", "print_warp", "solve", "motion_fatigue"];
 /// Tools that solve something (skipped by `--estimate`).
-const SOLVES: [&str; 9] = ["print_warp", "motion_fatigue", "explore_outcomes", "solve", "run_parameter_study", "optimize_design", "surrogate_optimize", "topology_optimize", "mesh_convergence"];
+const SOLVES: [&str; 10] = ["board_bending", "print_warp", "motion_fatigue", "explore_outcomes", "solve", "run_parameter_study", "optimize_design", "surrogate_optimize", "topology_optimize", "mesh_convergence"];
 /// Read-only or model-building tools that need no solution; everything else is skipped by `--estimate`.
 const NEEDS_RESULT: [&str; 10] = ["open_outcome", "compare_build_directions", "get_results", "render_image", "probe", "plot_path", "export_vtk", "make_report", "fatigue_life", "fit_surrogate"];
 const SEEDED: [&str; 3] = ["run_parameter_study", "optimize_design", "surrogate_optimize"];

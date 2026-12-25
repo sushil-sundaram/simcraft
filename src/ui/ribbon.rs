@@ -298,6 +298,9 @@ impl SimApp {
                         if tool(ui, &p, "🔌", "DC drop", Some(if on { p.accent } else { p.ok }), true) {
                             self.open_pcb_dc(ui.ctx(), &path);
                         }
+                        if tool(ui, &p, "🌡", "Bending", None, true) {
+                            self.open_board_bending();
+                        }
                     });
                 }
                 if kind == AnalysisType::StaticStructural {

@@ -99,6 +99,7 @@ impl Sx {
     }
 }
 
+pub mod bend;
 pub mod dc;
 
 pub fn parse(text: &str) -> Result<Sx> {
@@ -180,6 +181,8 @@ pub struct PcbData {
     pub thickness: f64,
     /// copper layers: name, thickness [mm]
     pub layers: Vec<(String, f64)>,
+    /// Middle of each copper layer below the top of the board [mm]
+    pub depth: Vec<f64>,
     pub footprints: Vec<Footprint>,
     /// raster: pixel size [mm], dims
     pub res: f64,
@@ -497,18 +500,28 @@ impl PcbData {
         }
         let mut cu_t: BTreeMap<String, f64> = BTreeMap::new();
         let mut stack_total = 0.0;
+        let mut cu_z: BTreeMap<String, f64> = BTreeMap::new();
         if let Some(st) = root.get("setup").and_then(|s| s.get("stackup")) {
             for l in st.all("layer") {
                 let t = l.get("thickness").and_then(|t| t.num(1)).unwrap_or(0.0);
                 stack_total += t;
                 if let Some(name) = l.atom(1)
                     && name.ends_with(".Cu") {
+                        cu_z.insert(name.to_string(), stack_total - t / 2.0);
                         cu_t.insert(name.to_string(), t);
                     }
             }
         }
         let thickness = root.get("general").and_then(|g| g.get("thickness")).and_then(|t| t.num(1)).filter(|t| *t > 0.0).unwrap_or(if stack_total > 0.2 { stack_total } else { 1.6 });
         let layers: Vec<(String, f64)> = layer_names.iter().map(|n| (n.clone(), cu_t.get(n).copied().filter(|t| *t > 0.0).unwrap_or(0.035))).collect();
+
+        // the stack-up's heights when it is complete, else evenly spaced layers
+        let depth: Vec<f64> = if layers.iter().all(|(n, _)| cu_z.contains_key(n)) && stack_total > 0.2 {
+            layers.iter().map(|(n, _)| cu_z[n] * thickness / stack_total).collect()
+        } else {
+            let (first, last) = (layers[0].1 / 2.0, thickness - layers[layers.len() - 1].1 / 2.0);
+            (0..layers.len()).map(|i| first + (last - first) * i as f64 / (layers.len() - 1).max(1) as f64).collect()
+        };
 
         // ---- outline
         let mut pieces: Vec<Vec<P2>> = Vec::new();
@@ -760,7 +773,7 @@ impl PcbData {
                 Footprint { lo: [a[0].min(b[0]), a[1].min(b[1])], hi: [a[0].max(b[0]), a[1].max(b[1])], ..f }
             })
             .collect();
-        Ok(PcbData { path: path.to_string(), loops, size, thickness, layers, footprints, res, nx, ny, sat, via_sat, copper_fraction, n_vias: vias.len(), n_tracks, warnings, frame: [fx0, fy1] })
+        Ok(PcbData { path: path.to_string(), loops, size, thickness, layers, depth, footprints, res, nx, ny, sat, via_sat, copper_fraction, n_vias: vias.len(), n_tracks, warnings, frame: [fx0, fy1] })
     }
 
     /// Board coordinates contain (x, y) (inside the outline, outside cutouts)?
