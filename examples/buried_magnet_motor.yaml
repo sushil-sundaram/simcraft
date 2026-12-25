@@ -1,0 +1,40 @@
+# Magnets buried in a V, and the current angle that gives the most torque.
+#   simcraft run buried_magnet_motor.yaml --out out
+# Sizes of the 2004 Toyota Prius traction motor, whose measurements are public (ORNL/TM-2004/247). Part of the
+# torque comes from the rotor's iron alone, so the current runs well ahead of the voltage. Millimetres, amperes, tesla.
+id: buried_magnet_motor
+title: Buried-magnet motor, 48 slots and 8 poles
+steps:
+  - op: set_motor
+    slots: 48
+    poles: 8
+    length: 83.6
+    stacking_factor: 0.97
+    bore_diameter: 161.93
+    air_gap: 0.73
+    magnet_layout: v
+    magnet_width: 18.9            # one of the two pieces
+    magnet_thickness: 6.5
+    magnet_depth: 10.96
+    magnet_v_angle: 145.3
+    magnet_bridge: 1.43
+    magnet_spacing: 14
+    remanence: 1.04               # fitted to the measured voltage; the published 1.24 T gives 23 % too much
+    stator_yoke_diameter: 269.24
+    rotor_yoke_diameter: 110.64
+    yoke_thickness: 20.13
+    tooth_width: 7.62
+    slot_opening: 1.93
+    tip_height: 1.02
+    turns_per_coil: 9
+    coil_span: 5
+    layers: 1
+    current: 250
+    speed_rpm: 1200
+    best_angle: true
+    mesh_quality: coarse
+    steps: 12
+checks:
+  - {name: current angle, quantity: Best current angle, op: ">=", value: 40}
+  - {name: torque, quantity: Average torque, op: ">=", value: 200}
+render: [magnetic_flux_density]

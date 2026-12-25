@@ -2,7 +2,7 @@
 
 use super::SimApp;
 use super::theme::{line_chart, primary};
-use crate::motor::{Magnetization, MotorMesh, MotorResult, MotorSpec, Quality, Rotor, mesh, picture};
+use crate::motor::{DiscLayout, Flux, MagnetLayout, Magnetization, MotorMesh, MotorResult, MotorSpec, Quality, Rotor, mesh, picture};
 use crate::motor::spec::Stage;
 use crate::render;
 use eframe::egui::{self, Color32, RichText, vec2};
@@ -47,6 +47,30 @@ const SIZES: [(&str, &str, Get); 14] = [
     ("Stacking factor", "", |m| &mut m.stacking_factor),
     ("Slot fill", "", |m| &mut m.slot_fill),
 ];
+/// Of a flat motor, instead of those above up to the tips.
+const DISCS: [(&str, &str, Get); 11] = [
+    ("Outer diameter", " mm", |m| &mut m.outer_diameter),
+    ("Inner diameter", " mm", |m| &mut m.inner_diameter),
+    ("Air gap", " mm", |m| &mut m.air_gap),
+    ("Magnet thickness", " mm", |m| &mut m.magnet_thickness),
+    ("Magnet share of pole", "", |m| &mut m.magnet_arc),
+    ("Stator thickness", " mm", |m| &mut m.stator_thickness),
+    ("Yoke thickness", " mm", |m| &mut m.yoke_thickness),
+    ("Rotor iron thickness", " mm", |m| &mut m.rotor_thickness),
+    ("Slot width", " mm", |m| &mut m.slot_width),
+    ("Slot opening", " mm", |m| &mut m.slot_opening),
+    ("Tip height", " mm", |m| &mut m.tip_height),
+];
+const BURIED: [(&str, &str, Get); 4] = [
+    ("Magnet width", " mm", |m| &mut m.magnet_width),
+    ("Iron above them", " mm", |m| &mut m.magnet_depth),
+    ("Bridge to surface", " mm", |m| &mut m.magnet_bridge),
+    ("Iron between poles", " mm", |m| &mut m.magnet_spacing),
+];
+const V_SHAPE: [(&str, &str, Get); 2] = [
+    ("Angle of the V", "°", |m| &mut m.magnet_v_angle),
+    ("Iron inside the V", " mm", |m| &mut m.magnet_rib),
+];
 const DRIVE: [(&str, &str, Get); 6] = [
     ("Peak current", " A", |m| &mut m.current),
     ("Current advance", "°", |m| &mut m.advance_angle),
@@ -70,7 +94,7 @@ const HEAT: [(&str, &str, Get); 3] = [
     ("Remanence per °C", " %", |m| &mut m.remanence_temp_coeff),
     ("Coercivity per °C", " %", |m| &mut m.coercivity_temp_coeff),
 ];
-const COUNTS: [(&str, Count); 7] = [
+const COUNTS: [(&str, Count); 8] = [
     ("Slots", |m| &mut m.slots),
     ("Poles", |m| &mut m.poles),
     ("Turns per coil", |m| &mut m.turns_per_coil),
@@ -78,6 +102,7 @@ const COUNTS: [(&str, Count); 7] = [
     ("Coil sides per slot", |m| &mut m.layers),
     ("Parallel paths", |m| &mut m.parallel_paths),
     ("Rotor positions", |m| &mut m.steps),
+    ("Rings", |m| &mut m.slices),
 ];
 
 impl SimApp {
@@ -116,7 +141,7 @@ impl SimApp {
             match &bad {
                 Some(e) => ui.colored_label(p.err, format!("⚠ {e}")),
                 None if stale || changed && result.is_some() => ui.colored_label(p.warn, "The results are from the motor before these changes"),
-                None => ui.colored_label(p.weak, "Round motor with surface magnets, seen along its shaft. Lengths in mm."),
+                None => ui.colored_label(p.weak, if d.flux == Flux::Axial { "Flat motor: its middle ring, unrolled. Lengths in mm." } else { "Round motor, seen along its shaft. Lengths in mm." }),
             };
         });
         ui.separator();
@@ -249,14 +274,70 @@ fn form(ui: &mut egui::Ui, d: &mut MotorSpec, steels: &[String]) {
     };
     egui::CollapsingHeader::new("Shape").default_open(true).show(ui, |ui| {
         egui::Grid::new("motor-shape").num_columns(2).show(ui, |ui| {
+            ui.label("Motor");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut d.flux, Flux::Radial, "round");
+                if ui.selectable_value(&mut d.flux, Flux::Axial, "flat").on_hover_text("Discs: the flux crosses the air gap along the shaft (axial flux)").clicked() {
+                    // neither goes with a flat motor
+                    d.magnet_layout = MagnetLayout::Surface;
+                    d.housing_resistance = 0.0;
+                    d.cycle.clear();
+                }
+            });
+            ui.end_row();
+            if d.flux == Flux::Axial {
+                ui.label("Discs");
+                let name = |l: DiscLayout| match l {
+                    DiscLayout::Single => "one stator, one rotor",
+                    DiscLayout::DoubleRotor => "two rotors outside",
+                    DiscLayout::DoubleStator => "two stators outside",
+                };
+                egui::ComboBox::from_id_salt("motor-discs").width(130.0).selected_text(name(d.disc_layout)).show_ui(ui, |ui| {
+                    for l in [DiscLayout::Single, DiscLayout::DoubleRotor, DiscLayout::DoubleStator] {
+                        ui.selectable_value(&mut d.disc_layout, l, name(l));
+                    }
+                });
+                ui.end_row();
+                counts(ui, d, &COUNTS[..2]);
+                numbers(ui, d, &DISCS);
+                return;
+            }
             ui.label("Rotor");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut d.rotor, Rotor::Inner, "inside");
-                ui.selectable_value(&mut d.rotor, Rotor::Outer, "outside");
+                if ui.selectable_value(&mut d.rotor, Rotor::Outer, "outside").clicked() {
+                    d.magnet_layout = MagnetLayout::Surface;
+                }
             });
             ui.end_row();
+            ui.label("Magnets");
+            let name = |l: MagnetLayout| match l {
+                MagnetLayout::Surface => "on the surface",
+                MagnetLayout::Flat => "buried, flat",
+                MagnetLayout::V => "buried, in a V",
+            };
+            ui.add_enabled_ui(d.rotor == Rotor::Inner, |ui| {
+                egui::ComboBox::from_id_salt("motor-magnets").width(130.0).selected_text(name(d.magnet_layout)).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut d.magnet_layout, MagnetLayout::Surface, name(MagnetLayout::Surface));
+                    for l in [MagnetLayout::Flat, MagnetLayout::V] {
+                        if ui.selectable_label(d.magnet_layout == l, name(l)).clicked() && d.magnet_layout != l {
+                            d.bury(l);
+                        }
+                    }
+                });
+            }).response.on_disabled_hover_text("Buried magnets need a rotor inside the stator");
+            ui.end_row();
             counts(ui, d, &COUNTS[..2]);
-            numbers(ui, d, &SIZES[..12]);
+            if d.magnet_layout == MagnetLayout::Surface {
+                numbers(ui, d, &SIZES[..12]);
+            } else {
+                numbers(ui, d, &SIZES[..4]);
+                numbers(ui, d, &BURIED);
+                if d.magnet_layout == MagnetLayout::V {
+                    numbers(ui, d, &V_SHAPE);
+                }
+                numbers(ui, d, &SIZES[5..12]);
+            }
         });
     });
     egui::CollapsingHeader::new("Winding and steel").default_open(true).show(ui, |ui| {
@@ -274,13 +355,19 @@ fn form(ui: &mut egui::Ui, d: &mut MotorSpec, steels: &[String]) {
     });
     egui::CollapsingHeader::new("Magnets and current").default_open(true).show(ui, |ui| {
         egui::Grid::new("motor-drive").num_columns(2).show(ui, |ui| {
-            ui.label("Magnetised");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut d.magnetization, Magnetization::Parallel, "parallel");
-                ui.selectable_value(&mut d.magnetization, Magnetization::Radial, "radial");
-            });
+            if d.magnet_layout == MagnetLayout::Surface {
+                ui.label("Magnetised");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut d.magnetization, Magnetization::Parallel, "parallel");
+                    ui.selectable_value(&mut d.magnetization, Magnetization::Radial, "radial");
+                });
+                ui.end_row();
+            }
+            numbers(ui, d, &DRIVE[..1]);
+            ui.label("Best current angle");
+            ui.checkbox(&mut d.best_angle, "find it").on_hover_text("Use the angle that gives the most torque at this current; matters for buried magnets");
             ui.end_row();
-            numbers(ui, d, &DRIVE);
+            numbers(ui, d, if d.best_angle { &DRIVE[2..] } else { &DRIVE[1..] });
         });
     });
     egui::CollapsingHeader::new("Heat").default_open(true).show(ui, |ui| {
@@ -289,7 +376,9 @@ fn form(ui: &mut egui::Ui, d: &mut MotorSpec, steels: &[String]) {
             ui.label("Temperatures");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut solved, false, "given");
-                ui.selectable_value(&mut solved, true, "from losses");
+                if d.flux == Flux::Radial {
+                    ui.selectable_value(&mut solved, true, "from losses");
+                }
             });
             ui.end_row();
             if solved && d.housing_resistance == 0.0 {
@@ -311,7 +400,7 @@ fn form(ui: &mut egui::Ui, d: &mut MotorSpec, steels: &[String]) {
     });
     egui::CollapsingHeader::new("Accuracy").default_open(true).show(ui, |ui| {
         egui::Grid::new("motor-accuracy").num_columns(2).show(ui, |ui| {
-            counts(ui, d, &COUNTS[6..]);
+            counts(ui, d, if d.flux == Flux::Axial { &COUNTS[6..] } else { &COUNTS[6..7] });
             ui.label("Mesh");
             ui.horizontal(|ui| {
                 for (q, name) in [(Quality::Coarse, "coarse"), (Quality::Normal, "normal"), (Quality::Fine, "fine")] {

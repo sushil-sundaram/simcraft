@@ -1,0 +1,35 @@
+# A flat (axial-flux) motor: magnets in a rotor without iron, between two slotted stators.
+#   simcraft run flat_motor.yaml --out out
+# Sizes of a motor that was built and measured (C. Corey, University of Wisconsin-Madison, 2019), for comparison:
+# 125 V RMS per stator and phase at 1800 rpm. The rings leave out the field lost at the inner and outer edges, so
+# SimCraft says 136 V (8 % more), like the author's own flat slices (135 V). Millimetres, amperes, tesla.
+id: flat_motor
+title: Flat motor, 60 slots and 10 poles, two stators
+steps:
+  - op: set_motor
+    flux: axial
+    disc_layout: double_stator
+    slots: 60
+    poles: 10
+    outer_diameter: 191.7
+    inner_diameter: 75.5
+    air_gap: 3.8
+    magnet_thickness: 13.7
+    magnet_arc: 0.66
+    remanence: 1.375
+    recoil_permeability: 1.011
+    rotor_thickness: 0            # the magnets go right through
+    slot_width: 2.67
+    slot_opening: 2.67            # as wide as the slot: open slots
+    stator_thickness: 44.5
+    yoke_thickness: 19.1
+    turns_per_coil: 8
+    coil_span: 5
+    layers: 2
+    current: 6.58
+    speed_rpm: 1800
+    steps: 12
+checks:
+  - {name: voltage of both stators in series, quantity: "Back-EMF, first harmonic", op: ">=", value: 354}
+  - {name: torque, quantity: Average torque, op: ">=", value: 18}
+render: [magnetic_flux_density]

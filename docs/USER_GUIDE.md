@@ -681,9 +681,9 @@ at the start temperature (no Curie point or σ(T) yet).
 
 ### Motors (2D section)
 
-**Motor (2D section)** solves a round three-phase motor with surface magnets, seen along its shaft:
-inner or outer rotor, any slot and pole count that can be wound with equal phases. The steel saturates
-(B–H curve). It is for motors you design; for one you buy, the datasheet is better.
+**Motor (2D section)** solves a three-phase motor with permanent magnets: round, seen along its shaft, with an
+inner or outer rotor and magnets on the surface or buried in the iron; or flat (axial flux). Any slot and pole
+count works that can be wound with equal phases. The steel saturates (B–H curve). It is for motors you design; for one you buy, the datasheet is better.
 
 The motor is described by numbers, not by 3D bodies, and lives beside the 3D model in the project. Choose
 the analysis in **SETUP** and the **Motor** tab opens at the bottom: change a number and the picture
@@ -696,7 +696,22 @@ then `solve`, `get_results` and `render_image` (`position` picks the rotor posit
   from the gap, so with an inner rotor the stator yoke is the outside of the motor and the rotor yoke the
   shaft; with an outer rotor it is the other way round.
 - **Current** is the peak value per phase, driven as a sine in step with the back-EMF; **advance angle**
-  moves it ahead for field weakening.
+  moves it ahead for field weakening. **Best current angle** (`best_angle`) finds the angle that gives the most
+  torque at this current and uses it; the curve *Torque over current angle* shows how much depends on it. It matters for
+  buried magnets, where the iron adds torque of its own. *Direct* and *quadrature inductance* are given there too.
+- **Buried magnets** (`magnet_layout` `flat` or `v`, inner rotor only): `magnet_width` is one piece, `magnet_depth` the
+  iron above it at the pole's middle, `magnet_bridge` the thin iron between a pocket's end and the surface,
+  `magnet_spacing` the iron between neighbouring poles. For a V also `magnet_v_angle` and `magnet_rib` (iron between the
+  two pieces). Choosing them in the window starts from sizes that fit. Whether the bridges stand the pull of the
+  magnets at speed is not checked.
+- **Flat motors** (`flux: axial`): `disc_layout` is `single` (one stator, one rotor), `double_rotor` (a stator between
+  two rotors; `yoke_thickness: 0` for loose teeth without a yoke) or `double_stator` (a rotor between two stators;
+  `rotor_thickness: 0` when the magnets go right through a rotor without iron). Sizes: `outer_diameter`,
+  `inner_diameter`, `stator_thickness` (one whole stator along the shaft), `rotor_thickness` (iron only), `yoke_thickness`,
+  `slot_width` (parallel slots; `slot_opening` as wide makes them open). `air_gap` is each gap. Torque, voltage, resistance
+  and mass are of the whole motor, both sides in series. *Pull between rotor and stator* is the force on each
+  gap, which the bearings feel in a single motor. The motor is cut into `slices` rings, each solved on its own;
+  the picture is the middle ring, unrolled. Temperatures from losses are not available for flat motors.
 - **Results**: average torque and ripple, cogging torque (peak to peak, no current), back-EMF and its
   harmonics, torque and speed constant, inductance and resistance, copper and stator iron loss,
   efficiency, highest flux density in teeth and yoke, lowest in the magnets, mass of the active parts.
@@ -730,10 +745,26 @@ then `solve`, `get_results` and `render_image` (`position` picks the rotor posit
 - **Studies** can vary every number as `motor.<field>`, e.g. `motor.slot_opening`, with responses such as
   `quantity:Cogging torque`. A combination that cannot be wound or built fails alone and the study goes on.
   [`examples/joint_motor.yaml`](../examples/joint_motor.yaml) finds a light joint motor this way (about a minute).
+  [`examples/buried_magnet_motor.yaml`](../examples/buried_magnet_motor.yaml) and
+  [`examples/flat_motor.yaml`](../examples/flat_motor.yaml) are two real motors with published measurements.
 
 **How far to trust it.** Against a motor that was built and measured (Ishak, Zhu & Howe 2005), the back-EMF
 is within 1 %, the inductances within 5 % and the cogging torque within 5 % (its tooth tips were read from a
-drawing and the steel is assumed, so expect less luck with yours). Real motors differ from any 2D result:
+drawing and the steel is assumed, so expect less luck with yours).
+
+*Buried magnets*, against the 2004 Prius motor (Oak Ridge, TM-2004/247): with the published magnet strength (1.24 T) the
+voltage comes out 23 % too high, as in other published models of it (17–25 %). With the strength fitted to that one voltage
+(1.04 T), the torque with the rotor held is within 8.2 % of the measured one from 50 to 250 A, and the best angle is 49°
+(others: 48–50°). So measure the voltage of a real motor once, and set `remanence` to match.
+
+*Flat motors*, against one that was built and measured (Corey 2019): voltage **8 % too high**, inductance within 2 %.
+The author's own flat slices give the same voltage as SimCraft (135.2 and 135.6 V) and a 3D solution comes closer, so the
+difference is mostly the field that spills over at the inner and outer edges, which rings leave out. For a second motor
+(Mirimani & Vahedi 2010) SimCraft is **22 % above** the published 3D voltage and 18 % above its pull: its teeth
+narrow to 1.6 mm at the inner edge and its steel is not named. Expect 5–10 % too much torque from a flat motor, more
+when the ring is narrow against gap plus magnet, or when the inner teeth are thin.
+
+Real motors differ from any 2D result:
 
 - Flux that leaks at the ends of the stack is left out, so torque is somewhat high, more so for short,
   wide motors. The winding's resistance includes an estimate of its ends.
@@ -1717,8 +1748,8 @@ mesh too, and check its licence terms before publishing comparisons.
   properties at the start temperature (no σ(T), Curie point or re-solving the field as the part
   heats). Large eddy-current models solve more slowly than magnetostatics (a 4-unknown complex
   system: ~400 k unknowns in ~10 s, 280 k in a finely refined slice ~45 s).
-- Motors: 2D section of round machines with surface magnets only (no buried magnets, axial-flux, brushed or
-  induction motors), steady temperatures only (no warming up over time), sine current (§7, Motors).
+- Motors: permanent magnets and sine current only (no brushed, induction or magnet-free reluctance motors). Flat motors are
+  solved as rings, without the field lost at the inner and outer edges and without temperatures from losses (§7, Motors).
 - CFD is incompressible; turbulence models are LVEL (algebraic) and k-ω SST with wall functions (no
   LES); separated flows need fine meshes with SST (a backward-facing step at 10 cells per step height
   reattaches too early); in

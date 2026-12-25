@@ -244,7 +244,10 @@ impl MotorResult {
         let series: serde_json::Map<String, Value> = self.curves.iter().map(|c| (if c.over == ANGLE { format!("{} [{}]", c.name, c.unit) } else { format!("{} [{}] over {}", c.name, c.unit, c.over) }, json!(c.points))).collect();
         json!({
             "analysis": "Motor",
-            "note": format!("{} slots, {} poles, 2D section", self.spec.slots, self.spec.poles),
+            "note": match self.spec.flux {
+                Flux::Radial => format!("{} slots, {} poles, 2D section", self.spec.slots, self.spec.poles),
+                Flux::Axial => format!("{} slots, {} poles, flat motor as {} rings; fields and pictures are those of the middle ring", self.spec.slots, self.spec.poles, self.spec.slices),
+            },
             "quantities": self.quantities.iter().map(|q| json!({"name": q.name, "value": q.value, "unit": q.unit})).collect::<Vec<_>>(),
             "curves": {"x": "Rotor angle [electrical °], unless a name says otherwise", "series": series},
             "emf_harmonics_v": self.emf_harmonics.iter().take(8).enumerate().map(|(i, v)| json!({"order": 2 * i + 1, "amplitude": v})).collect::<Vec<_>>(),

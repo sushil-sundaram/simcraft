@@ -565,6 +565,7 @@ mod heat {
 
 /// Through the tools that the window, MCP and `simcraft run` share.
 mod app {
+    use super::*;
     use serde_json::{Value, json};
     use simcraft::batch::{self, Options};
     use simcraft::session::{Shared, new_core};
@@ -664,6 +665,72 @@ mod app {
         assert!(quantity(&r, "Winding temperature") > quantity(&r, "Magnet temperature"));
         assert!(quantity(&r, "Demagnetisation reserve") > 1.0);
         assert!(refused(&c, "set_motor", json!({"housing_resistance": -1})).contains("housing_resistance"));
+    }
+
+    /// Flat and buried motors through the tools: described by an agent, drawn, solved, and drawn with the field.
+    #[test]
+    fn flat_and_buried_motors_go_through_the_tools() {
+        let c = new_core();
+        let defs = simcraft::session::tool_defs();
+        let known = &defs.iter().find(|d| d["name"] == "set_motor").unwrap()["inputSchema"]["properties"];
+        for (f, kind) in [("flux", "string"), ("disc_layout", "string"), ("magnet_layout", "string"), ("best_angle", "boolean"), ("slices", "integer")] {
+            assert_eq!(known[f]["type"], json!(kind), "{f}");
+        }
+        for layout in ["single", "double_rotor", "double_stator"] {
+            let mut a = quick();
+            a["flux"] = json!("axial");
+            a["disc_layout"] = json!(layout);
+            a["slices"] = json!(2);
+            let r = call(&c, "set_motor", a);
+            assert!(r["slot_area_mm2"].as_f64().unwrap() > 10.0, "{r}");
+            assert!(c.call("render_image", &json!({})).unwrap().image_png.is_some());
+        }
+        let r = call(&c, "solve", json!({}));
+        assert!(quantity(&r, "Pull between rotor and stator") > 0.0);
+        assert!(r["note"].as_str().unwrap().contains("rings"), "{r}");
+        let img = c.call("render_image", &json!({"position": 2, "width": 500, "height": 400})).unwrap();
+        assert!(img.image_png.unwrap().len() > 5000);
+        let mut a = quick();
+        a["flux"] = json!("radial");
+        a["magnet_layout"] = json!("flat");
+        a["best_angle"] = json!(true);
+        call(&c, "set_motor", a);
+        let r = call(&c, "solve", json!({}));
+        assert!(quantity(&r, "Highest torque at this current") > 0.0);
+    }
+
+    /// The strip shows every part of both halves of a double motor, and fills the picture's width.
+    #[test]
+    fn a_flat_motor_is_drawn_as_a_strip() {
+        for layout in [DiscLayout::Single, DiscLayout::DoubleRotor, DiscLayout::DoubleStator] {
+            let s = quick_flat(layout);
+            let p = simcraft::motor::picture::draw(&s, &build(&s).unwrap(), None, false, 400, 400, false);
+            let has = |c: [u8; 3], rows: std::ops::Range<usize>| rows.flat_map(|y| (0..400).map(move |x| (y * 400 + x) * 4)).filter(|&i| p.rgba[i..i + 3] == c).count();
+            let (red, blue, steel, coil) = ([196, 72, 72], [70, 98, 178], [150, 158, 170], [90, 160, 90]);
+            for c in [red, blue, steel, coil] {
+                assert!(has(c, 0..400) > 200, "{layout:?} {c:?}");
+            }
+            if layout != DiscLayout::Single {
+                assert!(has(red, 0..200) > 100 && has(red, 200..400) > 100 && has(coil, 0..200) > 100 && has(coil, 200..400) > 100, "{layout:?}");
+            }
+        }
+    }
+
+    fn quick_flat(disc_layout: DiscLayout) -> MotorSpec {
+        MotorSpec { flux: Flux::Axial, disc_layout, mesh_quality: Quality::Coarse, steps: 12, ..Default::default() }
+    }
+
+    /// Choosing buried magnets in the window starts from sizes that can be built.
+    #[test]
+    fn buried_magnets_get_sizes_that_fit() {
+        for (slots, poles, bore, shaft) in [(12, 10, 50.0, 20.0), (48, 8, 162.0, 111.0), (9, 8, 30.0, 10.0), (36, 4, 100.0, 30.0)] {
+            for layout in [MagnetLayout::Flat, MagnetLayout::V] {
+                let mut s = MotorSpec { slots, poles, bore_diameter: bore, stator_yoke_diameter: bore * 1.7, rotor_yoke_diameter: shaft, tooth_width: 0.5 * std::f64::consts::PI * bore / slots as f64, slot_opening: 1.0, tip_height: 0.5, yoke_thickness: 0.08 * bore, ..Default::default() };
+                s.bury(layout);
+                s.check().and_then(|()| build(&s).map(|_| ())).unwrap_or_else(|e| panic!("{slots}/{poles} {layout:?}: {e}"));
+                assert_eq!(s.magnet_layout, layout);
+            }
+        }
     }
 
     #[test]

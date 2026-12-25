@@ -351,6 +351,27 @@ impl MotorSpec {
         }
         Ok(p)
     }
+    /// Buries the magnets, with sizes that fit this rotor as a start: as wide as possible, close to the surface.
+    pub fn bury(&mut self, layout: MagnetLayout) {
+        let round = |x: f64| (x * 10.0).round() / 10.0;
+        let radius = self.radii()[1];
+        let pitch = 2.0 * std::f64::consts::PI * radius / self.poles.max(2) as f64;
+        self.magnet_layout = layout;
+        self.magnet_rib = 0.0;
+        self.magnet_bridge = round(0.02 * radius).clamp(0.3, 1.5);
+        self.magnet_spacing = 2.0 * self.magnet_bridge;
+        self.magnet_thickness = round(self.magnet_thickness.min(0.2 * pitch)).max(0.5);
+        let pieces = if layout == MagnetLayout::V { 2.0 } else { 1.0 };
+        for share in [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2] {
+            for depth in [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5] {
+                self.magnet_width = round(share * pitch / pieces);
+                self.magnet_depth = round(self.magnet_bridge + depth * pitch);
+                if self.pocket().is_ok() {
+                    return;
+                }
+            }
+        }
+    }
     /// +1 when the stator lies outside the gap.
     pub fn outward(&self) -> f64 {
         if self.rotor == Rotor::Inner { 1.0 } else { -1.0 }
