@@ -2118,9 +2118,10 @@ pub fn template() -> Value {
 /// Comparisons that came out badly or need a remark. They stand before the tables, so that nobody has to look for them.
 const KNOWN: &str = "\
 - **Second flat motor, compared with a published 3D solution: missed.** The voltage is 22 % too high and the pull between the discs 18 % too high. The aims were 5 % and 10 %. The paper does not name its steel, and the inner teeth are only 1.6 mm wide. Flat motors leave out the field lost at the inner and outer edges.
-- **First flat motor (built and measured):** the voltage is 8 % too high for the same reason. The 10 % allowed in the table was chosen after seeing this.
+- **First flat motor (built and measured):** the voltage is 8.5 % too high for the same reason. The 10 % allowed in the table was chosen after seeing this.
 - **2004 Prius motor:** the strength of its magnets was fitted to its measured voltage. With the published strength the voltage is 23 % too high.
 - **Rods shot at a wall:** at 373 m/s the foot comes out 9 % too narrow (15.1 mm, measured 16.6 mm). The table shows the slower test.
+- **Turbulent flow:** pressure drop and the length of a wake come out 10 to 14 % off. Use it to compare designs, not for exact values.
 - **Not compared with a real part yet:** print warping, printed parts that are dropped, printed parts judged by layer direction. Test a printed bar before you rely on them (`make_test_kit`).
 ";
 

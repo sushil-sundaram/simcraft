@@ -64,6 +64,8 @@ fn accuracy_page_lists_values_and_misses() {
 #[test]
 fn accuracy_page_in_the_repository_is_complete() {
     let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/ACCURACY.md")).unwrap();
+    let known = |m: &str| m.split("## Known differences").nth(1).unwrap().split("\n## ").next().unwrap().trim().to_string();
+    assert_eq!(known(&page), known(&bench::markdown(&json!({}))), "the remarks on docs/ACCURACY.md are not those of the program");
     for c in bench::cases() {
         assert!(page.contains(&c.title.replace('|', "\\|")), "docs/ACCURACY.md misses '{}': run simcraft bench and copy bench.md there", c.title);
     }
