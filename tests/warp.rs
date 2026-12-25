@@ -59,6 +59,7 @@ fn the_bed_holds_the_part_until_it_is_cold() {
     let c = strip([40.0, 10.0, 2.0], 2.0);
     let v = call(&c, "print_warp", json!({"solid_c": 80, "room_c": 20}));
     assert!(q(&v, "Corner lift") < 1e-4, "{v:#}");
+    near(v["info"]["mass_kg"].as_f64().unwrap(), 800e-9 * 1270.0, 1e-6);
     near(q(&v, "Shrinkage along x"), 40.0 * ALPHA * 60.0, 0.001);
 
     let free = |bed: &str| q(&call(&strip([60.0, 10.0, 4.0], 1.0), "print_warp", json!({"bed": bed})), "Corner lift");

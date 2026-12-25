@@ -395,6 +395,7 @@ impl Job<'_> {
 }
 
 pub fn run(model: &Model, mesh: &Mesh, o: &Options, prog: Prog) -> Result<Results> {
+    let start = std::time::Instant::now();
     if mesh.octree || !mesh.shell.is_empty() {
         bail!("print_warp needs a solid part with one element size: turn local refinement off and use no sheets");
     }
@@ -503,6 +504,10 @@ pub fn run(model: &Model, mesh: &Mesh, o: &Options, prog: Prog) -> Result<Result
     r.note = "after cooling, off the bed".into();
     r.info.solver = if all > DIRECT_MAX_ELEMENTS { "layer by layer, multigrid CG (CPU)" } else { "layer by layer, direct (CPU)" }.into();
     r.info.elements = all;
+    r.info.dofs = 3 * nn;
+    r.info.seconds = start.elapsed().as_secs_f64();
+    r.info.element_size_mm = mesh.h;
+    r.info.mass_kg = (0..all).map(|e| b.mesh.materials[b.mesh.elem_mat[e] as usize].density * fem::node_volumes(&b.mesh, e).iter().sum::<f64>()).sum();
     r.info.nodes = nn;
     r.disp = Some(disp);
     Ok(r)
