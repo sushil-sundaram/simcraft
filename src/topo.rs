@@ -93,8 +93,7 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
         bail!("add a support before optimizing");
     }
     // passive solid: elements owning supported or loaded faces, and keep regions
-    let space = Space::new(model, mesh, &rules)?;
-    let passive = &space.keep;
+    let mut space = Space::new(model, mesh, &rules)?;
     // the part's own weight follows its density; everything else stays
     let mut weightless = mesh.clone();
     weightless.materials.iter_mut().for_each(|m| m.density = 0.0);
@@ -116,7 +115,8 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
         f.resize(n, 0.0);
         f_ext.push(f);
     }
-    let design = designable(&space)?;
+    let mut design = designable(&space)?;
+    let choices = design.len() as f64;
 
     let neigh = neighbours(mesh, s.filter_radius_mm);
 
@@ -126,18 +126,21 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
     let (inside, outside) = start_density(&space, &design, vf, rho_min);
     let mut rho: Vec<f64> = (0..ne)
         .map(|e| match &space.start {
-            _ if passive[e] => 1.0,
+            _ if space.keep[e] => 1.0,
             _ if space.void[e] => rho_min,
             Some(m) if !m[e] => outside,
             _ => inside,
         })
         .collect();
-    let free = free_groups(&space);
+    let mut free = free_groups(&space);
     even_out(&mut rho, &free);
     let mut history = Vec::new();
     let mut last_u = vec![vec![0.0; n]; cases.len()];
-    let iters = s.iterations.clamp(5, 300);
-    for it in 1..=iters {
+    let asked = s.iterations.clamp(5, 300);
+    // iterations so far and planned, and where the last stretch began
+    let (mut it, mut iters, mut began) = (0, asked, 0);
+    loop {
+        it += 1;
         // stiffness for current densities
         let mut k = NodeSparse::new_with_edges(couplings.total_nodes, &mesh.elems, &couplings.extra_edges, 3);
         k.hang = mesh.hang_ctx();
@@ -212,7 +215,7 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
             .collect();
         even_out(&mut dcf, &free);
         // optimality criteria with bisection on the volume multiplier
-        let target = vf * design.len() as f64;
+        let target = vf * choices - (choices - design.len() as f64);
         let mv = 0.2;
         let update = |shift: f64| {
             let (mut l1, mut l2) = (1e-30f64, 1e30f64);
@@ -240,12 +243,25 @@ pub fn run(model: &Model, mesh: &Mesh, s: &TopoSettings, prog: fem::Prog) -> Res
         }
         let change = design.iter().map(|&e| (new[e] - rho[e]).abs()).fold(0.0, f64::max);
         rho = new;
-        let vf = design.iter().map(|&e| rho[e]).sum::<f64>() / design.len() as f64;
+        let vf = (design.iter().map(|&e| rho[e]).sum::<f64>() + choices - design.len() as f64) / choices;
         history.push((it, compliance, vf));
         prog.report(it as f64 / iters as f64, &format!("topology iteration {it}/{iters}: compliance {compliance:.4e} J, change {change:.3}"))?;
-        if it > 10 && change < 0.01 {
+        if it < iters && !(it > began + 10 && change < 0.01) {
+            continue;
+        }
+        // A load that is hardly worth the weight of what carries it may have been cut off: keep a link to it and
+        // let the rest settle around that. Every link runs from the load to a support, so this happens once.
+        let added = if began == 0 { space.link(mesh, &rho, SOLID) } else { 0 };
+        if added == 0 {
             break;
         }
+        (0..ne).filter(|&e| space.keep[e]).for_each(|e| rho[e] = 1.0);
+        design.retain(|&e| !space.keep[e]);
+        free = free_groups(&space);
+        if design.is_empty() || (added as f64) >= vf * choices {
+            break;
+        }
+        (began, iters) = (it, it + (asked / 2).max(12));
     }
 
     let finished = if cases.len() > 1 || s.judge { Some(finish(model, mesh, &space, &rho, &cases, &s.limits, prog)?) } else { None };

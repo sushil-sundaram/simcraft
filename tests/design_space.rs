@@ -293,6 +293,29 @@ fn removed_material_weighs_nothing() {
     assert!(x < 25.0, "{x}");
 }
 
+/// A light load at the end of a shelf that mostly carries itself: the end is hardly worth its weight, but must stay on.
+#[test]
+fn a_light_load_stays_joined_to_the_support() {
+    for (force, mirror) in [(0.3, false), (0.3, true), (0.03, false)] {
+        let (c, s) = (new_core(), Shapes::new());
+        call(&c, "add_box", json!({"name": "D", "size": [96, 12, 30], "material": "Aluminum 6061-T6"}));
+        call(&c, "set_mesh", json!({"element_size_mm": 3}));
+        call(&c, "add_fixed_support", json!({"faces": ["D.xmin"]}));
+        call(&c, "add_gravity", json!({"acceleration": [0, 0, -9.81]}));
+        call(&c, "add_force", json!({"faces": ["D.xmax"], "vector": [0, 0, -force]}));
+        let mut a = json!({"volume_fraction": 0.5, "iterations": 40});
+        if mirror {
+            a["mirror"] = json!([{"axis": "y", "at": 6}]);
+        }
+        let r = s.run(&c, a);
+        println!("{force} N, mirror {mirror}: {} {}", r["quantities"], r["warnings"]);
+        assert_eq!(quantity(&r, "Loads joined to a support"), 1.0, "{force} N, mirror {mirror}: {}", r["warnings"]);
+        let kept = quantity(&r, "Kept material (ρ ≥ 0.5)");
+        assert!((44.0..58.0).contains(&kept), "{kept} %");
+        assert!(r["warnings"].to_string().contains("link to a support"), "{}", r["warnings"]);
+    }
+}
+
 #[test]
 fn markers_leave_ordinary_solves_alone() {
     let solve = |c: &Shared| {

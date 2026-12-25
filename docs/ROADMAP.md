@@ -78,6 +78,10 @@ Turns "find the stiffest shape" into checked, buildable outcomes that a script c
 The plan is in `docs/superpowers/specs/2026-12-25-phase-4-design.md`: test and correct, motor warm-up, gears, joint designer,
 loads from motion, whole-robot check, print warping, boards, more motors, drop tests, downloads.
 
+| # | Item | State |
+|---|---|---|
+| P4.0 | The stiffest shape keeps a link to a load that is hardly worth its weight (`tests/design_space.rs`); the broadband EM tests take 50 s instead of several minutes with the same results. The eddy-current tests are as slow as before: a looser inner solve gained nothing | done |
+
 Later: high-permeability magnetostatics, imported PCB traces in the FDTD grid,
 AC power integrity, component 3D models, benchmark results published with each release.
 
