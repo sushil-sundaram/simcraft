@@ -3,6 +3,7 @@
 use super::SimApp;
 use super::theme::{line_chart, primary};
 use crate::motor::{Magnetization, MotorMesh, MotorResult, MotorSpec, Quality, Rotor, mesh, picture};
+use crate::motor::spec::Stage;
 use crate::render;
 use eframe::egui::{self, Color32, RichText, vec2};
 use serde_json::{Value, json};
@@ -58,8 +59,10 @@ const GIVEN: [(&str, &str, Get); 2] = [
     ("Winding temperature", " °C", |m| &mut m.winding_temperature),
     ("Magnet temperature", " °C", |m| &mut m.magnet_temperature),
 ];
-const COOLING: [(&str, &str, Get); 2] = [
+const COOLING: [(&str, &str, Get); 4] = [
     ("Housing to air", " K/W", |m| &mut m.housing_resistance),
+    ("Housing mass", " kg", |m| &mut m.housing_mass),
+    ("Its heat capacity", " J/(kg·K)", |m| &mut m.housing_heat_capacity),
     ("Surroundings", " °C", |m| &mut m.ambient_temperature),
 ];
 const HEAT: [(&str, &str, Get); 3] = [
@@ -213,14 +216,15 @@ impl SimApp {
             for w in &r.warnings {
                 ui.colored_label(p.warn, format!("⚠ {w}"));
             }
-            ui.horizontal_wrapped(|ui| {
+            self.motor.curve = self.motor.curve.min(r.curves.len().saturating_sub(1));
+            egui::ComboBox::from_id_salt("motor-curve").width(210.0).selected_text(r.curves.get(self.motor.curve).map_or("", |c| c.name)).show_ui(ui, |ui| {
                 for (i, c) in r.curves.iter().enumerate() {
                     ui.selectable_value(&mut self.motor.curve, i, c.name);
                 }
             });
             if let Some(c) = r.curves.get(self.motor.curve) {
                 let pts: Vec<(f64, f64)> = c.points.iter().map(|q| (q[0], q[1])).collect();
-                line_chart(ui, &p, &[(String::new(), pts)], &format!("{} [{}] at each electrical °", c.name, c.unit), vec2(ui.available_width().max(220.0), (h * 0.45).clamp(140.0, 260.0)));
+                line_chart(ui, &p, &[(String::new(), pts)], &if c.over == crate::motor::run::ANGLE { format!("{} [{}] at each electrical °", c.name, c.unit) } else { format!("{} [{}] over {}", c.name, c.unit, c.over) }, vec2(ui.available_width().max(220.0), (h * 0.45).clamp(140.0, 260.0)));
             }
             egui::Grid::new("motor-quantities").num_columns(2).striped(true).show(ui, |ui| {
                 for q in &r.quantities {
@@ -292,6 +296,7 @@ fn form(ui: &mut egui::Ui, d: &mut MotorSpec, steels: &[String]) {
                 d.housing_resistance = 1.0;
             } else if !solved {
                 d.housing_resistance = 0.0;
+                d.cycle.clear();
             }
             numbers(ui, d, if solved { &COOLING } else { &GIVEN });
             // dragging to nothing would switch the choice above
@@ -300,6 +305,9 @@ fn form(ui: &mut egui::Ui, d: &mut MotorSpec, steels: &[String]) {
             }
             numbers(ui, d, &HEAT);
         });
+        if d.housing_resistance > 0.0 {
+            cycle(ui, d);
+        }
     });
     egui::CollapsingHeader::new("Accuracy").default_open(true).show(ui, |ui| {
         egui::Grid::new("motor-accuracy").num_columns(2).show(ui, |ui| {
@@ -313,6 +321,44 @@ fn form(ui: &mut egui::Ui, d: &mut MotorSpec, steels: &[String]) {
             ui.end_row();
         });
     });
+}
+
+/// The work cycle: one row for each stage.
+fn cycle(ui: &mut egui::Ui, d: &mut MotorSpec) {
+    ui.label(if d.cycle.is_empty() { "Work cycle: none, current and speed for ever" } else { "Work cycle, repeated for ever" });
+    let (mut remove, speed) = (None, d.speed_rpm);
+    egui::Grid::new("motor-cycle").num_columns(5).show(ui, |ui| {
+        for (i, s) in d.cycle.iter_mut().enumerate() {
+            ui.add(egui::DragValue::new(&mut s.seconds).speed(0.1).range(1e-4..=1e7).max_decimals(4).suffix(" s"));
+            let mut by_torque = s.torque.is_some();
+            let v = s.torque.or(s.current).unwrap_or(0.0);
+            let slot = if by_torque { &mut s.torque } else { &mut s.current };
+            ui.add(egui::DragValue::new(slot.get_or_insert(v)).speed(0.05).max_decimals(4));
+            egui::ComboBox::from_id_salt(("cycle-kind", i)).width(50.0).selected_text(if by_torque { "N·m" } else { "A" }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut by_torque, false, "A");
+                ui.selectable_value(&mut by_torque, true, "N·m");
+            });
+            if by_torque != s.torque.is_some() {
+                (s.current, s.torque) = if by_torque { (None, Some(v)) } else { (Some(v), None) };
+            }
+            let mut rpm = s.speed_rpm.unwrap_or(speed);
+            if ui.add(egui::DragValue::new(&mut rpm).speed(1.0).range(0.0..=1e6).suffix(" rpm")).changed() {
+                s.speed_rpm = Some(rpm);
+            }
+            if ui.small_button("✖").clicked() {
+                remove = Some(i);
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(i) = remove {
+        d.cycle.remove(i);
+    }
+    if ui.button("＋ Add stage").clicked() {
+        // work first, then a rest
+        let current = if d.cycle.len().is_multiple_of(2) { d.current } else { 0.0 };
+        d.cycle.push(Stage { seconds: 10.0, current: Some(current), torque: None, speed_rpm: None });
+    }
 }
 
 fn counts(ui: &mut egui::Ui, d: &mut MotorSpec, rows: &[(&str, Count)]) {

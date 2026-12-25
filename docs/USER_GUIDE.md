@@ -656,7 +656,16 @@ then `solve`, `get_results` and `render_image` (`position` picks the rotor posit
   `housing_resistance`: how much warmer the stator's far edge gets than the air for each watt (K/W; from a test, or
   1 ÷ (surface in m² × about 10 W/(m²·K)) in still air). Resistance, magnet strength, torque and
   temperatures are then made to fit each other, for a motor that runs like this for hours. The results are the
-  winding's mean and hottest spot, the magnets and the stator's surface. If the winding would heat up without end, the solve stops and says so.
+  winding's mean and hottest spot, the magnets and the stator's surface.
+- **Warming up**: with `housing_resistance` set, the curves *Warm-up* show the temperatures from cold, *Warm-up time* is
+  when 95 % of the rise is reached, and *Continuous current* and *Continuous torque* are what the winding stands for good.
+  With more, you get *Time to winding limit*; a motor that would heat up without end gives that and a warning. Set
+  `housing_mass` (kg) and `housing_heat_capacity` (aluminium 900, PETG 1200 J/(kg·K)) for what the stator is fixed to:
+  they change the times, not where it ends.
+- **Work cycle**: `cycle` is a list of stages such as `{"seconds": 2, "torque": 1.5, "speed_rpm": 60}` or
+  `{"seconds": 8, "current": 0}` that repeats for ever. The temperatures are then those of the settled cycle: the winding's
+  mean, and the peaks of the hottest spot, magnets and surface. Set `current` to the cycle's highest, because the torque per
+  ampere is taken from there; more current than that gives a warning.
 - **Steel**: the library's *Electrical Steel (M19)*, or your own with `define_material` (`bh_curve` as
   `[[H in A/m, B in T], …]`, and `iron_loss` as `{k_h, beta, k_e}` in W/kg). A steel without a curve is linear.
 - **Mesh** `coarse` is for searching, `normal` for results, `fine` to check that the answer no longer moves.
@@ -673,7 +682,7 @@ drawing and the steel is assumed, so expect less luck with yours). Real motors d
 - Cogging depends on fractions of a millimetre in the tooth tips and on magnet tolerances: use it to compare
   designs, and expect tens of percent between a real motor and any calculation.
 - Temperatures are an estimate, good for comparing designs and spotting trouble: 0.3 mm of paper around the coils and
-  resin between the wires are assumed, all heat leaves through the stator's far edge, the ends of the winding
+  resin between the wires are assumed (its stored heat is left out, so short bursts come out slightly too hot), all heat leaves through the stator's far edge, the ends of the winding
   are as warm as the slots, and the magnets are as warm as the stator's teeth (an outer rotor in open air
   stays cooler). Losses in magnets, rotor iron, bearings
   and from fast switching are not included, so the efficiency is an upper limit.
