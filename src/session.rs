@@ -2459,6 +2459,23 @@ impl Core {
                 }
                 Ok(Output::json(json!({"requested_point_mm": p, "nearest_node_mm": m.nodes[n], "values": vals})))
             }
+            "design_gears" => {
+                let g: crate::gears::GearArgs = serde_json::from_value(a.clone()).map_err(|e| anyhow!("design_gears: {e}"))?;
+                let (mut out, files) = crate::gears::design(&g, &|n| s.resolve_material(n))?;
+                if let Some(f) = &g.stl_folder {
+                    let dir = resolve_io_path(f, ws_ref, true, &[])?;
+                    std::fs::create_dir_all(&dir)?;
+                    for (name, text) in &files {
+                        std::fs::write(dir.join(name), text)?;
+                    }
+                    out["files"] = json!(files.iter().map(|(n, _)| dir.join(n).display().to_string()).collect::<Vec<_>>());
+                }
+                Ok(Output::json(out))
+            }
+            "bearing_life" => {
+                let b: crate::gears::BearingArgs = serde_json::from_value(a.clone()).map_err(|e| anyhow!("bearing_life: {e}"))?;
+                Ok(Output::json(crate::gears::bearing(&b)?))
+            }
             "compare_build_directions" => {
                 if s.results_stale {
                     bail!("the setup changed since the last solve: solve again first");
@@ -3756,6 +3773,22 @@ pub fn tool_defs() -> Vec<Value> {
         ),
         t("solve", "Mesh (if needed) and solve the current analysis. Returns min/max of every result, reactions and modal frequencies.", json!({}), &[]),
         t("set_motor", "Describe a round three-phase motor with surface magnets as a 2D section and switch to the motor analysis: torque, cogging, ripple, back-EMF, inductance, copper and iron loss with saturating steel, a warning when magnets would lose magnetisation, and with housing_resistance the temperatures of winding and magnets, how they rise over time, the time until the winding's limit, the current and torque it stands for good, and the peaks of a repeated work cycle. The first call starts from a 12-slot, 10-pole example; give only what differs. Lengths in mm. In studies every number is a parameter 'motor.<field>', with responses such as 'quantity:Average torque', 'quantity:Cogging torque', 'quantity:Hottest winding spot', 'quantity:Continuous torque', 'quantity:Demagnetisation reserve', mass. For motors you design; for bought ones use the datasheet.", motor_props(), &[]),
+        t("design_gears", "Straight-toothed gears by numbers, without a 3D model: ratio, size, mass, efficiency, root stress (ISO 6336 method), contact pressure and safeties. type spur (teeth = [pinion, gear]), planetary (teeth = [sun, planet], ring fixed, carrier out) or bought (harmonic, cycloidal and others by datasheet numbers). Torque and speed are those of the slow output. In simcraft run, use it under 'post' and check its quantities by name.", json!({
+            "type": {"type": "string", "enum": ["spur", "planetary", "bought"]}, "torque": {"type": "number", "description": "output torque, N·m"}, "speed_rpm": {"type": "number", "description": "output speed"},
+            "cycle": {"type": "array", "description": "instead of torque and speed: stages that repeat", "items": {"type": "object", "properties": {"seconds": {"type": "number"}, "torque": {"type": "number"}, "speed_rpm": {"type": "number"}}, "required": ["seconds", "torque", "speed_rpm"]}},
+            "module": {"type": "number", "description": "mm; pitch diameter = module × teeth"}, "teeth": {"type": "array", "items": {"type": "integer"}, "description": "[pinion, gear] or [sun, planet]"}, "shift": {"type": "array", "items": {"type": "number"}, "description": "profile shift of both gears in modules (spur)"},
+            "width": {"type": "number", "description": "face width, mm"}, "planets": {"type": "integer", "description": "default 3"}, "materials": {"type": "array", "items": {"type": "string"}, "description": "one, or one for each gear (planetary: sun, planet, ring)"},
+            "bending_limit_mpa": {"type": "array", "items": {"type": "number"}, "description": "what the tooth roots stand for good; estimated from the material when missing"}, "contact_limit_mpa": {"type": "array", "items": {"type": "number"}, "description": "what the flanks stand for good; estimated for steel only"},
+            "load_factor": {"type": "number", "description": "shocks, dynamics and uneven contact (default 1.5)"}, "friction": {"type": "number", "description": "in the teeth (default 0.07, plastics 0.2)"}, "bore": {"type": "array", "items": {"type": "number"}, "description": "bore diameters, mm"},
+            "ratio": {"type": "number", "description": "bought: ratio"}, "rated_torque": {"type": "number", "description": "bought: output torque it stands for its rated life, N·m"}, "peak_torque": {"type": "number", "description": "bought: for a moment"}, "efficiency_pct": {"type": "number"}, "mass_kg": {"type": "number"}, "max_input_rpm": {"type": "number"},
+            "rated_life_h": {"type": "number"}, "rated_speed_rpm": {"type": "number", "description": "bought: input speed of the rated life"}, "life_exponent": {"type": "number", "description": "bought: 3 harmonic (default), 10/3 cycloidal"}, "stl_folder": {"type": "string", "description": "also write each gear as STL into this folder"}
+        }), &[]),
+        t("bearing_life", "Life of a rolling bearing from the ratings of its catalogue (ISO 281) and its static safety, for one load or a repeated cycle, also for joints that swing.", json!({
+            "type": {"type": "string", "enum": ["ball", "roller"], "description": "ball = deep groove"}, "dynamic_rating_kn": {"type": "number", "description": "C"}, "static_rating_kn": {"type": "number", "description": "C0"}, "f0": {"type": "number", "description": "from the catalogue (default 13)"},
+            "radial_n": {"type": "number"}, "axial_n": {"type": "number"}, "speed_rpm": {"type": "number", "description": "with swing_deg: swings to and fro per minute"}, "swing_deg": {"type": "number", "description": "whole angle of a joint that swings"},
+            "cycle": {"type": "array", "items": {"type": "object", "properties": {"seconds": {"type": "number"}, "radial_n": {"type": "number"}, "axial_n": {"type": "number"}, "speed_rpm": {"type": "number"}}}},
+            "x": {"type": "number", "description": "with y and e: factors of other bearing types"}, "y": {"type": "number"}, "e": {"type": "number"}, "reliability_pct": {"type": "number", "description": "90 (default) to 99"}
+        }), &["dynamic_rating_kn", "static_rating_kn"]),
         t("get_results", "Summary of the last solution: min/max with locations, reaction forces / heat flows, natural frequencies.", json!({}), &[]),
         t("probe", "Result values at the node nearest to a point (mm), including radial/hoop/axial stresses around the cylindrical axis.", json!({"point": v3s("[x,y,z] mm"), "mode": {"type": "integer", "description": "1-based mode number for modal"}, "cylindrical_origin": v3s("Origin on cylindrical axis mm (optional)"), "cylindrical_axis": {"description": "'x', 'y', 'z' or [dx,dy,dz] (optional)"}}), &["point"]),
         t("compare_build_directions", "Which way up to print: the lowest safety factor of a printed body for layers across x, y and z, from the stresses of the last structural solve (no new solve: stiffness does not depend on the direction here). Needs a material with strength_along_layers_mpa, such as 'PETG (printed)'. Set the winner with edit_body build_direction.", json!({"body": {"type": "string", "description": "Body to judge (default: every body of such a material)"}, "stress_away_from": {"type": "array", "items": {"type": "string"}, "description": "Faces near which stress is not judged, e.g. a fixed support whose edge concentrates stress"}, "stress_away_mm": {"type": "number", "description": "That distance (default 2 elements)"}}), &[]),
