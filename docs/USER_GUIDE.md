@@ -352,7 +352,8 @@ the yield strength is the one between layers (22 and 20 MPa), and `strength_alon
 Without a build direction the lower strength counts everywhere, which is safe and a little heavy. Shape optimisation with
 `process: fdm` uses the print `direction` you give there, unless the body has its own.
 
-- The values are typical ones. Print and pull a few test bars, and enter yours in the material editor or with
+- The values are typical ones. Break a few printed bars and let SimCraft correct them
+  ([Real tests](#real-tests-correct-the-material)), or enter your own in the material editor or with
   `define_material`: `yield_strength_mpa` between layers, `strength_along_layers_mpa`, and `layer_shear_strength_mpa` for
   sliding between layers (without it, the strength between layers divided by √3, which is an estimate).
 - A layer fails where (pull across / strength between)² + (slide / shear strength)² reaches 1; pressing layers together does
@@ -1224,6 +1225,38 @@ MCP tools: `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `
 `pcb_dc` (DC drop and current density in a net).
 
 ---
+
+### Real tests: correct the material
+
+**OPTIMIZE ▸ REALITY ▸ Real tests** corrects a material by what you measured on printed bars and real parts, and later
+solves with it show the range to expect.
+
+1. **Save test kit…** writes three bars that lie as they must be printed (flat, on edge, upright), a guide for breaking
+   them on two supports with a hanging scale, and a warm-up log for a motor.
+2. **New…** makes a file for your tests. Enter each measurement: the breaking force, or how far a bar bends under a known
+   force. For a real part, choose **Open model**: the open model is stored with the test, so set its loads as in the test.
+3. **Correct the material** solves every test and makes a new material, `PETG (printed) (tested)`. The old one stays as it is.
+   **Give it to the bodies** uses it.
+4. **What to test next?** names the bar or part that would teach the most.
+
+MCP and `simcraft run`: `make_test_kit`, `record_test`, `fit_to_tests`, `suggest_test`.
+
+- **What is corrected**: stiffness, strength along the layers, between them, and in shear between them where the material
+  has that number. A factor stays between 0.4 and 2.5, and one that no test depends on stays 1. Cooling is found from
+  measured temperatures but only reported: multiply your convection coefficients by it.
+- **When it is refused**: every test is predicted once by a fit that has not seen it. A correction counts only if it does
+  better there than SimCraft without it, by more than chance would. It needs at least 3 tests of a kind (strength, stiffness
+  or temperature).
+- **Shape**: from 8 tests of a kind on at least 4 different shapes, SimCraft may also learn how the error depends on the
+  wall thickness and on how much the load pulls the layers apart.
+- **Slips**: a value far off all others (a wrong unit, a missing point) is named and left out. The file is not changed.
+- **Expected range**: a static solve with the corrected material adds `Expected lowest safety factor, low end` and `high end`,
+  and the same for the largest deformation if stiffness was tested: 9 of 10 real parts should lie between them. For a part
+  unlike everything you tested there is a warning and no range.
+- The breaking force of an open model is its total force times the lowest safety factor. A sharp inner corner or the
+  edge of a fixed support has a stress that grows with a finer mesh, so do not use a part that breaks there.
+- Bars that are bent hold more than bars that are pulled, by up to half for brittle prints. For parts that are pulled,
+  test one of those too.
 
 ## 11. CPU and GPU compute
 

@@ -81,6 +81,9 @@ pub struct Material {
     /// Shear strength between layers [MPa]; None = strength between layers / √3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_shear_strength_mpa: Option<f64>,
+    /// What real tests taught about it (`fit_to_tests`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested: Option<crate::tested::Tested>,
 }
 
 /// Loss per mass [W/kg] in a field of frequency f [Hz] and peak B [T]: k_h·f·B^β + k_e·(f·B)².
@@ -327,6 +330,7 @@ fn m(name: &str, e: f64, nu: f64, rho: f64, sy: f64, su: f64, k: f64, a: f64, cp
         price_per_kg: None,
         strength_along_layers_mpa: None,
         layer_shear_strength_mpa: None,
+        tested: None,
     }
 }
 

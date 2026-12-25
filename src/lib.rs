@@ -52,6 +52,7 @@ pub mod step;
 pub mod strength;
 pub mod study;
 pub mod surrogate;
+pub mod tested;
 pub mod topo;
 pub mod ui;
 pub mod vibration;

@@ -475,7 +475,7 @@ fn cad_size(model: &Model, meshed: f64) -> Option<(f64, f64)> {
     ((volume - meshed).abs() < 0.06 * meshed).then_some((mass, volume))
 }
 
-fn evaluate_detail_with(model: &Model, responses: &[String], cancel: &AtomicBool) -> Result<(usize, usize, Vec<Option<f64>>)> {
+pub(crate) fn evaluate_detail_with(model: &Model, responses: &[String], cancel: &AtomicBool) -> Result<(usize, usize, Vec<Option<f64>>)> {
     if model.analysis.kind == crate::model::AnalysisType::Motor {
         let spec = model.motor.as_ref().ok_or_else(|| anyhow!("no motor yet; describe it with set_motor"))?;
         let r = crate::motor::run::run(spec, &model.materials(), fem::Progress::cancel_only(cancel))?;

@@ -37,10 +37,10 @@ pub struct Outcome {
 }
 
 /// Tools that read a file given by "path".
-const READS: [&str; 6] = ["import_step", "import_stl", "import_kicad", "open_project", "pcb_dc", "pcb_nets"];
+const READS: [&str; 8] = ["fit_to_tests", "suggest_test", "import_step", "import_stl", "import_kicad", "open_project", "pcb_dc", "pcb_nets"];
 /// Tools that write a file: (tool, argument, default file name after the case id).
-const WRITES: [(&str, &str, &str); 4] =
-    [("export_vtk", "path", ".vtk"), ("save_project", "path", ".simcraft"), ("make_report", "path", "-report.html"), ("topology_optimize", "export_path", "-topology.stl")];
+const WRITES: [(&str, &str, &str); 6] =
+    [("record_test", "path", "-tests.json"), ("make_test_kit", "folder", "-test-kit"), ("export_vtk", "path", ".vtk"), ("save_project", "path", ".simcraft"), ("make_report", "path", "-report.html"), ("topology_optimize", "export_path", "-topology.stl")];
 /// Tools that only make sense with a window or a chat.
 const INTERACTIVE: [&str; 4] = ["screenshot_gui", "plan_simulation", "list_local_models", "cancel"];
 /// Tools that solve something (skipped by `--estimate`).

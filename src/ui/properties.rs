@@ -1471,6 +1471,7 @@ impl SimApp {
                 let f = self.form;
                 self.opt_form(ui, f);
             }
+            Form::RealTests => self.real_tests_form(ui),
             Form::Enclosure => {
                 ui.heading("Enclosure");
                 card(ui, &p, |ui| {

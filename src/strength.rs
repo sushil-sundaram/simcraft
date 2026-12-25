@@ -23,7 +23,7 @@ pub struct Layers {
     pub shear: f64,
 }
 
-fn von_mises2(s: &[f64; 6]) -> f64 {
+pub(crate) fn von_mises2(s: &[f64; 6]) -> f64 {
     0.5 * ((s[0] - s[1]).powi(2) + (s[1] - s[2]).powi(2) + (s[2] - s[0]).powi(2)) + 3.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])
 }
 
@@ -41,7 +41,7 @@ impl Layers {
     }
 
     /// Stress vector on a layer boundary, split into its normal part (tension positive) and the shear vector.
-    fn traction(&self, s: &[f64; 6]) -> (f64, V3) {
+    pub(crate) fn traction(&self, s: &[f64; 6]) -> (f64, V3) {
         let n = self.normal;
         let p = [s[0] * n[0] + s[3] * n[1] + s[5] * n[2], s[3] * n[0] + s[1] * n[1] + s[4] * n[2], s[5] * n[0] + s[4] * n[1] + s[2] * n[2]];
         let sn = crate::geometry::dot(p, n);
