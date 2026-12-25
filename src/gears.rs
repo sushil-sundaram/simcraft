@@ -401,7 +401,7 @@ fn toothed(a: &GearArgs, material: &dyn Fn(&str) -> Result<Material>, o: &mut Ou
     let any_plastic = mats.iter().any(plastic);
     let extra = a.load_factor.unwrap_or(1.5);
     let friction = a.friction.unwrap_or(if any_plastic { 0.2 } else { 0.07 });
-    if !(extra >= 1.0 && extra <= 20.0) || !(0.0..=1.0).contains(&friction) {
+    if !(1.0..=20.0).contains(&extra) || !(0.0..=1.0).contains(&friction) {
         bail!("load_factor must be from 1 to 20 and friction from 0 to 1");
     }
 

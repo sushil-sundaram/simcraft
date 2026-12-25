@@ -1267,6 +1267,30 @@ MCP and `simcraft run`: `make_test_kit`, `record_test`, `fit_to_tests`, `suggest
 - Bars that are bent hold more than bars that are pulled, by up to half for brittle prints. For parts that are pulled,
   test one of those too.
 
+### Gears and bearings
+
+**OPTIMIZE ▸ MACHINE PARTS ▸ Gears** calculates by formulas, without a mesh. The numbers follow every change. Torque and speed
+are always those of the slow output.
+
+- **Gear pair**: straight teeth, 20°. Ratio, distance of the shafts, size, mass, efficiency, stress at the root of the teeth
+  and pressure on the flanks. Fewer than 17 teeth are undercut at the root: shift the small gear outwards.
+- **Planetary**: sun drives, ring stands still, carrier is the output. The ring's teeth follow from sun and planet.
+- **Bought gearbox** (harmonic, cycloidal, …): the numbers of its datasheet against your load, with the life it should reach.
+- **Bearing**: life and static safety from the ratings in its catalogue. For a joint that swings, enter the angle.
+
+**Save shapes** writes each gear as STL, to print it or to import it and solve it in 3D.
+
+MCP and `simcraft run`: `design_gears`, `bearing_life`; both also take a repeated `cycle`. In a case file, put them under
+`post`, add `"solve": false` if there is no model, and check their quantities by name.
+
+- **Safety in bending** is the stress the material stands for good divided by the stress at the root; **contact safety** is
+  the ratio of loads, so both can be compared. Limits for steel follow from its strength as for through-hardened gears;
+  give `bending_limit_mpa` and `contact_limit_mpa` when you know better.
+- **How exact**: root stress is within 8 % of a fine 2D solve for 12 to 100 teeth, and contact pressure within 1 % of
+  textbook examples. For teeth of the ring only the bending formula of a straight rack is used, which is rougher.
+- **Load factor** (1.5) stands for shocks, vibration and uneven contact, which are not calculated.
+- **Plastic gears are approximate** until you test one: heat and wear are not calculated.
+
 ## 11. CPU and GPU compute
 
 **SOLVE ▸ Settings ▸ Compute**:

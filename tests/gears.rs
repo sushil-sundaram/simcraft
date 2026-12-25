@@ -282,3 +282,21 @@ fn a_tooth_solves_at_an_awkward_mesh_size() {
     call(&c, "add_force", json!({"faces": ["bbox.ymax"], "vector": [-900.0, -400.0, 0.0]}));
     call(&c, "solve", json!({}));
 }
+
+#[test]
+fn a_case_file_checks_gears_without_a_model() {
+    let dir = std::env::temp_dir().join(format!("simcraft-gearcase-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let case = |limit: f64| json!({"id": "gears", "steps": [], "solve": false, "post": [
+        {"op": "design_gears", "module": 1, "teeth": [18, 54], "width": 8, "materials": ["Structural Steel"], "torque": 2, "stl_folder": "shapes"},
+        {"op": "bearing_life", "dynamic_rating_kn": 5, "static_rating_kn": 2.5, "radial_n": 200, "speed_rpm": 60}],
+        "checks": [{"name": "teeth", "quantity": "Lowest bending safety", "op": ">=", "value": limit}, {"name": "bearing", "quantity": "Life", "op": ">=", "value": 1000}]});
+    for (limit, code) in [(0.5, 0), (50.0, 1)] {
+        let file = dir.join("case.json");
+        std::fs::write(&file, case(limit).to_string()).unwrap();
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_simcraft")).arg("run").arg(&file).arg("--out").arg(dir.join("out")).output().unwrap();
+        assert_eq!(o.status.code(), Some(code), "{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
+    assert!(dir.join("out/shapes/pinion.stl").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
