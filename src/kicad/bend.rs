@@ -34,6 +34,9 @@ pub struct Bent {
     /// u, v [mm], w [mm], slopes, per node; the best plane is taken out.
     u: Vec<[f64; BS]>,
     pub cells: usize,
+    pub unknowns: usize,
+    /// Area of the cells [mm²]
+    pub area: f64,
     pub left_out: usize,
     /// Highest less lowest point [mm].
     pub flat_mm: f64,
@@ -288,6 +291,8 @@ pub fn bend(d: &PcbData, base: &Material, cu: &Copper, cell_mm: Option<f64>, tem
         at,
         u,
         cells: best.0,
+        unknowns: nn * BS,
+        area: best.0 as f64 * hx * hy,
         left_out: inside - best.0,
         flat_mm: hi - lo,
         // rise of the arc over its chord: c x² over ±½

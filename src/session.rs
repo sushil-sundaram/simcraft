@@ -3417,6 +3417,9 @@ impl Core {
             res.quantities.push(crate::results::Quantity { name: name.into(), value, unit: unit.into() });
         }
         res.info.solver = "layered plate, direct (CPU)".into();
+        res.info.dofs = b.unknowns;
+        let metal: f64 = data.layers.iter().zip(&data.copper_fraction).map(|(l, f)| l.1 * f).sum();
+        res.info.mass_kg = b.area * 1e-9 * (metal * copper.density + (data.thickness - metal) * laminate.density);
         (res.info.elements, res.info.element_size_mm, res.info.seconds) = (b.cells, b.cell_mm(), start.elapsed().as_secs_f64());
         res.note = if solution { format!("with the solved temperatures, flat at {from} °C") } else { format!("at {to} °C, flat at {from} °C") };
         res.warnings.push(format!("The board is taken to be flat and free of stress at {from} °C (from_c), about where the laminate softens. Its expansion decides most: {} has {:.1e} 1/K, so enter your laminate's own value.", laminate.name, laminate.thermal_expansion));
