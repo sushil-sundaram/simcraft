@@ -32,6 +32,33 @@ pub enum Quality {
     Fine,
 }
 
+/// The way of the flux through the air gap: a round motor, or a flat one with discs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flux {
+    Radial,
+    Axial,
+}
+/// Discs of a flat motor: one stator and one rotor, or two of either around the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscLayout {
+    Single,
+    DoubleRotor,
+    DoubleStator,
+}
+
+/// Marks a motor that stands for one ring of a flat one: the ring unrolled, as a round motor so large that it is
+/// nearly straight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slice {
+    /// Times the real slots, poles and radius.
+    pub copies: u32,
+    /// The middle of a symmetric motor, which the flux crosses straight: iron without resistance stands for it.
+    pub ideal_yoke: bool,
+    pub ideal_rotor: bool,
+}
+
 /// Whole numbers; studies hand them over as 12.0.
 fn count<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let v = f64::deserialize(d)?;
@@ -62,6 +89,7 @@ const MOST_STAGES: usize = 300;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MotorSpec {
+    pub flux: Flux,
     pub rotor: Rotor,
     #[serde(deserialize_with = "count")]
     pub slots: u32,
@@ -108,6 +136,18 @@ pub struct MotorSpec {
     /// Height of the tooth tip at the slot opening, and the slope of its back [°].
     pub tip_height: f64,
     pub tip_angle: f64,
+    /// Flat motors: discs, the ring's diameters, thickness of a whole stator with yoke and of the rotor's iron without
+    /// magnets, width of a slot, and the number of rings solved.
+    pub disc_layout: DiscLayout,
+    pub outer_diameter: f64,
+    pub inner_diameter: f64,
+    pub stator_thickness: f64,
+    pub rotor_thickness: f64,
+    pub slot_width: f64,
+    #[serde(deserialize_with = "count")]
+    pub slices: u32,
+    #[serde(skip)]
+    pub slice: Option<Slice>,
     pub steel: String,
     #[serde(deserialize_with = "count")]
     pub turns_per_coil: u32,
@@ -147,6 +187,7 @@ pub struct MotorSpec {
 impl Default for MotorSpec {
     fn default() -> Self {
         MotorSpec {
+            flux: Flux::Radial,
             rotor: Rotor::Inner,
             slots: 12,
             poles: 10,
@@ -178,6 +219,14 @@ impl Default for MotorSpec {
             slot_opening: 2.0,
             tip_height: 1.0,
             tip_angle: 20.0,
+            disc_layout: DiscLayout::Single,
+            outer_diameter: 100.0,
+            inner_diameter: 60.0,
+            stator_thickness: 20.0,
+            rotor_thickness: 5.0,
+            slot_width: 8.0,
+            slices: 5,
+            slice: None,
             steel: "Electrical Steel (M19)".into(),
             turns_per_coil: 20,
             coil_span: 1,
@@ -203,15 +252,16 @@ impl Default for MotorSpec {
 }
 
 /// Fields a study can vary.
-pub const NUMERIC: [&str; 42] = [
+pub const NUMERIC: [&str; 48] = [
     "slots", "poles", "length", "stacking_factor", "bore_diameter", "air_gap", "magnet_thickness", "magnet_arc", "remanence", "recoil_permeability", "magnet_temperature", "remanence_temp_coeff",
     "coercivity", "coercivity_temp_coeff", "winding_limit", "housing_resistance", "housing_mass", "housing_heat_capacity", "ambient_temperature", "stator_yoke_diameter", "rotor_yoke_diameter", "yoke_thickness", "tooth_width", "slot_opening", "tip_height", "tip_angle", "turns_per_coil", "coil_span", "layers", "parallel_paths",
     "slot_fill", "winding_temperature", "current", "advance_angle", "speed_rpm", "steps",
     "magnet_width", "magnet_depth", "magnet_v_angle", "magnet_bridge", "magnet_spacing", "magnet_rib",
+    "outer_diameter", "inner_diameter", "stator_thickness", "rotor_thickness", "slot_width", "slices",
 ];
 
 /// Of these, the ones that are whole numbers.
-pub const COUNTS: [&str; 7] = ["slots", "poles", "turns_per_coil", "coil_span", "layers", "parallel_paths", "steps"];
+pub const COUNTS: [&str; 8] = ["slots", "poles", "turns_per_coil", "coil_span", "layers", "parallel_paths", "steps", "slices"];
 
 /// Corner points of half a slot [mm], slot axis along +x: P1 at the bore, P2 end of the opening, P3 where the
 /// tip's back meets the tooth, P4 at the yoke.
@@ -354,7 +404,7 @@ impl MotorSpec {
         }
         let th = a - (w / ry).asin();
         let p4 = [ry * th.cos(), ry * th.sin()];
-        if s * (p4[0].hypot(p4[1]) - p3[0].hypot(p3[1])) < 0.02 * rs || p3[1] <= bo * 0.999 {
+        if s * (p4[0].hypot(p4[1]) - p3[0].hypot(p3[1])) < (0.02 * rs).min(0.05 * self.tooth_width.max(1.0) + 0.2) || p3[1] <= bo * 0.999 {
             bail!("the tooth tips reach the yoke and leave no space for coils: make tip_height or tip_angle smaller, or change yoke_thickness");
         }
         Ok(SlotShape { p: [p1, p2, p3, p4], r_yoke: ry })
@@ -362,6 +412,9 @@ impl MotorSpec {
 
     /// Cross-section of the coil space of a whole slot [mm²].
     pub fn coil_space(&self) -> Result<f64> {
+        if self.flux == Flux::Axial {
+            return Ok(self.slot_width * self.disc_slot_depth());
+        }
         let q = self.slot()?;
         let (p3, p4) = (q.p[2], q.p[3]);
         let th = p4[1].atan2(p4[0]);
@@ -384,7 +437,9 @@ impl MotorSpec {
             ("length", self.length), ("bore_diameter", self.bore_diameter), ("air_gap", self.air_gap), ("magnet_thickness", self.magnet_thickness), ("stator_yoke_diameter", self.stator_yoke_diameter),
             ("rotor_yoke_diameter", self.rotor_yoke_diameter), ("yoke_thickness", self.yoke_thickness), ("tooth_width", self.tooth_width), ("slot_opening", self.slot_opening), ("tip_height", self.tip_height),
         ];
-        for (n, v) in positive {
+        let flat = self.flux == Flux::Axial;
+        let round = ["length", "bore_diameter", "stator_yoke_diameter", "rotor_yoke_diameter", "tooth_width"];
+        for (n, v) in positive.into_iter().filter(|p| !flat || !round.contains(&p.0) && p.0 != "yoke_thickness") {
             if !(v > 0.0 && v < 1e4) {
                 bail!("{n} must be positive (mm)");
             }
@@ -406,7 +461,9 @@ impl MotorSpec {
         }
         let s = self.outward();
         let [_, rm, rr, _, rsh] = self.radii();
-        if self.buried() {
+        if flat {
+            self.check_discs()?;
+        } else if self.buried() {
             self.pocket()?;
         } else if !(rr > 0.0 && rm > 0.0 && s * (rr - rsh) > 0.02 * rr) {
             bail!("rotor_yoke_diameter leaves no iron behind the magnets; it must be {} {:.2} mm", if s > 0.0 { "below" } else { "above" }, 2.0 * rr);
@@ -433,7 +490,106 @@ impl MotorSpec {
             bail!("a cycle with torque needs a current above 0, for which the torque per ampere is solved");
         }
         self.winding()?;
-        self.slot()?;
+        if !flat {
+            self.slot()?;
+        }
         Ok(())
+    }
+
+    /// Depth of a flat motor's coil space in one slot [mm]: right through when the stator has no yoke.
+    fn disc_slot_depth(&self) -> f64 {
+        match self.disc_layout {
+            DiscLayout::DoubleRotor if self.yoke_thickness == 0.0 => self.stator_thickness - 2.0 * self.tip_height_used(),
+            DiscLayout::DoubleRotor => (self.stator_thickness - self.yoke_thickness) / 2.0 - self.tip_height_used(),
+            _ => self.stator_thickness - self.yoke_thickness - self.tip_height_used(),
+        }
+    }
+    /// Open slots have no tips.
+    fn tip_height_used(&self) -> f64 {
+        if self.slot_opening >= self.slot_width { 0.0 } else { self.tip_height }
+    }
+    /// Teeth without a yoke between two rotors: each coil belongs to both halves.
+    pub fn yokeless(&self) -> bool {
+        self.flux == Flux::Axial && self.disc_layout == DiscLayout::DoubleRotor && self.yoke_thickness == 0.0
+    }
+    fn check_discs(&self) -> Result<()> {
+        if self.buried() {
+            bail!("magnet_layout must be surface for a flat motor");
+        }
+        if self.housing_resistance > 0.0 {
+            bail!("temperatures from losses are not calculated for flat motors: set housing_resistance to 0 and give winding_temperature and magnet_temperature");
+        }
+        for (n, v) in [("outer_diameter", self.outer_diameter), ("inner_diameter", self.inner_diameter), ("stator_thickness", self.stator_thickness), ("slot_width", self.slot_width)] {
+            if !(v > 0.0 && v < 1e4) {
+                bail!("{n} must be positive (mm)");
+            }
+        }
+        if self.inner_diameter > 0.98 * self.outer_diameter {
+            bail!("inner_diameter must be smaller than outer_diameter");
+        }
+        if !(1..=25).contains(&self.slices) {
+            bail!("slices is {}; it must be from 1 to 25", self.slices);
+        }
+        for (n, v, free, why) in [("yoke_thickness", self.yoke_thickness, self.disc_layout == DiscLayout::DoubleRotor, "a stator without a yoke needs disc_layout double_rotor"), ("rotor_thickness", self.rotor_thickness, self.disc_layout == DiscLayout::DoubleStator, "a rotor without iron needs disc_layout double_stator")] {
+            if !(0.0..1e4).contains(&v) || v == 0.0 && !free {
+                bail!("{n} must be positive (mm); {why}");
+            }
+        }
+        let depth = self.disc_slot_depth();
+        if depth < 0.5 {
+            bail!("yoke and tooth tips leave no slot: make stator_thickness larger, or yoke_thickness or tip_height smaller");
+        }
+        let pitch = std::f64::consts::PI * self.inner_diameter / self.slots as f64;
+        if self.slot_width > 0.93 * pitch {
+            bail!("slot_width {} mm leaves no teeth at the inner diameter; it must be below {:.2} mm", self.slot_width, 0.93 * pitch);
+        }
+        for i in [0, self.slices - 1] {
+            let (r, s) = self.ring(i);
+            if let Err(e) = s.slot() {
+                bail!("at radius {r:.1} mm: {e}");
+            }
+        }
+        Ok(())
+    }
+    /// Ring `i` of a flat motor: its middle radius [mm] and the round motor that stands for it. In a double motor it is
+    /// the half on one side of the middle.
+    pub fn ring(&self, i: u32) -> (f64, MotorSpec) {
+        let (ro, ri) = (self.outer_diameter / 2.0, self.inner_diameter / 2.0);
+        let width = (ro - ri) / self.slices as f64;
+        let r = ri + (i as f64 + 0.5) * width;
+        let shared_stator = self.disc_layout == DiscLayout::DoubleRotor;
+        let shared_rotor = self.disc_layout == DiscLayout::DoubleStator;
+        let (ideal_yoke, ideal_rotor) = (self.yokeless(), shared_rotor && self.rotor_thickness == 0.0);
+        let half = |x: f64, shared: bool| if shared { x / 2.0 } else { x };
+        let stator = half(self.stator_thickness, shared_stator);
+        // the ideal iron comes on top of the half
+        let yoke = if ideal_yoke { 0.1 * stator } else { half(self.yoke_thickness, shared_stator) };
+        let stator = if ideal_yoke { stator + yoke } else { stator };
+        // magnets that go right through an ironless rotor belong half to each side
+        let magnet = half(self.magnet_thickness, ideal_rotor);
+        let back = if ideal_rotor { magnet } else { half(self.rotor_thickness, shared_rotor) };
+        let copies = (100.0 * stator.max(magnet + back) / (ri + 0.5 * width)).ceil().max(1.0) as u32;
+        let rs = r * copies as f64;
+        let open = self.slot_opening >= self.slot_width;
+        let spec = MotorSpec {
+            flux: Flux::Radial,
+            rotor: Rotor::Inner,
+            slots: self.slots * copies,
+            poles: self.poles * copies,
+            length: width,
+            bore_diameter: 2.0 * rs,
+            magnet_thickness: magnet,
+            stator_yoke_diameter: 2.0 * (rs + stator),
+            rotor_yoke_diameter: 2.0 * (rs - self.air_gap - magnet - back),
+            yoke_thickness: yoke,
+            tooth_width: 2.0 * std::f64::consts::PI * r / self.slots as f64 - self.slot_width,
+            // the mesh needs a trace of a tip
+            slot_opening: if open { 0.98 * self.slot_width } else { self.slot_opening },
+            tip_height: if open { 0.02 * self.slot_width } else { self.tip_height },
+            tip_angle: if open { 0.0 } else { self.tip_angle },
+            slice: Some(Slice { copies, ideal_yoke, ideal_rotor }),
+            ..self.clone()
+        };
+        (r, spec)
     }
 }

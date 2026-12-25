@@ -4,7 +4,7 @@
 //! the same mesh and the mesh itself makes no cogging. Rotor and stator meet at a ring in the middle of the
 //! air gap whose two circles have equal divisions; the rotor turns by whole divisions.
 
-use super::spec::{MotorSpec, Quality, Rotor};
+use super::spec::{Flux, MotorSpec, Quality, Rotor};
 use super::winding::{gcd, lcm, sector};
 use anyhow::{Context, Result, anyhow, bail};
 use spade::{AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation};
@@ -281,13 +281,21 @@ pub fn suitable_steps(wish: u32, slots: u32, poles: u32) -> u32 {
     (0..).flat_map(|d| [wish + d, wish.saturating_sub(d)]).find(|&n| n >= 5 && gcd(n, m) == 1).unwrap_or(wish)
 }
 
+/// A flat motor's mesh is that of its middle ring.
 pub fn build(s: &MotorSpec) -> Result<MotorMesh> {
+    if s.flux == Flux::Axial {
+        s.check()?;
+        return build_part(&s.ring(s.slices / 2).1, false);
+    }
     build_part(s, false)
 }
 
 /// `whole`: the full section even if it repeats.
 pub fn build_part(s: &MotorSpec, whole: bool) -> Result<MotorMesh> {
-    s.check()?;
+    // a ring's limits are those of the motor it belongs to
+    if s.slice.is_none() {
+        s.check()?;
+    }
     let q = match s.mesh_quality {
         Quality::Coarse => 1.5,
         Quality::Normal => 1.0,
@@ -317,7 +325,10 @@ pub fn build_part(s: &MotorSpec, whole: bool) -> Result<MotorMesh> {
     let [p1, p2, p3, p4] = slot.p;
     let ry = slot.r_yoke;
     let m = |p: [f64; 2]| [p[0], -p[1]];
-    let hs = (s.tooth_width / 5.0).min(s.yoke_thickness / 4.0) * q;
+    // the narrow teeth near the middle of a flat motor get fewer triangles across, and the slots larger ones
+    let wide = if s.slice.is_some() { s.slot_width / 10.0 } else { 0.0 };
+    let hs = (s.tooth_width / 5.0).max(wide.min(s.tooth_width / 2.0)).min(s.yoke_thickness / 4.0) * q;
+    let inside = hs.max(2.0 * wide * q);
     let hb = hg.min(s.slot_opening / 6.0 * q).min(s.tip_height / 2.0 * q.min(1.0));
     let t1 = p1[1].atan2(p1[0]);
     let t4 = p4[1].atan2(p4[0]);
@@ -362,7 +373,7 @@ pub fn build_part(s: &MotorSpec, whole: bool) -> Result<MotorMesh> {
         let edge = if (p4[0] - p3[0]).abs() < 1e-9 { f64::INFINITY } else { on(p3, p4) };
         if y < edge { Region::Coil { slot: 0, h: (c[1] > 0.0) as u8 } } else { Region::StatorSteel }
     };
-    let cell = triangulate(o, hs * hs * 0.6, d * d * 0.02, steel).context("stator")?;
+    let cell = triangulate(o, inside * inside * 0.6, d * d * 0.02, steel).context("stator")?;
     let ns = (s.slots / repeats) as usize;
     let (mut nodes, mut tris, mut region) = around(&cell, pitch, ns, repeats == 1, |r, k| match r {
         Region::Coil { h, .. } => Region::Coil { slot: k as u16, h },

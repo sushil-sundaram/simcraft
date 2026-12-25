@@ -33,20 +33,31 @@ impl Ordering {
                             hi[k] = hi[k].max(at[i as usize][k]);
                         }
                     }
-                    let k = (hi[1] - lo[1] > hi[0] - lo[0]) as usize;
+                    let long = (hi[1] - lo[1] > hi[0] - lo[0]) as usize;
                     let mid = v.len() / 2;
-                    v.select_nth_unstable_by(mid, |a, b| at[*a as usize][k].total_cmp(&at[*b as usize][k]).then(a.cmp(b)));
-                    stamp += 2;
-                    for &i in &v[..mid] {
-                        side[i as usize] = stamp;
+                    // across the longer side, unless that cut runs along a fine layer and the other one is shorter
+                    let mut cut = |v: &mut Vec<u32>, k: usize| {
+                        v.select_nth_unstable_by(mid, |a, b| at[*a as usize][k].total_cmp(&at[*b as usize][k]).then(a.cmp(b)));
+                        stamp += 2;
+                        for &i in &v[..mid] {
+                            side[i as usize] = stamp;
+                        }
+                        for &i in &v[mid..] {
+                            side[i as usize] = stamp + 1;
+                        }
+                        let (sep, keep): (Vec<u32>, Vec<u32>) = v[..mid].iter().partition(|&&i| adj[ptr[i as usize]..ptr[i as usize + 1]].iter().any(|&j| side[j as usize] == stamp + 1));
+                        (sep, keep, v[mid..].to_vec())
+                    };
+                    let mut best = cut(&mut v, long);
+                    if best.0.len() * best.0.len() > 4 * v.len() {
+                        let other = cut(&mut v, 1 - long);
+                        if other.0.len() < best.0.len() {
+                            best = other;
+                        }
                     }
-                    for &i in &v[mid..] {
-                        side[i as usize] = stamp + 1;
-                    }
-                    let (left, right) = v.split_at(mid);
-                    let (sep, keep): (Vec<u32>, Vec<u32>) = left.iter().partition(|&&i| adj[ptr[i as usize]..ptr[i as usize + 1]].iter().any(|&j| side[j as usize] == stamp + 1));
+                    let (sep, keep, right) = best;
                     stack.push(Work::Number(sep));
-                    stack.push(Work::Split(right.to_vec()));
+                    stack.push(Work::Split(right));
                     stack.push(Work::Split(keep));
                 }
                 Work::Split(v) => perm.extend(v),
