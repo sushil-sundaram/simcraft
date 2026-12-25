@@ -305,6 +305,9 @@ impl SimApp {
                         if tool(ui, &p, "🏃", "Motion", None, true) {
                             self.open_motion();
                         }
+                        if tool(ui, &p, "🔥", "Print warping", None, true) {
+                            self.open_warp();
+                        }
                     });
                 }
                 self.preflight_group(ui);

@@ -39,16 +39,16 @@ pub struct Outcome {
 /// Tools that read a file given by "path".
 const READS: [&str; 9] = ["motion_fatigue", "fit_to_tests", "suggest_test", "import_step", "import_stl", "import_kicad", "open_project", "pcb_dc", "pcb_nets"];
 /// Tools that write a file: (tool, argument, default file name after the case id).
-const WRITES: [(&str, &str, &str); 6] =
-    [("record_test", "path", "-tests.json"), ("make_test_kit", "folder", "-test-kit"), ("export_vtk", "path", ".vtk"), ("save_project", "path", ".simcraft"), ("make_report", "path", "-report.html"), ("topology_optimize", "export_path", "-topology.stl")];
+const WRITES: [(&str, &str, &str); 7] =
+    [("print_warp", "export_path", "-bent.stl"), ("record_test", "path", "-tests.json"), ("make_test_kit", "folder", "-test-kit"), ("export_vtk", "path", ".vtk"), ("save_project", "path", ".simcraft"), ("make_report", "path", "-report.html"), ("topology_optimize", "export_path", "-topology.stl")];
 /// Tools that only make sense with a window or a chat.
 const INTERACTIVE: [&str; 4] = ["screenshot_gui", "plan_simulation", "list_local_models", "cancel"];
 /// Tools that need no model and answer with quantities.
 const BY_NUMBERS: [&str; 3] = ["design_gears", "bearing_life", "design_joint"];
 /// Tools whose answer is the solution that checks look at.
-const RESULT: [&str; 2] = ["solve", "motion_fatigue"];
+const RESULT: [&str; 3] = ["print_warp", "solve", "motion_fatigue"];
 /// Tools that solve something (skipped by `--estimate`).
-const SOLVES: [&str; 8] = ["motion_fatigue", "explore_outcomes", "solve", "run_parameter_study", "optimize_design", "surrogate_optimize", "topology_optimize", "mesh_convergence"];
+const SOLVES: [&str; 9] = ["print_warp", "motion_fatigue", "explore_outcomes", "solve", "run_parameter_study", "optimize_design", "surrogate_optimize", "topology_optimize", "mesh_convergence"];
 /// Read-only or model-building tools that need no solution; everything else is skipped by `--estimate`.
 const NEEDS_RESULT: [&str; 10] = ["open_outcome", "compare_build_directions", "get_results", "render_image", "probe", "plot_path", "export_vtk", "make_report", "fatigue_life", "fit_surrogate"];
 const SEEDED: [&str; 3] = ["run_parameter_study", "optimize_design", "surrogate_optimize"];

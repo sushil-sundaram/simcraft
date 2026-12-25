@@ -536,6 +536,22 @@ robot's links: `places: {hand: [Arm.top]}` then says where they are (case files 
 - Leave out faces with sharp corners that are not real, such as a clamped one, with **Not judged around**.
 - Not covered: contacts that open or slide, large deflection, sheet bodies, cycles that harm by plastic strain.
 
+**Print warping** — how a printed plastic part bends when it cools and comes off the bed: **SOLVE ▸ OVER TIME ▸ Print
+warping** (MCP and `simcraft run`: `print_warp`, `examples/print_warping.yaml`). Turn the part as it is printed, or give the
+body a build direction; loads and supports are not needed. Each layer turns solid hot and shrinks onto the colder part below,
+while the bed holds it. Then the part cools to the room and is let go.
+- **Corner lift** is how far the underside bends off a table; the picture shows the part lying on it. **Shrinkage** is
+  measured between the outermost points, **Pull of the bed** is how much the bed must hold down.
+- **The shape bent the other way** (`export_path`) is the part's own surface moved against the warping, so that it warps into
+  shape. Its underside is not flat: print it on a raft or on supports.
+- **Approximate** until you measure one: print the part, measure how far a corner lifts and enter it (`measured_lift_mm`).
+  Use the factor it gives (`scale`) for the same plastic, printer and settings.
+- Use at least 4 elements over the height. Computed layers are thicker than printed ones; SimCraft computes two thicknesses
+  and extends the answer to the printed one (`layer_mm`).
+- Flat undersides are taken to lie on supports. Slopes up to 45° carry themselves.
+- Not covered: a part that comes loose while printing, plastic that creeps or yields on a hot bed (both make the real lift
+  smaller or larger than computed), infill (the part is solid), and the pull of the drawn lines along their direction.
+
 **Fatigue (stress-life)** — post-processing of a solved Static, Harmonic, Response Spectrum or Random
 Vibration result: **RESULTS ▸ FATIGUE ▸ Evaluate** (MCP `fatigue_life`). Uses the Basquin S-N curve
 σa = σf′(2N)ᵇ of each material and its endurance limit; when a material has no fatigue data,

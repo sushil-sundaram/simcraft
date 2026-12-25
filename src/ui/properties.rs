@@ -1475,6 +1475,7 @@ impl SimApp {
             Form::Gears => self.gears_form(ui),
             Form::Joint => self.joint_form(ui),
             Form::Motion => self.motion_form(ui),
+            Form::Warp => self.warp_form(ui),
             Form::Enclosure => {
                 ui.heading("Enclosure");
                 card(ui, &p, |ui| {

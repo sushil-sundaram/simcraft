@@ -37,6 +37,7 @@ pub mod mcp;
 pub mod mesh;
 pub mod mma;
 pub mod motion;
+pub mod warp;
 pub mod motor;
 pub mod multigrid;
 pub mod model;
