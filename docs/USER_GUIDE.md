@@ -511,10 +511,35 @@ tests) given as an acceleration PSD. Settings: base direction, damping ratio, PS
 stresses; quantities: input Grms, 1σ and 3σ maxima, zero-crossing frequency ν₀. Multiply 1σ by 3 for
 a 99.7 % peak estimate.
 
+**Loads from motion** — strength and fatigue of a part whose loads change with time, such as a robot's link.
+Set up a Static Structural model with its supports, then **SOLVE ▸ OVER TIME ▸ Motion** (MCP and `simcraft run`:
+`motion_fatigue`, `examples/swinging_arm.yaml`). Give a file with the forces [N] and moments [N·m] that act on the part,
+in the model's axes:
+
+```
+time, Arm.top Fx, Arm.top Mz, gx, gy, gz
+0.00, 12.0, 0.3, 0, 0, -9.81
+0.01, 12.4, 0.3, 0, 0, -9.80
+```
+
+`gx, gy, gz` [m/s²] is gravity less the part's own acceleration, which loads the part with its own mass. JSON works too,
+with a point for each load and several faces in one load.
+- SimCraft solves once for every load component and adds the stresses up for every moment. Other loads of the model act all
+  the time. The worst moment is solved again directly, and **Sum against a direct solve** shows the difference.
+- At every point the stress cycles are counted (rainflow), each with its own mean stress, and added up (Miner). **Fatigue
+  life of the motion** is the number of repeats, **Fatigue lowest load factor** how much all loads could grow for the
+  repeats you need.
+- **Printed bodies** with a build direction are judged along their layers and between them.
+- **Shaking:** the method is right only when the motion is slow against the part's own vibration. SimCraft compares both and
+  warns. Masses that hang on the part lower its frequency: add them with **Point mass**.
+- Leave out faces with sharp corners that are not real, such as a clamped one, with **Not judged around**.
+- Not covered: contacts that open or slide, large deflection, sheet bodies, cycles that harm by plastic strain.
+
 **Fatigue (stress-life)** — post-processing of a solved Static, Harmonic, Response Spectrum or Random
 Vibration result: **RESULTS ▸ FATIGUE ▸ Evaluate** (MCP `fatigue_life`). Uses the Basquin S-N curve
 σa = σf′(2N)ᵇ of each material and its endurance limit; when a material has no fatigue data,
-σf′ ≈ Su + 345 MPa, b ≈ −0.085 and (steels) Se ≈ 0.5 Su are estimated, and a warning says so — enter
+σf′ ≈ Su + 345 MPa, b ≈ −0.085 and (steels) Se ≈ 0.5 Su are estimated (soft materials such as plastics:
+σf′ = Su, a quarter of it left at a million cycles), and a warning says so — enter
 measured values with `define_material` for design work.
 - *Static results*: choose how the solved load repeats — **Fully reversed** (±), **Zero-based** (0 → max)
   or **Ratio R** = σmin/σmax — and the mean-stress correction **Goodman** (default), **Gerber**,

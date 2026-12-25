@@ -1,0 +1,16 @@
+# A printed robot arm that swings 0.5 kg to and fro by 60° each second.
+#   simcraft run examples/swinging_arm.yaml --root examples --out out
+id: swinging_arm
+title: Printed arm, a million swings
+assumptions:
+  - The 0.5 kg hangs 20 mm above the end of the arm; the forces in swinging_arm.csv follow from the swing.
+steps:
+  - {op: add_box, name: Arm, min: [0, 0, 0], size: [16, 12, 100], material: PETG (printed)}
+  - {op: edit_body, name: Arm, build_direction: [0, 1, 0]}
+  - {op: set_mesh, element_size_mm: 2}
+  - {op: add_fixed_support, faces: [Arm.zmin]}
+  - {op: motion_fatigue, path: swinging_arm.csv, repeats: 1000000, away_from: [Arm.zmin]}
+solve: false
+checks:
+  - {name: strength, quantity: Motion lowest safety factor, op: ">=", value: 3}
+  - {name: a million swings, quantity: Fatigue lowest load factor, op: ">=", value: 1.2}

@@ -300,6 +300,13 @@ impl SimApp {
                         }
                     });
                 }
+                if kind == AnalysisType::StaticStructural {
+                    group(ui, &p, "OVER TIME", |ui| {
+                        if tool(ui, &p, "🏃", "Motion", None, true) {
+                            self.open_motion();
+                        }
+                    });
+                }
                 self.preflight_group(ui);
                 group(ui, &p, "SETTINGS", |ui| {
                     ui.vertical(|ui| {
