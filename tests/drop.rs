@@ -192,5 +192,9 @@ fn a_tilted_bar_slaps_the_floor_with_its_other_end() {
         assert!(t < 0.1);
     }
     close("time of the second hit [ms]", second * 1e3, t * 1e3, 0.03);
+    // frames show how the bar bends, not where it flies; the last one is the highest stress on the shape that stays
+    let far = res.frames.iter().flat_map(|f| f.disp.as_ref().unwrap()).map(|d| d[0].hypot(d[1]).hypot(d[2])).fold(0.0, f64::max);
+    assert!(far < 0.5, "{far} mm");
+    assert_eq!(res.frames.last().unwrap().fields.values().next().unwrap(), res.vm.as_ref().unwrap());
     assert!(res.info.iterations < 40_000, "{} steps", res.info.iterations);
 }

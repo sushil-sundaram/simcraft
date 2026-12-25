@@ -804,8 +804,10 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     let hardest = line.iter().copied().fold((0.0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
     let rebound = rise;
     let flow = m.states.iter().flat_map(|s| s.flow).fold(0.0, f64::max);
-    let largest = frames.par_iter().map(|f| bending(&x0, &f.1, &body.mass).0).reduce(|| 0.0, f64::max).max(bending(&x0, &m.x, &body.mass).0);
+    // frames show the shape alone: flight and turning would carry the part out of the picture
     frames.push((t, m.x.clone(), body.node_stress(&m).par_iter().map(von_mises).collect()));
+    let shapes: Vec<(f64, Vec<V3>)> = frames.par_iter().map(|f| bending(&x0, &f.1, &body.mass)).collect();
+    let largest = shapes.iter().map(|s| s.0).fold(0.0, f64::max);
 
     // the shape that stays: let it swing out in free air, stopping it each time it is fastest
     let mut kept = vec![[0.0; 3]; nodes];
@@ -893,23 +895,29 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
         flowed[n] = list.iter().map(|&(e, _)| m.states[e as usize].flow.iter().sum::<f64>() / 8.0).sum::<f64>() / list.len().max(1) as f64;
     }
     res.extra.insert(Field::PlasticStrain, flowed);
-    res.disp = Some(kept.iter().map(|v| scale(*v, 1e3)).collect());
+    let kept: Vec<V3> = kept.iter().map(|v| scale(*v, 1e3)).collect();
+    res.frames = frames.into_iter().zip(shapes).map(|((time, _, vm), (_, d))| TimeFrame {
+        time,
+        disp: Some(d.iter().map(|v| scale(*v, 1e3)).collect()),
+        temp: None,
+        fields: [(Field::VonMises, vm)].into_iter().collect(),
+    }).collect();
+    // the last frame is what counts: the highest stress of the whole drop on the shape that stays
+    if let Some(f) = res.frames.last_mut() {
+        f.disp = Some(kept.clone());
+        f.fields.insert(Field::VonMises, vm.clone());
+    }
+    res.disp = Some(kept);
     res.stress = Some(worst);
     res.safety = Some(safety);
     res.vm = Some(vm);
     res.s1 = Some(s1.iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect());
     res.s3 = Some(s3.iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect());
-    res.frames = frames.into_iter().map(|(time, x, vm)| TimeFrame {
-        time,
-        disp: Some(x.iter().zip(&x0).map(|(a, b)| scale(sub(*a, *b), 1e3)).collect()),
-        temp: None,
-        fields: [(Field::VonMises, vm)].into_iter().collect(),
-    }).collect();
     // at most 600 points, each the highest of its stretch
     let chunk = line.len().div_ceil(600).max(1);
     res.history = line.chunks(chunk).filter_map(|c| c.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1))).map(|(t, f)| (t, float(f))).collect();
     res.history_label = "force on the floor [N]".into();
-    res.note = "highest value during the impact; the shape is the one that stays".into();
+    res.note = "last frame: highest stress of the whole drop on the shape that stays; other frames: the shape at that time, without flight and turning".into();
     res.true_scale = true;
     prog.report(1.0, "done")?;
     Ok(())

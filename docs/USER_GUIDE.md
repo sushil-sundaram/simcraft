@@ -510,7 +510,8 @@ collapsing (plastic hinge) — the results show the last load level reached.
   `set_analysis` with `type: drop_test`, `drop_height_mm` or `impact_speed`, `drop_direction`, `floor_friction`, `drop_time_ms`.
 - Point masses count: put a battery or a motor on the faces that hold it. All bodies are joined; loads and supports are ignored.
 - Results: the highest stress and lowest safety factor over the whole impact, plastic strain, the bending that stays, the force
-  on the floor over time, the deceleration in g, the speed after the bounce, and frames for the time slider.
+  on the floor over time, the deceleration in g, the speed after the bounce, and frames for the time slider. The frames leave out the flight
+  and the turning of the part; the last one shows the highest stress of the whole drop on the shape that stays.
 - By itself the test goes on while the part still falls: after a landing on one corner it turns, and the next corner is
   followed too. The time in the air costs nothing. A full bounce ends it.
 - Metals and plastics yield and keep their new shape, with the yield strength and `tangent_modulus_gpa` of the material
