@@ -3,7 +3,7 @@
 use super::heat::{Load, Losses, RUNAWAY, Temperatures, Warming};
 use super::mesh::{MotorMesh, Region, build};
 use super::solve::{Field, FieldProblem, Material2d};
-use super::spec::{Magnetization, MotorSpec};
+use super::spec::{MagnetLayout, Magnetization, MotorSpec};
 use super::steel::Steel;
 use super::winding::{Winding, gcd, lcm};
 use crate::fem::Progress;
@@ -27,9 +27,16 @@ pub fn magnetise(m: &MotorMesh, s: &MotorSpec, mat: &mut [Material2d]) {
         if let Region::Magnet { pole } = r {
             let sign = if pole % 2 == 0 { br } else { -br };
             let p = m.corners(t);
+            let axis = (*pole as f64 + 0.5) * 2.0 * PI / s.poles as f64;
+            let at = (p[0][1] + p[1][1] + p[2][1]).atan2(p[0][0] + p[1][0] + p[2][0]);
             let dir = match s.magnetization {
-                Magnetization::Parallel => (*pole as f64 + 0.5) * 2.0 * PI / s.poles as f64,
-                Magnetization::Radial => (p[0][1] + p[1][1] + p[2][1]).atan2(p[0][0] + p[1][0] + p[2][0]),
+                // square to its own faces; the two pieces of a V lean towards each other
+                _ if s.buried() => {
+                    let lean = if s.magnet_layout == MagnetLayout::V { (180.0 - s.magnet_v_angle).to_radians() / 2.0 } else { 0.0 };
+                    axis - lean * (at - axis).sin().signum()
+                }
+                Magnetization::Parallel => axis,
+                Magnetization::Radial => at,
             };
             mat[t].nu = 1.0 / (MU0 * s.recoil_permeability);
             mat[t].remanence = [sign * dir.cos(), sign * dir.sin()];
@@ -55,7 +62,8 @@ impl<'a> Machine<'a> {
         let mut mat: Vec<Material2d> = mesh.region.iter().map(|r| {
             let steel = match r {
                 Region::StatorSteel => Some(0),
-                Region::RotorSteel => Some(1),
+                // a rotor around buried magnets is made of sheets like the stator
+                Region::RotorSteel => Some(!spec.buried() as u8),
                 _ => None,
             };
             Material2d { steel, nu: 1.0 / MU0, remanence: [0.0; 2] }
@@ -279,6 +287,55 @@ pub fn copper(spec: &MotorSpec) -> Result<Copper> {
     Ok(Copper { cold: COPPER.0 * turn * turns / wire * coils / (paths * paths), mass: 3.0 * coils * turns * wire * turn * COPPER.2, wire, r3, r4 })
 }
 
+/// What the angle between current and voltage does.
+struct Angles {
+    /// Of most torque, ahead of the back-EMF [rad], and that torque [N·m].
+    angle: f64,
+    torque: f64,
+    /// Torque at each angle [°].
+    curve: Vec<[f64; 2]>,
+    /// Along the magnets and across them, at about the best angle [H].
+    inductance: [f64; 2],
+}
+
+/// Torque at current angles from 0 to 90°, from the flux linkage at a few rotor positions: the parts of it that turn with
+/// the rotor's field and across it.
+fn best_angle(m: &Machine, no_load: &[Field], phase: &[f64; 3], magnets: f64, prog: Progress) -> Result<Angles> {
+    const STEPS: usize = 9;
+    const POSITIONS: usize = 4;
+    let (n, stride, i) = (m.mesh.steps, m.stride(), m.spec.current);
+    // spread over the 60° in which everything repeats
+    let at: Vec<usize> = (0..POSITIONS).map(|k| ((k as f64 + 0.5) * n as f64 / (3 * POSITIONS) as f64).round() as usize % n).collect();
+    let jobs: Vec<(usize, usize)> = (0..=STEPS).flat_map(|a| at.iter().map(move |&k| (a, k))).collect();
+    let angle = |a: usize| a as f64 * PI / 2.0 / STEPS as f64;
+    let parts: Vec<[f64; 2]> = jobs.par_iter().map(|&(a, k)| {
+        prog.check()?;
+        let turn = phase.map(|p| k as f64 * PI / n as f64 - p);
+        let link = m.linkage(&m.solve(k * stride, turn.map(|t| -i * (t + angle(a)).sin()), Some(&no_load[k]), prog)?);
+        let along = |f: fn(f64) -> f64| (0..3).map(|p| link[p] * f(turn[p])).sum::<f64>() / 1.5;
+        Ok([along(f64::cos), -along(f64::sin)])
+    }).collect::<Result<_>>()?;
+    let mean: Vec<[f64; 2]> = parts.chunks(at.len()).map(|c| [0, 1].map(|x| c.iter().map(|v| v[x]).sum::<f64>() / c.len() as f64)).collect();
+    let torque: Vec<f64> = mean.iter().enumerate().map(|(a, l)| 0.75 * m.spec.poles as f64 * i * (l[0] * angle(a).cos() + l[1] * angle(a).sin())).collect();
+    let top = (0..=STEPS).max_by(|a, b| torque[*a].total_cmp(&torque[*b])).unwrap_or(0);
+    // a parabola through the highest and its neighbours
+    let (mut best, mut most) = (angle(top), torque[top]);
+    if top > 0 && top < STEPS {
+        let (a, b, c) = (torque[top - 1], torque[top], torque[top + 1]);
+        let x = 0.5 * (a - c) / (a - 2.0 * b + c);
+        best += x * angle(1);
+        most = b - 0.25 * (a - c) * x;
+    }
+    // with current in both directions
+    let near = top.clamp(1, STEPS - 1);
+    Ok(Angles {
+        angle: best,
+        torque: most,
+        curve: torque.iter().enumerate().map(|(a, t)| [angle(a).to_degrees(), *t]).collect(),
+        inductance: [(magnets - mean[near][0]) / (i * angle(near).sin()), mean[near][1] / (i * angle(near).cos())],
+    })
+}
+
 /// Solve with the magnets at the given temperature; with cooling given, also the temperature they then reach.
 /// `guess`: begin at the temperature the copper loss alone leads to.
 fn once(spec: &MotorSpec, mesh: MotorMesh, materials: &[Material], guess: bool, prog: Progress) -> Result<(MotorResult, Option<f64>)> {
@@ -340,7 +397,11 @@ fn once(spec: &MotorSpec, mesh: MotorMesh, materials: &[Material], guess: bool, 
     let har: [Harmonics; 3] = std::array::from_fn(|p| Harmonics::new(&link0.iter().map(|l| l[p]).collect::<Vec<_>>()));
     // linkage of phase p ≈ Λ cos(θ − φ_p); torque per amp is highest with the current along its derivative
     let phase = har.each_ref().map(|h| h.c[0].2.atan2(h.c[0].1));
-    let gamma = spec.advance_angle.to_radians();
+    let search = if loaded && (spec.buried() || spec.best_angle) { Some(best_angle(&m, &no_load, &phase, har[0].amplitude(0), prog)?) } else { None };
+    let gamma = match &search {
+        Some(s) if spec.best_angle => s.angle,
+        _ => spec.advance_angle.to_radians(),
+    };
     let current = |k: usize| phase.map(|p| -spec.current * (electrical(k) - p + gamma).sin());
     let load = if loaded { Some(sweep(&current, Some(&no_load), "Turning the rotor with current")?) } else { None };
     let (self_l, mutual) = m.inductance(&no_load[0], prog)?;
@@ -449,7 +510,7 @@ fn once(spec: &MotorSpec, mesh: MotorMesh, materials: &[Material], guess: bool, 
     // one that never settles is judged where its insulation ends
     let winding_temperature = warm.map_or(if course.is_some() { spec.winding_limit } else { spec.winding_temperature }, |t| t.winding);
     let (resistance, copper_loss) = (resistance_at(winding_temperature), copper_at(winding_temperature));
-    let mass = stator_mass + area[1] * scale * steel.density + area[2] * scale * MAGNET_DENSITY + copper_mass;
+    let mass = stator_mass + area[1] * scale * steel.density * if spec.buried() { spec.stacking_factor } else { 1.0 } + area[2] * scale * MAGNET_DENSITY + copper_mass;
 
     if loaded {
         let torque: Vec<f64> = fields.iter().map(|f| m.torque(f)).collect();
@@ -464,6 +525,13 @@ fn once(spec: &MotorSpec, mesh: MotorMesh, materials: &[Material], guess: bool, 
             put("Torque ripple", 100.0 * (hi - lo) / avg.abs(), "%");
         }
         put("Torque constant", avg / spec.current, "N·m/A");
+        if let Some(s) = search {
+            put("Best current angle", s.angle.to_degrees(), "°");
+            put("Highest torque at this current", s.torque, "N·m");
+            put("Direct inductance", s.inductance[0], "H");
+            put("Quadrature inductance", s.inductance[1], "H");
+            curves.push(Curve { name: "Torque over current angle", unit: "N·m", over: "degrees of advance", points: s.curve });
+        }
         let full = k_lambda * 1.5 * pp * spec.current;
         if (avg - from_emf).abs() > 0.02 * full {
             warnings.push(format!("two ways to calculate the torque differ: {avg:.4} N·m from the air gap, {from_emf:.4} N·m from EMF and current; try mesh_quality fine or more steps"));

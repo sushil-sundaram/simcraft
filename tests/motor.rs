@@ -1,5 +1,8 @@
 use simcraft::motor::winding::{layout, sector};
-use simcraft::motor::{MotorSpec, Rotor};
+use simcraft::motor::mesh::{Region, build};
+use simcraft::motor::run::{Harmonics, Machine, run};
+use simcraft::motor::spec::MagnetLayout;
+use simcraft::motor::{MotorSpec, Quality, Rotor};
 
 /// Machine A of Ishak, Zhu & Howe (2005). The tooth tips are measured from its Fig. 1(a), which is to scale; steel
 /// and recoil permeability are not published.
@@ -698,4 +701,140 @@ mod app {
         assert!(good.result["curves"]["series"].is_object() && d.path().join("out/m_magnetic_flux_density.png").exists());
         assert_eq!(run(1e-6).exit_code, 1);
     }
+}
+
+/// The 2004 Prius traction motor, dimensions from Oak Ridge's drawings (ORNL/TM-2004/247, TM-2005/33). The magnets'
+/// strength is not theirs: see the test.
+fn prius() -> MotorSpec {
+    MotorSpec {
+        slots: 48,
+        poles: 8,
+        length: 83.6,
+        stacking_factor: 0.97,
+        bore_diameter: 161.93,
+        air_gap: 0.73,
+        magnet_layout: MagnetLayout::V,
+        magnet_width: 18.9,
+        magnet_thickness: 6.5,
+        magnet_depth: 10.96,
+        magnet_v_angle: 145.3,
+        magnet_bridge: 1.43,
+        magnet_spacing: 14.0,
+        remanence: 1.24,
+        stator_yoke_diameter: 269.24,
+        rotor_yoke_diameter: 110.64,
+        yoke_thickness: 20.13,
+        tooth_width: 7.62,
+        slot_opening: 1.93,
+        tip_height: 1.02,
+        turns_per_coil: 9,
+        coil_span: 5,
+        layers: 1,
+        current: 250.0,
+        speed_rpm: 3501.0,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn buried_magnets_fill_their_pockets() {
+    let flat = MotorSpec { magnet_layout: MagnetLayout::Flat, ..Default::default() };
+    let ribbed = MotorSpec { magnet_rib: 3.0, magnet_width: 17.0, ..prius() };
+    for (name, s, each) in [("flat", &flat, 1.0), ("V", &prius(), 2.0), ("V with rib", &ribbed, 2.0)] {
+        let m = build(s).unwrap();
+        let area = |f: fn(&Region) -> bool| (0..m.tris.len()).filter(|&t| f(&m.region[t])).map(|t| m.area(t)).sum::<f64>() * m.repeats as f64 * 1e6;
+        let magnets = area(|r| matches!(r, Region::Magnet { .. }));
+        let want = each * s.poles as f64 * s.magnet_width * s.magnet_thickness;
+        assert!((magnets / want - 1.0).abs() < 1e-3, "{name}: {magnets} not {want}");
+        let thin = (m.stator_tris..m.tris.len()).flat_map(|t| {
+            let p = m.corners(t);
+            (0..3).map(move |k| {
+                let (a, b, c) = (p[k], p[(k + 1) % 3], p[(k + 2) % 3]);
+                let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - a[0], c[1] - a[1]]);
+                (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]).to_degrees()
+            })
+        }).fold(180.0, f64::min);
+        assert!(thin > 14.0, "{name}: {thin}");
+        // the iron reaches the surface all around
+        let rm = s.bore_diameter / 2.0 - s.air_gap;
+        let near = m.region.iter().enumerate().filter(|(t, r)| {
+            let p = m.corners(*t);
+            *t >= m.stator_tris && **r != Region::RotorSteel && (0..3).all(|k| p[k][0].hypot(p[k][1]) * 1e3 < rm - 1e-3) && (0..3).any(|k| p[k][0].hypot(p[k][1]) * 1e3 > rm - 0.9 * s.magnet_bridge)
+        }).count();
+        assert_eq!(near, 0, "{name}");
+    }
+    for (s, field) in [
+        (MotorSpec { magnet_width: 30.0, ..prius() }, "magnet_width"),
+        (MotorSpec { magnet_depth: 1.0, ..prius() }, "magnet_depth"),
+        (MotorSpec { rotor_yoke_diameter: 130.0, ..prius() }, "rotor_yoke_diameter"),
+        (MotorSpec { magnet_v_angle: 20.0, ..prius() }, "magnet_v_angle"),
+        (MotorSpec { rotor: Rotor::Outer, ..flat.clone() }, "rotor"),
+    ] {
+        let e = s.check().unwrap_err().to_string();
+        assert!(e.contains(field), "{field}: {e}");
+    }
+}
+
+/// Against Oak Ridge's tests of the motor. With the magnets as strong as their published 1.24 T every 2D model gives
+/// 17 to 25 % too much voltage, so the strength is fitted to one measured voltage (315.7 V RMS between wires at
+/// 3501 rpm); the torques are then predicted. The 10 % was set before the first run.
+#[test]
+fn prius_motor_makes_the_measured_torque() {
+    let quiet = simcraft::fem::Progress::noop();
+    let materials = simcraft::material::library();
+    let steel = materials.iter().find(|m| m.name == prius().steel).unwrap();
+    let volts = |s: &MotorSpec| {
+        let mesh = build(s).unwrap();
+        let m = Machine::new(s, &mesh, steel).unwrap();
+        let link: Vec<[f64; 3]> = (0..mesh.steps).map(|k| m.linkage(&m.solve(k * m.stride(), [0.0; 3], None, quiet).unwrap())).collect();
+        let line = Harmonics::new(&link.iter().map(|l| l[0] - l[1]).collect::<Vec<_>>()).derivative();
+        let w = s.poles as f64 / 2.0 * s.speed_rpm * std::f64::consts::PI / 30.0;
+        w * ((0..line.c.len()).map(|i| line.amplitude(i).powi(2)).sum::<f64>() / 2.0).sqrt()
+    };
+    let published = volts(&prius());
+    println!("{published:.1} V with 1.24 T, measured 315.7 V");
+    assert!((1.10..1.30).contains(&(published / 315.7)), "{published}");
+    let (mut lo, mut hi) = (0.9, 1.24);
+    for _ in 0..6 {
+        let mid = 0.5 * (lo + hi);
+        if volts(&MotorSpec { remanence: mid, ..prius() }) > 315.7 { hi = mid } else { lo = mid }
+    }
+    let s = MotorSpec { remanence: 0.5 * (lo + hi), ..prius() };
+    println!("magnets of {:.3} T give the measured voltage", s.remanence);
+    let mesh = build(&s).unwrap();
+    let m = Machine::new(&s, &mesh, steel).unwrap();
+    // as measured: direct current through one phase and back through the other two, the rotor turned in 2° steps
+    let positions: Vec<usize> = (0..45).map(|k| (k as f64 * 2.0 / 360.0 * mesh.divisions as f64).round() as usize).collect();
+    let mut off = vec![];
+    for (i, measured) in [(50.0, 74.0), (75.0, 117.7), (100.0, 158.0), (125.0, 199.0), (150.0, 229.0), (200.0, 286.6), (250.0, 339.0)] {
+        let peak = positions.iter().map(|&k| m.torque(&m.solve(k, [i, -i / 2.0, -i / 2.0], None, quiet).unwrap())).fold(0.0, f64::max);
+        println!("{i} A: {peak:.1} N·m, measured {measured}: {:+.1} %", 100.0 * (peak / measured - 1.0));
+        off.push((i, peak / measured - 1.0));
+    }
+    assert!(off.iter().all(|o| o.1.abs() < 0.10), "{off:?}");
+}
+
+#[test]
+fn the_best_current_angle_is_found() {
+    let quiet = simcraft::fem::Progress::noop();
+    let materials = simcraft::material::library();
+    let base = MotorSpec { mesh_quality: Quality::Coarse, steps: 12, ..prius() };
+    let at = |a: f64, best: bool| run(&MotorSpec { advance_angle: a, best_angle: best, ..base.clone() }, &materials, quiet).unwrap();
+    let plain = at(0.0, false);
+    let best = plain.get("Best current angle").unwrap();
+    // reluctance torque moves it well away from zero; published calculations of this motor find 48 to 50°
+    assert!((40.0..56.0).contains(&best), "{best}");
+    let chosen = at(0.0, true);
+    let top = chosen.get("Average torque").unwrap();
+    assert!((top / plain.get("Highest torque at this current").unwrap() - 1.0).abs() < 0.02);
+    for a in [best - 12.0, best + 12.0] {
+        let t = at(a, false).get("Average torque").unwrap();
+        assert!(t < top, "{a}: {t} not below {top}");
+    }
+    let (d, q) = (plain.get("Direct inductance").unwrap(), plain.get("Quadrature inductance").unwrap());
+    assert!(q > 1.3 * d, "{q} {d}");
+    assert!(plain.curves.iter().any(|c| c.name == "Torque over current angle"));
+    // magnets on the surface: the current belongs in line with the voltage
+    let round = run(&MotorSpec { best_angle: true, mesh_quality: Quality::Coarse, steps: 12, ..Default::default() }, &materials, quiet).unwrap();
+    assert!(round.get("Best current angle").unwrap() < 8.0);
 }

@@ -16,6 +16,14 @@ pub enum Magnetization {
     Parallel,
     Radial,
 }
+/// Magnets glued to the rotor's surface, or buried in its iron: one flat piece per pole, or two that form a V.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MagnetLayout {
+    Surface,
+    Flat,
+    V,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Quality {
@@ -71,6 +79,17 @@ pub struct MotorSpec {
     /// Share of a pole covered by its magnet.
     pub magnet_arc: f64,
     pub magnetization: Magnetization,
+    pub magnet_layout: MagnetLayout,
+    /// Buried magnets: width of one piece, and iron above it at the middle of the pole.
+    pub magnet_width: f64,
+    pub magnet_depth: f64,
+    /// Angle between the two pieces of a V [°].
+    pub magnet_v_angle: f64,
+    /// Iron between a pocket's end and the rotor's surface, between the pockets of neighbouring poles, and between
+    /// the two pieces of a V (0: one pocket holds both).
+    pub magnet_bridge: f64,
+    pub magnet_spacing: f64,
+    pub magnet_rib: f64,
     /// Remanent flux density at 20 °C [T].
     pub remanence: f64,
     pub recoil_permeability: f64,
@@ -116,6 +135,8 @@ pub struct MotorSpec {
     pub current: f64,
     /// Current ahead of the back-EMF [electrical degrees].
     pub advance_angle: f64,
+    /// Use the angle that gives the most torque instead of `advance_angle`.
+    pub best_angle: bool,
     pub speed_rpm: f64,
     /// Rotor positions solved per half electrical turn (rounded to a suitable number).
     #[serde(deserialize_with = "count")]
@@ -136,6 +157,13 @@ impl Default for MotorSpec {
             magnet_thickness: 3.0,
             magnet_arc: 0.9,
             magnetization: Magnetization::Parallel,
+            magnet_layout: MagnetLayout::Surface,
+            magnet_width: 9.0,
+            magnet_depth: 3.0,
+            magnet_v_angle: 140.0,
+            magnet_bridge: 1.0,
+            magnet_spacing: 2.0,
+            magnet_rib: 0.0,
             remanence: 1.25,
             recoil_permeability: 1.05,
             magnet_temperature: 20.0,
@@ -166,6 +194,7 @@ impl Default for MotorSpec {
             ambient_temperature: 25.0,
             current: 10.0,
             advance_angle: 0.0,
+            best_angle: false,
             speed_rpm: 1000.0,
             steps: 24,
             mesh_quality: Quality::Normal,
@@ -174,10 +203,11 @@ impl Default for MotorSpec {
 }
 
 /// Fields a study can vary.
-pub const NUMERIC: [&str; 36] = [
+pub const NUMERIC: [&str; 42] = [
     "slots", "poles", "length", "stacking_factor", "bore_diameter", "air_gap", "magnet_thickness", "magnet_arc", "remanence", "recoil_permeability", "magnet_temperature", "remanence_temp_coeff",
     "coercivity", "coercivity_temp_coeff", "winding_limit", "housing_resistance", "housing_mass", "housing_heat_capacity", "ambient_temperature", "stator_yoke_diameter", "rotor_yoke_diameter", "yoke_thickness", "tooth_width", "slot_opening", "tip_height", "tip_angle", "turns_per_coil", "coil_span", "layers", "parallel_paths",
     "slot_fill", "winding_temperature", "current", "advance_angle", "speed_rpm", "steps",
+    "magnet_width", "magnet_depth", "magnet_v_angle", "magnet_bridge", "magnet_spacing", "magnet_rib",
 ];
 
 /// Of these, the ones that are whole numbers.
@@ -192,7 +222,85 @@ pub struct SlotShape {
     pub r_yoke: f64,
 }
 
+/// The upper half of a pole's pocket [mm], the pole's axis along +x. The magnet's outer face lies on a line that leaves
+/// the axis at `apex` and rises by the angle `lean` towards the surface.
+#[derive(Clone, Copy, Debug)]
+pub struct Pocket {
+    pub apex: f64,
+    pub lean: f64,
+    /// Along the outer face: where the magnet begins and ends.
+    pub from: f64,
+    pub to: f64,
+    /// Radius that the pocket stays below.
+    pub top: f64,
+    /// Where the outer face's line ends, and the far corner of the pocket's end (both the same when they meet).
+    pub end: [f64; 2],
+    pub corner: [f64; 2],
+    /// Lowest point on the axis or the rib.
+    pub low: [f64; 2],
+}
+impl Pocket {
+    /// Point `s` along the outer face and `d` below it.
+    pub fn at(&self, s: f64, d: f64) -> [f64; 2] {
+        let (sin, cos) = self.lean.sin_cos();
+        [self.apex + s * sin - d * cos, s * cos + d * sin]
+    }
+}
+
 impl MotorSpec {
+    pub fn buried(&self) -> bool {
+        self.magnet_layout != MagnetLayout::Surface
+    }
+    /// The pocket of buried magnets, or which number makes it impossible.
+    pub fn pocket(&self) -> Result<Pocket> {
+        if self.rotor == Rotor::Outer {
+            bail!("buried magnets need a rotor inside the stator (rotor: inner)");
+        }
+        let v = self.magnet_layout == MagnetLayout::V;
+        let ranges = [("magnet_width", self.magnet_width, 0.1, 1e4), ("magnet_depth", self.magnet_depth, 0.05, 1e4), ("magnet_bridge", self.magnet_bridge, 0.05, 1e3), ("magnet_spacing", self.magnet_spacing, 0.05, 1e4), ("magnet_v_angle", self.magnet_v_angle, 60.0, 175.0), ("magnet_rib", self.magnet_rib, 0.0, 1e3)];
+        for (n, x, lo, hi) in ranges {
+            if !(x >= lo && x <= hi) {
+                bail!("{n} is {x}; it must be from {lo} to {hi}");
+            }
+        }
+        let (lean, rib, width) = if v { ((180.0 - self.magnet_v_angle).to_radians() / 2.0, self.magnet_rib / 2.0, self.magnet_width) } else { (0.0, 0.0, self.magnet_width / 2.0) };
+        let surface = self.radii()[1];
+        let (apex, top, t) = (surface - self.magnet_depth, surface - self.magnet_bridge, self.magnet_thickness);
+        if self.magnet_depth <= self.magnet_bridge {
+            bail!("magnet_depth {} mm must be larger than magnet_bridge", self.magnet_depth);
+        }
+        let mut p = Pocket { apex, lean, from: rib / lean.cos(), to: rib / lean.cos() + width, top, end: [0.0; 2], corner: [0.0; 2], low: [0.0; 2] };
+        let half = std::f64::consts::PI / self.poles as f64;
+        let (sin, cos) = lean.sin_cos();
+        // along the outer face to the bridge, and to the iron between two poles
+        let to_bridge = -apex * sin + (top * top - (apex * cos).powi(2)).sqrt();
+        let side = self.magnet_spacing / 2.0;
+        let closing = half.cos() * cos - half.sin() * sin;
+        let to_side = if closing > 1e-6 { (apex * half.sin() - side) / closing } else { f64::INFINITY };
+        let room = to_bridge.min(to_side) - p.from;
+        if room < width {
+            let free = (room * if v { 1.0 } else { 2.0 }).max(0.0);
+            bail!("magnet_width {} mm does not fit; it must be below {free:.2} mm, or change magnet_depth{}, magnet_bridge or magnet_spacing", self.magnet_width, if v { ", magnet_v_angle" } else { "" });
+        }
+        p.end = p.at(p.from + room, 0.0);
+        p.corner = p.end;
+        if to_bridge < to_side {
+            let a = half - (side / top).min(1.0).asin();
+            if a > p.end[1].atan2(p.end[0]) {
+                p.corner = [top * a.cos(), top * a.sin()];
+            }
+        }
+        let foot = p.at(p.to, t);
+        if foot[0] * half.sin() - foot[1] * half.cos() < side * 0.999 {
+            bail!("the magnets' inner corners leave less than magnet_spacing {} mm of iron between two poles: make magnet_width, magnet_thickness or magnet_depth smaller", self.magnet_spacing);
+        }
+        p.low = [apex - t / cos + rib * lean.tan(), rib];
+        let shaft = self.rotor_yoke_diameter / 2.0;
+        if p.low[0] - shaft < 0.02 * surface {
+            bail!("rotor_yoke_diameter leaves no iron under the magnets; it must be below {:.2} mm", 2.0 * (p.low[0] - 0.02 * surface));
+        }
+        Ok(p)
+    }
     /// +1 when the stator lies outside the gap.
     pub fn outward(&self) -> f64 {
         if self.rotor == Rotor::Inner { 1.0 } else { -1.0 }
@@ -298,7 +406,9 @@ impl MotorSpec {
         }
         let s = self.outward();
         let [_, rm, rr, _, rsh] = self.radii();
-        if !(rr > 0.0 && rm > 0.0 && s * (rr - rsh) > 0.02 * rr) {
+        if self.buried() {
+            self.pocket()?;
+        } else if !(rr > 0.0 && rm > 0.0 && s * (rr - rsh) > 0.02 * rr) {
             bail!("rotor_yoke_diameter leaves no iron behind the magnets; it must be {} {:.2} mm", if s > 0.0 { "below" } else { "above" }, 2.0 * rr);
         }
         if self.cycle.len() > MOST_STAGES {
