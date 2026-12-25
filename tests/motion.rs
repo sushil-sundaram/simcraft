@@ -131,6 +131,7 @@ fn shaking_and_wrong_input_are_told() {
         (json!({"motion": {"time": [0, 0], "loads": [{"faces": ["Bar.zmax"], "force": [[1, 0, 0], [2, 0, 0]]}]}}), "rise"),
         (json!({"motion": {"time": [0, 1], "loads": [{"faces": ["Bar.zmax"], "force": [[1, 0, 0]]}]}}), "1 moments"),
         (json!({"motion": {"time": [0, 1], "loads": [{"faces": ["Nowhere"], "force": [[1, 0, 0], [2, 0, 0]]}]}}), "Nowhere"),
+        (json!({"motion": m, "places": {"hand": ["Bar.zmax"]}}), "hand"),
         (json!({}), "path"),
     ] {
         let e = fails(&c, "motion_fatigue", bad);
@@ -154,8 +155,8 @@ fn plastics_do_not_outlive_their_strength() {
 fn a_case_file_reads_the_motion_beside_it() {
     let dir = std::env::temp_dir().join(format!("simcraft-motion-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("swing.csv"), "time, Bar.zmax Fz\n0, 5000\n1, -5000\n2, 5000\n").unwrap();
-    std::fs::write(dir.join("part.yaml"), "id: part\nsteps:\n  - {op: add_box, name: Bar, min: [0, 0, 0], size: [10, 10, 30], material: Structural Steel}\n  - {op: set_mesh, element_size_mm: 5}\n  - {op: add_fixed_support, faces: [Bar.zmin]}\n  - {op: motion_fatigue, path: swing.csv, repeats: 1000}\nsolve: false\nchecks:\n  - {name: fatigue, quantity: Fatigue lowest load factor, op: '>=', value: 1.5}\n  - {name: strength, field: safety_factor, stat: min, op: '>=', value: 1.5}\n").unwrap();
+    std::fs::write(dir.join("swing.csv"), "time, hand Fz\n0, 5000\n1, -5000\n2, 5000\n").unwrap();
+    std::fs::write(dir.join("part.yaml"), "id: part\nsteps:\n  - {op: add_box, name: Bar, min: [0, 0, 0], size: [10, 10, 30], material: Structural Steel}\n  - {op: set_mesh, element_size_mm: 5}\n  - {op: add_fixed_support, faces: [Bar.zmin]}\n  - {op: motion_fatigue, path: swing.csv, repeats: 1000, places: {hand: [{body: Bar, normal: [0, 0, 1]}]}}\nsolve: false\nchecks:\n  - {name: fatigue, quantity: Fatigue lowest load factor, op: '>=', value: 1.5}\n  - {name: strength, field: safety_factor, stat: min, op: '>=', value: 1.5}\n").unwrap();
     let o = std::process::Command::new(env!("CARGO_BIN_EXE_simcraft")).arg("run").arg(dir.join("part.yaml")).arg("--root").arg(&dir).arg("--out").arg(dir.join("out")).output().unwrap();
     let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
     let _ = std::fs::remove_dir_all(&dir);

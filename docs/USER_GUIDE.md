@@ -523,7 +523,8 @@ time, Arm.top Fx, Arm.top Mz, gx, gy, gz
 ```
 
 `gx, gy, gz` [m/s²] is gravity less the part's own acceleration, which loads the part with its own mass. JSON works too,
-with a point for each load and several faces in one load.
+with a point for each load and several faces in one load. A file may use other names than the faces, such as those of the
+robot's links: `places: {hand: [Arm.top]}` then says where they are (case files take face selectors here too).
 - SimCraft solves once for every load component and adds the stresses up for every moment. Other loads of the model act all
   the time. The worst moment is solved again directly, and **Sum against a direct solve** shows the difference.
 - At every point the stress cycles are counted (rainflow), each with its own mean stress, and added up (Miner). **Fatigue

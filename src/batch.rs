@@ -438,13 +438,22 @@ impl Runner<'_> {
         if !self.opts.gpu && args.get("compute").and_then(|v| v.as_str()).is_some_and(|c| c != "cpu") {
             self.warnings.push(format!("{label} asks for compute '{}', but the run stays on the CPU without --gpu", args["compute"].as_str().unwrap_or("")));
         }
-        for k in ["faces", "to_faces", "keep_faces"] {
+        for k in ["faces", "to_faces", "keep_faces", "away_from"] {
             if let Some(Value::Array(list)) = args.get(k)
                 && list.iter().any(|f| !f.is_string())
             {
                 let mesh = lock(&self.core).ensure_mesh()?;
                 let names = resolve_faces(list, &mesh.patches)?;
                 args.insert(k.into(), json!(names));
+            }
+        }
+        // where the loads of a motion act
+        for v in args.get_mut("places").and_then(|p| p.as_object_mut()).into_iter().flat_map(|p| p.values_mut()) {
+            if let Value::Array(list) = v
+                && list.iter().any(|f| !f.is_string())
+            {
+                let mesh = lock(&self.core).ensure_mesh()?;
+                *v = json!(resolve_faces(list, &mesh.patches)?);
             }
         }
         // faces inside the limits of an optimisation, common ones and those of each mix

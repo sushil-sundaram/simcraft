@@ -3309,7 +3309,7 @@ impl Core {
 
     /// Stress and fatigue under loads that change with time.
     fn motion_fatigue(&self, a: &Value) -> Result<Output> {
-        let motion = match (a.get("motion").filter(|v| !v.is_null()), opt_str(a, "path")) {
+        let mut motion: crate::motion::Motion = match (a.get("motion").filter(|v| !v.is_null()), opt_str(a, "path")) {
             (Some(m), None) => serde_json::from_value(m.clone()).map_err(|e| anyhow!("motion: {e}"))?,
             (None, Some(p)) => {
                 let ws = self.workspace_dir();
@@ -3318,6 +3318,20 @@ impl Core {
             }
             _ => bail!("give the loads as 'path' of a .json or .csv file, or as 'motion'"),
         };
+        if let Some(p) = a.get("places").filter(|v| !v.is_null()) {
+            let p = p.as_object().ok_or_else(|| anyhow!("places must be an object: a name in the motion, and its faces"))?;
+            for name in p.keys() {
+                let faces = face_list(&a["places"], name, "places")?;
+                let mut used = false;
+                for l in motion.loads.iter_mut().filter(|l| l.faces.iter().any(|f| f == name)) {
+                    used = true;
+                    l.faces = l.faces.iter().flat_map(|f| if f == name { faces.clone() } else { vec![f.clone()] }).collect();
+                }
+                if !used {
+                    bail!("the motion has no load at '{name}' (it has: {})", motion.loads.iter().map(|l| l.faces.join("+")).collect::<Vec<_>>().join(", "));
+                }
+            }
+        }
         let o = crate::motion::Options {
             repeats: opt_num(a, "repeats").unwrap_or(1e6),
             correction: opt_str(a, "correction").unwrap_or("goodman").into(),
@@ -3891,6 +3905,7 @@ pub fn tool_defs() -> Vec<Value> {
         t("motion_fatigue", "Strength and fatigue of a part whose loads change with time, from forces and moments at its faces (for example from a robot simulation). Solves once for each load component and adds the stresses up for every moment: finds the worst moments, counts the stress cycles at each point (rainflow), judges printed layers along and between, and warns when the motion is fast enough to shake the part. Needs a static structural model with its supports. Other loads of the model act all the time. Shows the worst moment; the fatigue fields are for the whole motion.", json!({
             "path": {"type": "string", "description": ".json as in 'motion', or .csv with columns time, \"<face> Fx\" … \"<face> Mz\", gx, gy, gz"},
             "motion": {"type": "object", "description": "{time: [s], loads: [{faces, point (mm, default face centre), force: [[Fx,Fy,Fz] N per time], moment: [[Mx,My,Mz] N·m per time]}], gravity: [[x,y,z] m/s² per time, gravity less the part's own acceleration]}; what acts on the part, in the model's axes"},
+            "places": {"type": "object", "description": "faces for names used in the motion instead of face names, such as {\"hand\": [\"Arm.top\"]}"},
             "repeats": {"type": "number", "description": "how often the motion must repeat (default 1e6)"},
             "correction": {"type": "string", "enum": ["goodman", "gerber", "none"], "description": "for the mean stress (default goodman)"},
             "away_from": {"type": "array", "items": {"type": "string"}, "description": "faces around which the stress is not judged, such as the clamped one"}, "away_mm": {"type": "number", "description": "how far (default two elements)"},
