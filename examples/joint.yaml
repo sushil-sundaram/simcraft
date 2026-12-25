@@ -1,0 +1,20 @@
+# Motor, gears and housing for a robot joint.
+#   simcraft run joint.yaml --out out
+# Millimetres, newton metres, volts.
+id: joint
+title: Elbow joint, 6 N·m for a second, then 2 N·m
+steps:
+  - op: design_joint
+    cycle:
+      - {seconds: 1, torque: 6, speed_rpm: 20}
+      - {seconds: 3, torque: 2, speed_rpm: 60}
+    voltage: 24
+    max_diameter: 80
+    max_length: 80
+    radial_n: 100
+  - {op: joint_housing, offer: 1, element_size_mm: 2.5}
+  - {op: solve}
+checks:
+  - {name: winding, quantity: Hottest winding spot, op: "<=", value: 120}
+  - {name: mass, quantity: Joint mass, op: "<=", value: 0.8}
+  - {name: housing holds, field: safety_factor, stat: min, op: ">=", value: 2}

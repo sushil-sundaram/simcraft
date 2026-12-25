@@ -1291,6 +1291,28 @@ MCP and `simcraft run`: `design_gears`, `bearing_life`; both also take a repeate
 - **Load factor** (1.5) stands for shocks, vibration and uneven contact, which are not calculated.
 - **Plastic gears are approximate** until you test one: heat and wear are not calculated.
 
+### Joint designer
+
+**OPTIMIZE ▸ MACHINE PARTS ▸ Joint** finds the motor, the gears and the size for the work of a robot joint.
+
+1. Enter the **work at the output** as stages that repeat for ever, the voltage, the space, and which gears are allowed.
+2. Choose whether SimCraft **designs** the motor, or enter the datasheet of a **bought** brushless or stepper motor.
+3. **Find joints** compares thousands of combinations and offers the best trade-offs of mass, winding temperature and
+   efficiency. It takes a few minutes, because every designed motor is solved again finely with the whole cycle, and
+   corrected until it keeps the torque, voltage and temperature. One that cannot is not offered.
+4. **Make its housing** builds a solid with rooms for motor, gears and bearing, held at its back, loaded by the output torque
+   and heated by the motor, and starts the shape optimiser on it. **Open its motor** shows the magnetic section.
+
+MCP and `simcraft run`: `design_joint` and `joint_housing` (`examples/joint.yaml`). Several bought motors can be compared at once.
+
+- **Cooling** is estimated from the housing's surface in still air (12 W/m²K). It decides how much a motor can do for long:
+  give `housing_resistance` once you have measured it.
+- **Speeding up** the joint's own mass is not added: put that torque into the stages.
+- **Mass** is that of motor, gears and a plain 2.5 mm housing, without shafts, bearings and screws.
+- **Steppers**: the torque at speed follows from holding torque, resistance, inductance and voltage. At most 70 % of it is used,
+  because a stepper that loses steps does not notice. Resonance is not calculated.
+- **Bearing rating needed** is the dynamic rating C to look for in a catalogue, for the load and life you gave.
+
 ## 11. CPU and GPU compute
 
 **SOLVE ▸ Settings ▸ Compute**:

@@ -28,6 +28,7 @@ pub mod gui;
 pub mod gyroid;
 pub mod help;
 pub mod hyper;
+pub mod joint;
 pub mod lattice;
 pub mod limits;
 pub mod manufacture;

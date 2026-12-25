@@ -49,6 +49,8 @@ pub struct Session {
     pub surrogate: Option<((usize, Vec<crate::study::Parameter>, Vec<String>), Arc<crate::study::SurrogateSet>)>,
     /// Last parameter study / optimization / topology run.
     pub study: Option<crate::study::Study>,
+    /// Last answer of `design_joint`, for its housing.
+    pub joint: Option<Value>,
 }
 
 impl Default for Session {
@@ -79,6 +81,7 @@ impl Default for Session {
             next_model_rev: 1,
             saved_rev: Some(0),
             study: None,
+            joint: None,
             surrogate: None,
         }
     }
@@ -1046,7 +1049,7 @@ const THREE_D_TOOLS: [&str; 5] = ["probe", "compare_build_directions", "plot_pat
 fn tool_may_mutate(tool: &str) -> bool {
     matches!(
         tool,
-        "new_model" | "add_box" | "add_cylinder" | "add_sphere" | "add_plate" | "add_cylinder_shell" | "import_stl" | "import_step" | "import_kicad" | "link_cad" | "unlink_cad"
+        "new_model" | "joint_housing" | "add_box" | "add_cylinder" | "add_sphere" | "add_plate" | "add_cylinder_shell" | "import_stl" | "import_step" | "import_kicad" | "link_cad" | "unlink_cad"
             | "add_enclosure" | "remove_body" | "define_material" | "fit_to_tests" | "set_material"
             | "set_analysis" | "set_motor" | "set_mesh" | "edit_body" | "edit_load" | "transform_body"
             | "remove_load" | "clear_loads" | "apply_design" | "open_outcome" | "open_project"
@@ -1164,6 +1167,26 @@ impl Core {
         }
         if matches!(tool, "make_test_kit" | "record_test" | "fit_to_tests" | "suggest_test") {
             return self.run_job(tool, || self.real_tests(tool, a));
+        }
+        if tool == "design_joint" {
+            return self.run_job(tool, || {
+                let ask: crate::joint::Ask = serde_json::from_value(a.clone()).map_err(|e| anyhow!("design_joint: {e}"))?;
+                let lib = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.materials();
+                let cb = |f: f64, m: &str| self.say(f, m);
+                let out = crate::joint::design(&ask, &lib, fem::Progress::new(&self.cancel, &cb))?;
+                self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).joint = Some(out.clone());
+                Ok(Output::json(out))
+            });
+        }
+        if tool == "joint_housing" {
+            let h: crate::joint::Housing = serde_json::from_value(a.clone()).map_err(|e| anyhow!("joint_housing: {e}"))?;
+            let joint = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).joint.clone().ok_or_else(|| anyhow!("run design_joint first: the housing is built for one of its offers"))?;
+            let (calls, optimise) = crate::joint::housing(&joint, &h)?;
+            for (t, args) in &calls {
+                self.call_inner(t, args)?;
+            }
+            self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).joint = Some(joint);
+            return Ok(Output::json(json!({"built": calls.len(), "optimise": optimise, "next": "solve shows the solid housing; topology_optimize with the arguments in 'optimise' finds the lightest one"})));
         }
         if tool == "plan_simulation" {
             return self.plan_simulation(a);
@@ -3782,6 +3805,20 @@ pub fn tool_defs() -> Vec<Value> {
             "load_factor": {"type": "number", "description": "shocks, dynamics and uneven contact (default 1.5)"}, "friction": {"type": "number", "description": "in the teeth (default 0.07, plastics 0.2)"}, "bore": {"type": "array", "items": {"type": "number"}, "description": "bore diameters, mm"},
             "ratio": {"type": "number", "description": "bought: ratio"}, "rated_torque": {"type": "number", "description": "bought: output torque it stands for its rated life, N·m"}, "peak_torque": {"type": "number", "description": "bought: for a moment"}, "efficiency_pct": {"type": "number"}, "mass_kg": {"type": "number"}, "max_input_rpm": {"type": "number"},
             "rated_life_h": {"type": "number"}, "rated_speed_rpm": {"type": "number", "description": "bought: input speed of the rated life"}, "life_exponent": {"type": "number", "description": "bought: 3 harmonic (default), 10/3 cycloidal"}, "stl_folder": {"type": "string", "description": "also write each gear as STL into this folder"}
+        }), &[]),
+        t("design_joint", "Find motor, gears and size for the work of a robot joint. Searches thousands of motors (or your bought ones), wound for the voltage, behind spur or planetary gears, keeps the best trade-offs of mass, winding temperature and efficiency, and solves each offered motor again finely with the whole cycle. Takes a few minutes. The quantities are those of the lightest offer; joint_housing builds a housing.", json!({
+            "torque": {"type": "number", "description": "at the output, N·m, for ever; or give a cycle"}, "speed_rpm": {"type": "number"},
+            "cycle": {"type": "array", "description": "stages that repeat for ever", "items": {"type": "object", "properties": {"seconds": {"type": "number"}, "torque": {"type": "number"}, "speed_rpm": {"type": "number"}}, "required": ["seconds", "torque", "speed_rpm"]}},
+            "voltage": {"type": "number", "description": "supply, V DC"}, "max_diameter": {"type": "number", "description": "outside of the housing, mm"}, "max_length": {"type": "number", "description": "mm"}, "max_mass_kg": {"type": "number"},
+            "gears": {"type": "array", "items": {"type": "string", "enum": ["none", "spur", "planetary"]}, "description": "allowed types (default all)"}, "gear_material": {"type": "string"}, "gear_safety": {"type": "number", "description": "teeth in bending (default 1.5)"},
+            "design_motor": {"type": "boolean", "description": "let SimCraft design motors (default: when no bought ones are given)"},
+            "motors": {"type": "array", "description": "bought motors by datasheet", "items": {"type": "object", "properties": {"name": {"type": "string"}, "type": {"type": "string", "enum": ["brushless", "stepper"]}, "mass_kg": {"type": "number"}, "diameter": {"type": "number", "description": "or side, mm"}, "length": {"type": "number"}, "rated_current": {"type": "number", "description": "A; stepper: RMS per phase at its holding torque"}, "resistance": {"type": "number", "description": "Ω between two wires; stepper: one phase"}, "torque_constant": {"type": "number", "description": "brushless, N·m/A"}, "max_rpm": {"type": "number"}, "holding_torque": {"type": "number", "description": "stepper, N·m"}, "inductance_mh": {"type": "number", "description": "stepper, one phase"}, "steps_per_turn": {"type": "number", "description": "stepper (default 200)"}, "run_current": {"type": "number", "description": "stepper: what the driver is set to, A RMS"}, "thermal_resistance": {"type": "number", "description": "winding to air, K/W"}, "max_temperature_c": {"type": "number"}}, "required": ["name", "type", "mass_kg", "diameter", "length", "rated_current", "resistance"]}},
+            "max_winding_c": {"type": "number", "description": "default 120"}, "ambient_c": {"type": "number", "description": "default 25"}, "housing_resistance": {"type": "number", "description": "K/W from the housing to the air, when measured"}, "housing_material": {"type": "string"},
+            "offers": {"type": "integer", "description": "1 to 8 (default 3)"}, "quality": {"type": "string", "enum": ["fine", "normal", "coarse"], "description": "of the last solve (default fine)"},
+            "radial_n": {"type": "number", "description": "load on the output bearing"}, "axial_n": {"type": "number"}, "life_h": {"type": "number", "description": "bearing life (default 10000)"}
+        }), &["voltage", "max_diameter", "max_length"]),
+        t("joint_housing", "Build the housing of an offer of design_joint as a new model: a solid with rooms for motor, gears and bearing, held at its back (free to expand), loaded by the output torque and bearing load and heated by the motor. Then run topology_optimize with the arguments it returns.", json!({
+            "offer": {"type": "integer", "description": "number in the list (default 1)"}, "wall_mm": {"type": "number", "description": "room for the optimiser around motor and gears (default 6)"}, "element_size_mm": {"type": "number", "description": "default a third of the wall"}, "material": {"type": "string"}, "safety_factor": {"type": "number", "description": "default 2"}, "max_temperature_c": {"type": "number", "description": "default: 15 °C above what the surface is expected to reach"}
         }), &[]),
         t("bearing_life", "Life of a rolling bearing from the ratings of its catalogue (ISO 281) and its static safety, for one load or a repeated cycle, also for joints that swing.", json!({
             "type": {"type": "string", "enum": ["ball", "roller"], "description": "ball = deep groove"}, "dynamic_rating_kn": {"type": "number", "description": "C"}, "static_rating_kn": {"type": "number", "description": "C0"}, "f0": {"type": "number", "description": "from the catalogue (default 13)"},

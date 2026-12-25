@@ -3,6 +3,7 @@
 mod lattice;
 mod outcomes;
 mod gears;
+mod joint;
 mod real_tests;
 mod browser;
 mod charts;
@@ -253,6 +254,7 @@ pub(super) enum Form {
     Outcomes,
     RealTests,
     Gears,
+    Joint,
     Load(LoadKind),
 }
 
@@ -712,6 +714,7 @@ pub struct SimApp {
     pub(super) opt: OptUi,
     pub(super) real: real_tests::RealTestsUi,
     pub(super) gears: gears::GearsUi,
+    pub(super) joint: joint::JointUi,
     pub(super) path: PathUi,
     pub(super) drawer: DrawerState,
     pub(super) copied: Option<(&'static str, f64)>,
@@ -795,6 +798,7 @@ impl SimApp {
             show_mcp: std::env::var_os("SIMCRAFT_OPEN_CONNECT").is_some(),
             real: Default::default(),
             gears: Default::default(),
+            joint: Default::default(),
             opt: OptUi { max_evals: 12, bayes: true, vf: 0.4, iters: 40, keep_depth: 3.0, lim_stress: (false, 100.0), lim_safety: (true, 2.0), lim_freq: (false, 100.0), lim_buckle: (false, 3.0), lim_temp: (false, 80.0), conv_base_h: 4.0, conv_target_err: 1.0, objective: "mass".into(), ..Default::default() },
             path: PathUi { samples: 50, to: [100.0, 0.0, 0.0], ..Default::default() },
             planner: Planner { open: open_planner, ..Default::default() },
@@ -1292,6 +1296,12 @@ impl eframe::App for SimApp {
                 self.sel_body = None;
                 self.sel_load = None;
                 self.open_gears();
+                self.props_open = true;
+            }
+            if q["form"].as_str() == Some("joint") {
+                self.sel_body = None;
+                self.sel_load = None;
+                self.open_joint();
                 self.props_open = true;
             }
             if q["form"].as_str() == Some("real_tests") {

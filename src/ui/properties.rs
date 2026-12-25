@@ -1473,6 +1473,7 @@ impl SimApp {
             }
             Form::RealTests => self.real_tests_form(ui),
             Form::Gears => self.gears_form(ui),
+            Form::Joint => self.joint_form(ui),
             Form::Enclosure => {
                 ui.heading("Enclosure");
                 card(ui, &p, |ui| {

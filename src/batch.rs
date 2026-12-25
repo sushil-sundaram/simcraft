@@ -44,6 +44,8 @@ const WRITES: [(&str, &str, &str); 6] =
 /// Tools that only make sense with a window or a chat.
 const INTERACTIVE: [&str; 4] = ["screenshot_gui", "plan_simulation", "list_local_models", "cancel"];
 /// Tools that solve something (skipped by `--estimate`).
+/// Tools that need no model and answer with quantities.
+const BY_NUMBERS: [&str; 3] = ["design_gears", "bearing_life", "design_joint"];
 const SOLVES: [&str; 7] = ["explore_outcomes", "solve", "run_parameter_study", "optimize_design", "surrogate_optimize", "topology_optimize", "mesh_convergence"];
 /// Read-only or model-building tools that need no solution; everything else is skipped by `--estimate`.
 const NEEDS_RESULT: [&str; 10] = ["open_outcome", "compare_build_directions", "get_results", "render_image", "probe", "plot_path", "export_vtk", "make_report", "fatigue_life", "fit_surrogate"];
@@ -720,7 +722,9 @@ fn execute(case: &Case, r: &mut Runner, result: &mut Value) -> Result<bool> {
     let materials = by_material(&lock(&r.core));
     let modes: Vec<f64> = solved["modes"].as_array().into_iter().flatten().filter_map(|m| m["frequency_hz"].as_f64()).collect();
     let mut checks: Vec<Value> = if modal { modal_check(&case.raw, &modes)?.into_iter().collect() } else { vec![] };
-    checks.extend(case.checks.iter().map(|c| judge(c, &solved, &post, &materials)));
+    // parts found by numbers can also come before the model
+    let known: Vec<Value> = post.iter().cloned().chain(case.steps.iter().zip(&outs).filter(|(s, _)| BY_NUMBERS.contains(&s.op.as_str())).map(|(_, v)| v.clone())).collect();
+    checks.extend(case.checks.iter().map(|c| judge(c, &solved, &known, &materials)));
     for (i, f) in case.raw.get("render").and_then(|v| v.as_array()).into_iter().flatten().enumerate() {
         let field = f.as_str().ok_or_else(|| anyhow!("render[{i}] must be a field name"))?;
         eprintln!("  render {field}");
@@ -739,7 +743,7 @@ fn execute(case: &Case, r: &mut Runner, result: &mut Value) -> Result<bool> {
         }
         r.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).map(|w| format!("{}: {w}", s.op)));
     }
-    for (s, v) in case.post.iter().zip(&post).filter(|(s, _)| s.op == "design_gears" || s.op == "bearing_life") {
+    for (s, v) in case.post.iter().zip(&post).filter(|(s, _)| BY_NUMBERS.contains(&s.op.as_str())) {
         r.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).map(|w| format!("{}: {w}", s.op)));
     }
     for (i, (_, v)) in case.post.iter().zip(&post).filter(|(s, _)| s.op == "explore_outcomes").enumerate() {

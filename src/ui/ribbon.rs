@@ -609,6 +609,9 @@ impl SimApp {
                     if tool(ui, &p, "⚙", "Gears", None, true) {
                         self.open_gears();
                     }
+                    if tool(ui, &p, "🔩", "Joint", None, true) {
+                        self.open_joint();
+                    }
                 });
                 group(ui, &p, "REALITY", |ui| {
                     if tool(ui, &p, "🔨", "Real tests", Some(p.warn), true) {
