@@ -2078,8 +2078,8 @@ pub fn run(opts: &Options, log: &dyn Fn(&str)) -> Result<Value> {
     }
     let report = json!({
         "simcraft_version": env!("CARGO_PKG_VERSION"),
-        "commit": std::process::Command::new("git").args(["rev-parse", "--short", "HEAD"]).output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()),
-        "date": std::process::Command::new("date").arg("-u").arg("+%Y-%m-%d %H:%M UTC").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()),
+        "commit": crate::batch::COMMIT,
+        "date": crate::report::now_utc(),
         "machine": machine(),
         "mode": if opts.quick { "quick" } else { "full" },
         "seconds": t0.elapsed().as_secs_f64(),
@@ -2091,6 +2091,7 @@ pub fn run(opts: &Options, log: &dyn Fn(&str)) -> Result<Value> {
     std::fs::create_dir_all(&opts.out_dir)?;
     std::fs::write(format!("{}/bench.json", opts.out_dir), serde_json::to_string_pretty(&report)?)?;
     std::fs::write(format!("{}/bench.html", opts.out_dir), html(&report))?;
+    std::fs::write(format!("{}/bench.md", opts.out_dir), markdown(&report))?;
     Ok(report)
 }
 
@@ -2110,6 +2111,56 @@ pub fn template() -> Value {
         }
     }
     Value::Object(o)
+}
+
+// ------------------------------------------------------------------ accuracy page
+
+/// Comparisons that came out badly or need a remark. They stand before the tables, so that nobody has to look for them.
+const KNOWN: &str = "\
+- **Second flat motor, compared with a published 3D solution: missed.** The voltage is 22 % too high and the pull between the discs 18 % too high. The aims were 5 % and 10 %. The paper does not name its steel, and the inner teeth are only 1.6 mm wide. Flat motors leave out the field lost at the inner and outer edges.
+- **First flat motor (built and measured):** the voltage is 8 % too high for the same reason. The 10 % allowed in the table was chosen after seeing this.
+- **2004 Prius motor:** the strength of its magnets was fitted to its measured voltage. With the published strength the voltage is 23 % too high.
+- **Rods shot at a wall:** at 373 m/s the foot comes out 9 % too narrow (15.1 mm, measured 16.6 mm). The table shows the slower test.
+- **Not compared with a real part yet:** print warping, printed parts that are dropped, printed parts judged by layer direction. Test a printed bar before you rely on them (`make_test_kit`).
+";
+
+/// The report as a Markdown page (`docs/ACCURACY.md`).
+pub fn markdown(r: &Value) -> String {
+    let text = |v: &Value| v.as_str().unwrap_or("").replace('|', "\\|");
+    let (pass, fail) = (r["passed"].as_u64().unwrap_or(0), r["failed"].as_u64().unwrap_or(0));
+    let mut s = format!(
+        "# How accurate is SimCraft?\n\nMade by `simcraft bench` with SimCraft {} ({}), {}{}. {pass} of {} values are inside the difference allowed.\n\n\
+        Each value is the one from the finest mesh of the case. \"Allowed\" is a limit that every change of SimCraft has to keep; it is not a promise for your part. \
+        Your own result also depends on the mesh, the material values and how well the loads match reality.\n\n## Known differences\n\n{KNOWN}",
+        text(&r["simcraft_version"]), text(&r["commit"]), text(&r["date"]), if r["mode"] == "quick" { ", quick run" } else { "" }, pass + fail
+    );
+    let cases = r["cases"].as_array().cloned().unwrap_or_default();
+    let mut groups: Vec<&str> = vec![];
+    for g in cases.iter().filter_map(|c| c["group"].as_str()) {
+        if !groups.contains(&g) {
+            groups.push(g);
+        }
+    }
+    for g in groups {
+        s += &format!("\n## {g}\n\n| What | Reference | SimCraft | Difference | Allowed | Source of the reference |\n|---|---|---|---|---|---|\n");
+        for c in cases.iter().filter(|c| c["group"] == g) {
+            for m in c["metrics"].as_array().into_iter().flatten() {
+                let unit = m["unit"].as_str().unwrap_or("");
+                let value = |v: &Value| v.as_f64().map_or("–".into(), |v| format!("{} {unit}", fmt(v)).trim_end().to_string());
+                let absolute = m["absolute"] == true;
+                let amount = |v: f64, digits: usize| if absolute { format!("{} {unit}", fmt(v)).trim_end().to_string() } else { format!("{:.digits$} %", 100.0 * v) };
+                let difference = match m["error"].as_f64() {
+                    None => "**no result**".into(),
+                    Some(e) if m["pass"] == true => amount(e, 1),
+                    Some(e) => format!("**{}, outside**", amount(e, 1)),
+                };
+                let tol = m["tolerance"].as_f64().unwrap_or(0.0);
+                let allowed = amount(tol, if absolute || (100.0 * tol).fract().abs() < 1e-9 { 0 } else { 1 });
+                s += &format!("| {}: {} | {} | {} | {difference} | {allowed} | {} |\n", text(&c["title"]), text(&m["title"]), value(&m["reference"]), value(&m["value"]), text(&c["source"]));
+            }
+        }
+    }
+    s
 }
 
 // ------------------------------------------------------------------ HTML report

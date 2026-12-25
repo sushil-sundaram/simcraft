@@ -401,7 +401,7 @@ pub fn link(model: &Model, req: LinkRequest, cancel: &AtomicBool) -> Result<(Cad
             f
         }
     };
-    if folder.parent().is_none() || std::env::var_os("HOME").is_some_and(|h| full(Path::new(&h)).is_ok_and(|h| h == folder)) {
+    if folder.parent().is_none() || crate::home().is_some_and(|h| full(&h).is_ok_and(|h| h == folder)) {
         bail!("set 'folder' to the folder that holds the script, its parameters and the STEP file; it is copied for each design");
     }
     for p in [Some(&source), params.as_ref()].into_iter().flatten() {

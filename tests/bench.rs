@@ -1,4 +1,4 @@
-//! The benchmark suite itself: well-formed cases, comparison template and report rendering.
+//! The benchmark suite itself: well-formed cases, comparison template, report rendering and the accuracy page.
 use serde_json::json;
 use simcraft::bench;
 
@@ -38,4 +38,33 @@ fn report_renders_with_another_solver() {
     });
     let h = bench::html(&r);
     assert!(h.contains("<svg") && h.contains("PASS") && h.contains("Ansys: 1.002 mm (0.20 % error, 5000 unknowns)"), "{}", &h[..h.len().min(400)]);
+}
+
+/// The accuracy page: every value with its source, failures marked, and what is known to be wrong said first.
+#[test]
+fn accuracy_page_lists_values_and_misses() {
+    let metric = |title: &str, value: Option<f64>, error: Option<f64>, pass: bool| json!({"title": title, "unit": "mm", "reference": 2.0, "tolerance": 0.05, "absolute": false, "value": value, "error": error, "pass": pass});
+    let r = json!({
+        "simcraft_version": "9.9", "commit": "abc", "date": "2026-12-26", "mode": "full", "passed": 1, "failed": 2, "machine": {"cpu": "x", "os": "linux"},
+        "cases": [
+            {"id": "a", "group": "Structural", "title": "Beam | end load", "source": "theory", "metrics": [metric("tip", Some(2.02), Some(0.01), true), metric("root", Some(3.0), Some(0.5), false)]},
+            {"id": "b", "group": "Thermal", "title": "Rod", "source": "test", "metrics": [metric("heat", None, None, false)]},
+        ]
+    });
+    let m = bench::markdown(&r);
+    assert!(m.contains("SimCraft 9.9 (abc)") && m.contains("## Structural") && m.contains("## Thermal"), "{m}");
+    assert!(m.contains("| Beam \\| end load: tip | 2 mm | 2.02 mm | 1.0 % | 5 % |"), "{m}");
+    assert!(m.contains("**50.0 %, outside**") && m.contains("**no result**"), "{m}");
+    assert!(m.contains("1 of 3"), "{m}");
+    let (known, first) = (m.find("## Known differences").unwrap(), m.find("## Structural").unwrap());
+    assert!(known < first && m[known..first].contains("22 %"));
+}
+
+/// The page in the repository is made by `simcraft bench`; it must list every case.
+#[test]
+fn accuracy_page_in_the_repository_is_complete() {
+    let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/ACCURACY.md")).unwrap();
+    for c in bench::cases() {
+        assert!(page.contains(&c.title.replace('|', "\\|")), "docs/ACCURACY.md misses '{}': run simcraft bench and copy bench.md there", c.title);
+    }
 }

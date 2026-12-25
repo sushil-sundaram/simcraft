@@ -2821,7 +2821,7 @@ impl Core {
                         } else {
                             match &s.project_path {
                                 Some(p) => std::path::Path::new(p).parent().map(|d| d.to_path_buf()).unwrap_or_else(std::env::temp_dir),
-                                None => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("SimCraft"),
+                                None => crate::home().unwrap_or_else(|| ".".into()).join("SimCraft"),
                             }
                         };
                         std::fs::create_dir_all(&dir)?;
@@ -3113,7 +3113,7 @@ impl Core {
                             match &project {
                                 Some(p) => std::path::Path::new(p).parent().map(|d| d.to_path_buf()).unwrap_or_else(std::env::temp_dir),
                                 None => {
-                                    let d = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("SimCraft");
+                                    let d = crate::home().unwrap_or_else(|| ".".into()).join("SimCraft");
                                     std::fs::create_dir_all(&d)?;
                                     d
                                 }
@@ -3207,7 +3207,7 @@ impl Core {
             None => match project.as_deref().map(std::path::Path::new) {
                 Some(p) if ws.is_none() => p.with_file_name(format!("{}-outcomes", p.file_stem().map_or("model".into(), |n| n.to_string_lossy()))),
                 _ => {
-                    let base = ws.unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("SimCraft"));
+                    let base = ws.unwrap_or_else(|| crate::home().unwrap_or_else(|| ".".into()).join("SimCraft"));
                     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                     (0..).map(|i| base.join(if i == 0 { format!("outcomes-{stamp}") } else { format!("outcomes-{stamp}-{i}") })).find(|p| !p.exists()).unwrap_or_default()
                 }
@@ -3653,7 +3653,7 @@ impl Core {
         let dir = match opt_str(a, "export_dir") {
             Some(d) => resolve_io_path(d, ws.as_deref(), true, &[])?,
             None => {
-                let base = ws.or_else(|| project.as_deref().and_then(|p| std::path::Path::new(p).parent()).map(|p| p.to_path_buf())).unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("SimCraft"));
+                let base = ws.or_else(|| project.as_deref().and_then(|p| std::path::Path::new(p).parent()).map(|p| p.to_path_buf())).unwrap_or_else(|| crate::home().unwrap_or_else(|| ".".into()).join("SimCraft"));
                 let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 (0..).map(|i| base.join(if i == 0 { format!("design-{stamp}") } else { format!("design-{stamp}-{i}") })).find(|p| !p.exists()).unwrap_or_default()
             }
