@@ -1,0 +1,14 @@
+# How far the corners of a printed bracket lift, and the shape bent the other way.
+#   simcraft run examples/print_warping.yaml --out out
+id: print_warping
+title: Printed bracket off the bed
+assumptions:
+  - PETG turns solid at 80 °C; the bed holds the part until it is cold; elastic, not compared with a print yet.
+steps:
+  - {op: add_box, name: Foot, min: [0, 0, 0], size: [80, 30, 6], material: PETG (printed)}
+  - {op: add_box, name: Wall, min: [0, 0, 6], size: [80, 6, 24], material: PETG (printed)}
+  - {op: set_mesh, element_size_mm: 2}
+  - {op: print_warp}
+solve: false
+checks:
+  - {name: corners stay down, quantity: Corner lift, op: "<=", value: 0.5}

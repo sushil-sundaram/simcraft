@@ -278,7 +278,23 @@ Then either:
 
 Results show the board and part temperatures; the report lists the hottest part. **Broadband EM** draws
 the copper itself (see *Radiated emissions of a board* below). Structural and the other field analyses
-use the laminate's properties (copper is homogenised for heat only).
+use the laminate's properties (copper is homogenised for heat, and for **Bending** below).
+
+#### Bending of the board (bow and twist)
+
+**SOLVE ▸ PCB ▸ Bending** (MCP and `simcraft run`: `board_bending`) shows how the board bends when it cools or heats up.
+Copper and laminate change size by different amounts, so a board with more copper on one side curls.
+- Give the temperature where the board is flat (**Flat at**, about where the laminate softens, 150 °C by default) and the one
+  now: 20 °C in the room, 85 in use, 245 in reflow. One side can be warmer, or the temperatures come from a thermal solution
+  of the same model (**Temperatures from the thermal solution**).
+- The board is a layered plate on its outline. Every cell has the real copper share of every layer, at the height that the
+  board's stack-up gives. A layer with 50 % copper in fine traces counts as half as stiff and half as strong in its pull.
+- **Bow** and **Twist** are in % as in IPC-TM-650 2.4.22 (0.75 % is the usual limit for boards with surface-mount parts),
+  **Out of flat** is the highest less the lowest point.
+- **The laminate's expansion decides most.** Copper has 17·10⁻⁶ 1/K, laminates 12 to 17 along the board: enter your
+  laminate's value with **MATERIAL** (`define_material`, `thermal_expansion`).
+- Not covered: the parts' own stiffness and shrinkage, creep of the laminate and yielding of the copper, screws (the board
+  lies free), sag by its own weight, and stress left from pressing.
 
 #### DC current in a net (IR drop, current density, IPC-2221)
 
@@ -512,10 +528,52 @@ tests) given as an acceleration PSD. Settings: base direction, damping ratio, PS
 stresses; quantities: input Grms, 1σ and 3σ maxima, zero-crossing frequency ν₀. Multiply 1σ by 3 for
 a 99.7 % peak estimate.
 
+**Loads from motion** — strength and fatigue of a part whose loads change with time, such as a robot's link.
+Set up a Static Structural model with its supports, then **SOLVE ▸ OVER TIME ▸ Motion** (MCP and `simcraft run`:
+`motion_fatigue`, `examples/swinging_arm.yaml`). Give a file with the forces [N] and moments [N·m] that act on the part,
+in the model's axes:
+
+```
+time, Arm.top Fx, Arm.top Mz, gx, gy, gz
+0.00, 12.0, 0.3, 0, 0, -9.81
+0.01, 12.4, 0.3, 0, 0, -9.80
+```
+
+`gx, gy, gz` [m/s²] is gravity less the part's own acceleration, which loads the part with its own mass. JSON works too,
+with a point for each load and several faces in one load. A file may use other names than the faces, such as those of the
+robot's links: `places: {hand: [Arm.top]}` then says where they are (case files take face selectors here too).
+- SimCraft solves once for every load component and adds the stresses up for every moment. Other loads of the model act all
+  the time. The worst moment is solved again directly, and **Sum against a direct solve** shows the difference.
+- At every point the stress cycles are counted (rainflow), each with its own mean stress, and added up (Miner). **Fatigue
+  life of the motion** is the number of repeats, **Fatigue lowest load factor** how much all loads could grow for the
+  repeats you need.
+- **Printed bodies** with a build direction are judged along their layers and between them.
+- **Shaking:** the method is right only when the motion is slow against the part's own vibration. SimCraft compares both and
+  warns. Masses that hang on the part lower its frequency: add them with **Point mass**.
+- Leave out faces with sharp corners that are not real, such as a clamped one, with **Not judged around**.
+- Not covered: contacts that open or slide, large deflection, sheet bodies, cycles that harm by plastic strain.
+
+**Print warping** — how a printed plastic part bends when it cools and comes off the bed: **SOLVE ▸ OVER TIME ▸ Print
+warping** (MCP and `simcraft run`: `print_warp`, `examples/print_warping.yaml`). Turn the part as it is printed, or give the
+body a build direction; loads and supports are not needed. Each layer turns solid hot and shrinks onto the colder part below,
+while the bed holds it. Then the part cools to the room and is let go.
+- **Corner lift** is how far the underside bends off a table; the picture shows the part lying on it. **Shrinkage** is
+  measured between the outermost points, **Pull of the bed** is how much the bed must hold down.
+- **The shape bent the other way** (`export_path`) is the part's own surface moved against the warping, so that it warps into
+  shape. Its underside is not flat: print it on a raft or on supports.
+- **Approximate** until you measure one: print the part, measure how far a corner lifts and enter it (`measured_lift_mm`).
+  Use the factor it gives (`scale`) for the same plastic, printer and settings.
+- Use at least 4 elements over the height. Computed layers are thicker than printed ones; SimCraft computes two thicknesses
+  and extends the answer to the printed one (`layer_mm`).
+- Flat undersides are taken to lie on supports. Slopes up to 45° carry themselves.
+- Not covered: a part that comes loose while printing, plastic that creeps or yields on a hot bed (both make the real lift
+  smaller or larger than computed), infill (the part is solid), and the pull of the drawn lines along their direction.
+
 **Fatigue (stress-life)** — post-processing of a solved Static, Harmonic, Response Spectrum or Random
 Vibration result: **RESULTS ▸ FATIGUE ▸ Evaluate** (MCP `fatigue_life`). Uses the Basquin S-N curve
 σa = σf′(2N)ᵇ of each material and its endurance limit; when a material has no fatigue data,
-σf′ ≈ Su + 345 MPa, b ≈ −0.085 and (steels) Se ≈ 0.5 Su are estimated, and a warning says so — enter
+σf′ ≈ Su + 345 MPa, b ≈ −0.085 and (steels) Se ≈ 0.5 Su are estimated (soft materials such as plastics:
+σf′ = Su, a quarter of it left at a million cycles), and a warning says so — enter
 measured values with `define_material` for design work.
 - *Static results*: choose how the solved load repeats — **Fully reversed** (±), **Zero-based** (0 → max)
   or **Ratio R** = σmin/σmax — and the mean-stress correction **Goodman** (default), **Gerber**,
@@ -1322,6 +1380,28 @@ MCP and `simcraft run`: `design_gears`, `bearing_life`; both also take a repeate
   textbook examples. For teeth of the ring only the bending formula of a straight rack is used, which is rougher.
 - **Load factor** (1.5) stands for shocks, vibration and uneven contact, which are not calculated.
 - **Plastic gears are approximate** until you test one: heat and wear are not calculated.
+
+### Joint designer
+
+**OPTIMIZE ▸ MACHINE PARTS ▸ Joint** finds the motor, the gears and the size for the work of a robot joint.
+
+1. Enter the **work at the output** as stages that repeat for ever, the voltage, the space, and which gears are allowed.
+2. Choose whether SimCraft **designs** the motor, or enter the datasheet of a **bought** brushless or stepper motor.
+3. **Find joints** compares thousands of combinations and offers the best trade-offs of mass, winding temperature and
+   efficiency. It takes a few minutes, because every designed motor is solved again finely with the whole cycle, and
+   corrected until it keeps the torque, voltage and temperature. One that cannot is not offered.
+4. **Make its housing** builds a solid with rooms for motor, gears and bearing, held at its back, loaded by the output torque
+   and heated by the motor, and starts the shape optimiser on it. **Open its motor** shows the magnetic section.
+
+MCP and `simcraft run`: `design_joint` and `joint_housing` (`examples/joint.yaml`). Several bought motors can be compared at once.
+
+- **Cooling** is estimated from the housing's surface in still air (12 W/m²K). It decides how much a motor can do for long:
+  give `housing_resistance` once you have measured it.
+- **Speeding up** the joint's own mass is not added: put that torque into the stages.
+- **Mass** is that of motor, gears and a plain 2.5 mm housing, without shafts, bearings and screws.
+- **Steppers**: the torque at speed follows from holding torque, resistance, inductance and voltage. At most 70 % of it is used,
+  because a stepper that loses steps does not notice. Resonance is not calculated.
+- **Bearing rating needed** is the dynamic rating C to look for in a catalogue, for the load and life you gave.
 
 ## 11. CPU and GPU compute
 

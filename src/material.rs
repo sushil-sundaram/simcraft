@@ -278,13 +278,15 @@ pub struct SnCurve {
 
 impl Material {
     /// Basquin S-N curve σa = σf'(2N)^b. Missing data is estimated from the ultimate strength
-    /// (σf' ≈ Su + 345 MPa, b ≈ −0.085; ferrous endurance limit ≈ 0.5 Su ≤ 700 MPa).
+    /// (σf' ≈ Su + 345 MPa, b ≈ −0.085; ferrous endurance limit ≈ 0.5 Su ≤ 700 MPa). That rule comes from metals; soft
+    /// materials (plastics, wood, laminates) get σf' = Su and a quarter of it left at a million cycles.
     pub fn sn_curve(&self) -> SnCurve {
         let ferrous = ["steel", "iron"].iter().any(|k| self.name.to_lowercase().contains(k));
+        let soft = self.youngs_modulus_gpa < 40.0;
         let est = self.fatigue_strength_coefficient_mpa <= 0.0 || self.fatigue_exponent >= 0.0;
         SnCurve {
-            sigma_f: if self.fatigue_strength_coefficient_mpa > 0.0 { self.fatigue_strength_coefficient_mpa } else { self.ultimate_strength_mpa + 345.0 },
-            b: if self.fatigue_exponent < 0.0 { self.fatigue_exponent } else { -0.085 },
+            sigma_f: if self.fatigue_strength_coefficient_mpa > 0.0 { self.fatigue_strength_coefficient_mpa } else { self.ultimate_strength_mpa + if soft { 0.0 } else { 345.0 } },
+            b: if self.fatigue_exponent < 0.0 { self.fatigue_exponent } else if soft { -0.0955 } else { -0.085 },
             endurance: if self.endurance_limit_mpa > 0.0 {
                 self.endurance_limit_mpa
             } else if ferrous {

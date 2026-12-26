@@ -49,6 +49,8 @@ pub struct Session {
     pub surrogate: Option<((usize, Vec<crate::study::Parameter>, Vec<String>), Arc<crate::study::SurrogateSet>)>,
     /// Last parameter study / optimization / topology run.
     pub study: Option<crate::study::Study>,
+    /// Last answer of `design_joint`, for its housing.
+    pub joint: Option<Value>,
 }
 
 impl Default for Session {
@@ -79,6 +81,7 @@ impl Default for Session {
             next_model_rev: 1,
             saved_rev: Some(0),
             study: None,
+            joint: None,
             surrogate: None,
         }
     }
@@ -1044,12 +1047,12 @@ fn field_arg(a: &Value) -> Result<Option<Field>> {
 }
 
 /// Tools that read the 3D mesh and its results.
-const THREE_D_TOOLS: [&str; 5] = ["probe", "compare_build_directions", "plot_path", "export_vtk", "fatigue_life"];
+const THREE_D_TOOLS: [&str; 8] = ["board_bending", "print_warp", "motion_fatigue", "probe", "compare_build_directions", "plot_path", "export_vtk", "fatigue_life"];
 
 fn tool_may_mutate(tool: &str) -> bool {
     matches!(
         tool,
-        "new_model" | "add_box" | "add_cylinder" | "add_sphere" | "add_plate" | "add_cylinder_shell" | "import_stl" | "import_step" | "import_kicad" | "link_cad" | "unlink_cad"
+        "new_model" | "joint_housing" | "add_box" | "add_cylinder" | "add_sphere" | "add_plate" | "add_cylinder_shell" | "import_stl" | "import_step" | "import_kicad" | "link_cad" | "unlink_cad"
             | "add_enclosure" | "remove_body" | "define_material" | "fit_to_tests" | "set_material"
             | "set_analysis" | "set_motor" | "set_mesh" | "edit_body" | "edit_load" | "transform_body"
             | "remove_load" | "clear_loads" | "apply_design" | "open_outcome" | "open_project"
@@ -1167,6 +1170,35 @@ impl Core {
         }
         if matches!(tool, "make_test_kit" | "record_test" | "fit_to_tests" | "suggest_test") {
             return self.run_job(tool, || self.real_tests(tool, a));
+        }
+        if tool == "board_bending" {
+            return self.run_job(tool, || self.board_bending(a));
+        }
+        if tool == "print_warp" {
+            return self.run_job(tool, || self.print_warp(a));
+        }
+        if tool == "motion_fatigue" {
+            return self.run_job(tool, || self.motion_fatigue(a));
+        }
+        if tool == "design_joint" {
+            return self.run_job(tool, || {
+                let ask: crate::joint::Ask = serde_json::from_value(a.clone()).map_err(|e| anyhow!("design_joint: {e}"))?;
+                let lib = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.materials();
+                let cb = |f: f64, m: &str| self.say(f, m);
+                let out = crate::joint::design(&ask, &lib, fem::Progress::new(&self.cancel, &cb))?;
+                self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).joint = Some(out.clone());
+                Ok(Output::json(out))
+            });
+        }
+        if tool == "joint_housing" {
+            let h: crate::joint::Housing = serde_json::from_value(a.clone()).map_err(|e| anyhow!("joint_housing: {e}"))?;
+            let joint = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).joint.clone().ok_or_else(|| anyhow!("run design_joint first: the housing is built for one of its offers"))?;
+            let (calls, optimise) = crate::joint::housing(&joint, &h)?;
+            for (t, args) in &calls {
+                self.call_inner(t, args)?;
+            }
+            self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).joint = Some(joint);
+            return Ok(Output::json(json!({"built": calls.len(), "optimise": optimise, "next": "solve shows the solid housing; topology_optimize with the arguments in 'optimise' finds the lightest one"})));
         }
         if tool == "plan_simulation" {
             return self.plan_simulation(a);
@@ -3284,6 +3316,181 @@ impl Core {
         self.changed();
     }
 
+    /// Stress and fatigue under loads that change with time.
+    fn motion_fatigue(&self, a: &Value) -> Result<Output> {
+        let mut motion: crate::motion::Motion = match (a.get("motion").filter(|v| !v.is_null()), opt_str(a, "path")) {
+            (Some(m), None) => serde_json::from_value(m.clone()).map_err(|e| anyhow!("motion: {e}"))?,
+            (None, Some(p)) => {
+                let ws = self.workspace_dir();
+                let file = resolve_io_path(p, ws.as_deref(), false, &["json", "csv"])?;
+                crate::motion::Motion::read(&std::fs::read_to_string(&file).map_err(|e| anyhow!("cannot read {}: {e}", file.display()))?)?
+            }
+            _ => bail!("give the loads as 'path' of a .json or .csv file, or as 'motion'"),
+        };
+        if let Some(p) = a.get("places").filter(|v| !v.is_null()) {
+            let p = p.as_object().ok_or_else(|| anyhow!("places must be an object: a name in the motion, and its faces"))?;
+            for name in p.keys() {
+                let faces = face_list(&a["places"], name, "places")?;
+                let mut used = false;
+                for l in motion.loads.iter_mut().filter(|l| l.faces.iter().any(|f| f == name)) {
+                    used = true;
+                    l.faces = l.faces.iter().flat_map(|f| if f == name { faces.clone() } else { vec![f.clone()] }).collect();
+                }
+                if !used {
+                    bail!("the motion has no load at '{name}' (it has: {})", motion.loads.iter().map(|l| l.faces.join("+")).collect::<Vec<_>>().join(", "));
+                }
+            }
+        }
+        let o = crate::motion::Options {
+            repeats: opt_num(a, "repeats").unwrap_or(1e6),
+            correction: opt_str(a, "correction").unwrap_or("goodman").into(),
+            away_from: face_list(a, "away_from", "motion_fatigue")?,
+            away_mm: opt_num(a, "away_mm"),
+            check_speed: a.get("check_speed").and_then(|v| v.as_bool()).unwrap_or(true),
+        };
+        let cb = |f: f64, m: &str| self.say(f, m);
+        let (model, mesh, rev) = self.prepare_mesh(false, &cb)?;
+        let res = crate::motion::run(&model, &mesh, &motion, &o, fem::Progress::new(&self.cancel, &cb))?;
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.geom_rev != rev {
+            bail!("geometry changed during the solve; try again");
+        }
+        let summary = res.summary(&mesh);
+        s.display.field = Field::FatigueSafety;
+        s.display.show_results = true;
+        s.results = Some(Arc::new(res));
+        s.results_stale = false;
+        s.revision += 1;
+        s.log("Motion evaluated: showing how much all loads could grow".to_string());
+        Ok(Output::json(summary))
+    }
+
+    fn board_bending(&self, a: &Value) -> Result<Output> {
+        use crate::kicad::bend;
+        let start = std::time::Instant::now();
+        let get = |k: &str, d: f64| Ok::<_, anyhow::Error>(number(a, k, "board_bending")?.unwrap_or(d));
+        let (from, to, side) = (get("from_c", 150.0)?, get("to_c", 20.0)?, get("top_minus_bottom_c", 0.0)?);
+        let solution = match opt_str(a, "temperatures").unwrap_or("even") {
+            "even" => false,
+            "solution" => true,
+            t => bail!("temperatures must be 'even' or 'solution', got '{t}'"),
+        };
+        let cb = |f: f64, m: &str| self.say(f, m);
+        let before = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.results.clone().filter(|r| !s.results_stale && r.temp.is_some()).zip(s.mesh.clone())
+        };
+        if solution && before.is_none() {
+            bail!("there is no thermal solution of this model: solve a steady thermal analysis first, or give from_c and to_c");
+        }
+        let (model, mesh, rev) = self.prepare_mesh(false, &cb)?;
+        let (body, data, offset, others) = {
+            let name = opt_str(a, "body");
+            let found = model.bodies.iter().find_map(|b| match &b.shape {
+                Shape::Pcb { data: Some(d), offset, .. } if name.is_none_or(|n| n.eq_ignore_ascii_case(&b.name)) => Some((b, d.clone(), *offset)),
+                _ => None,
+            });
+            let Some((b, d, o)) = found else { bail!("no circuit board in the model: bring one in with import_kicad") };
+            (b.clone(), d, o, model.bodies.iter().filter(|x| x.role.is_solid() && x.name != b.name).count())
+        };
+        let (laminate, copper) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.resolve_material(&body.material)?, s.resolve_material("Copper C101")?)
+        };
+        let cu = bend::Copper { youngs_gpa: copper.youngs_modulus_gpa, poisson: copper.poisson_ratio, expansion: copper.thermal_expansion };
+        let temps = |x: f64, y: f64| -> [f64; 2] {
+            match &before {
+                Some((r, m)) if solution => {
+                    // two heights inside the board, carried on to its faces
+                    let t = data.thickness;
+                    let at = [0.25, 0.75].map(|k| [x + offset[0], y + offset[1], offset[2] + k * t]);
+                    let field = r.temp.as_deref().unwrap_or(&[]);
+                    let v = m.sample_path(field, &at);
+                    let near = |i: usize| v[i].unwrap_or_else(|| field[m.nearest_node(at[i])]);
+                    let (p, q) = (near(0), near(1));
+                    [p - 0.5 * (q - p) - from, q + 0.5 * (q - p) - from]
+                }
+                _ => [to - from - side / 2.0, to - from + side / 2.0],
+            }
+        };
+        let b = bend::bend(&data, &laminate, &cu, number(a, "cell_mm", "board_bending")?, &temps, fem::Progress::new(&self.cancel, &cb))?;
+        let mut res = crate::results::Results::new(model.analysis.kind);
+        res.disp = Some(bend::on_mesh(&b, &data, offset, &mesh.nodes));
+        for (name, value, unit) in [("Out of flat", b.flat_mm, "mm"), ("Bow along x", b.bow[0], "%"), ("Bow along y", b.bow[1], "%"), ("Twist", b.twist, "%"), ("Bow and twist", b.bow[0].max(b.bow[1]).max(b.twist), "%")] {
+            res.quantities.push(crate::results::Quantity { name: name.into(), value, unit: unit.into() });
+        }
+        res.info.solver = "layered plate, direct (CPU)".into();
+        res.info.dofs = b.unknowns;
+        let metal: f64 = data.layers.iter().zip(&data.copper_fraction).map(|(l, f)| l.1 * f).sum();
+        res.info.mass_kg = b.area * 1e-9 * (metal * copper.density + (data.thickness - metal) * laminate.density);
+        (res.info.elements, res.info.element_size_mm, res.info.seconds) = (b.cells, b.cell_mm(), start.elapsed().as_secs_f64());
+        res.note = if solution { format!("with the solved temperatures, flat at {from} °C") } else { format!("at {to} °C, flat at {from} °C") };
+        res.warnings.push(format!("The board is taken to be flat and free of stress at {from} °C (from_c), about where the laminate softens. Its expansion decides most: {} has {:.1e} 1/K, so enter your laminate's own value.", laminate.name, laminate.thermal_expansion));
+        if others > 0 {
+            res.warnings.push("The parts ride along: their stiffness and shrinkage are left out.".into());
+        }
+        if b.left_out > 0 {
+            res.warnings.push(format!("{} cells hang on by less than a cell's edge and are left out: use a smaller cell_mm.", b.left_out));
+        }
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.geom_rev != rev {
+            bail!("geometry changed during the solve; try again");
+        }
+        let summary = res.summary(&mesh);
+        s.display.field = Field::DeformationZ;
+        s.display.show_results = true;
+        s.results = Some(Arc::new(res));
+        s.results_stale = false;
+        s.revision += 1;
+        s.log("Board bending computed".to_string());
+        Ok(Output::json(summary))
+    }
+
+    fn print_warp(&self, a: &Value) -> Result<Output> {
+        let d = crate::warp::Options::default();
+        let held = match opt_str(a, "bed").unwrap_or("held") {
+            "held" => true,
+            "free" => false,
+            b => bail!("bed must be 'held' or 'free', got '{b}'"),
+        };
+        let o = crate::warp::Options {
+            solid_c: number(a, "solid_c", "print_warp")?,
+            bed_c: number(a, "bed_c", "print_warp")?,
+            chamber_c: number(a, "chamber_c", "print_warp")?.unwrap_or(d.chamber_c),
+            room_c: number(a, "room_c", "print_warp")?.unwrap_or(d.room_c),
+            held,
+            scale: number(a, "scale", "print_warp")?.unwrap_or(d.scale),
+            measured_lift_mm: number(a, "measured_lift_mm", "print_warp")?,
+            layer_mm: number(a, "layer_mm", "print_warp")?.unwrap_or(d.layer_mm),
+            steps: number(a, "max_layers", "print_warp")?.map_or(d.steps, |n| n.max(1.0) as usize),
+        };
+        let ws = self.workspace_dir();
+        let file = opt_str(a, "export_path").map(|p| resolve_io_path(p, ws.as_deref(), true, &["stl"])).transpose()?;
+        let cb = |f: f64, m: &str| self.say(f, m);
+        let (model, mesh, rev) = self.prepare_mesh(false, &cb)?;
+        let mut res = crate::warp::run(&model, &mesh, &o, fem::Progress::new(&self.cancel, &cb))?;
+        if let Some(f) = &file {
+            let path = f.to_string_lossy().to_string();
+            crate::warp::write_stl(&crate::warp::bent_back(&model, &mesh, res.disp.as_deref().unwrap_or(&[])), &path)?;
+            if let Some(w) = res.data.get_mut("warp") {
+                w["stl"] = json!(path);
+            }
+            res.warnings.push("The underside of the bent-back shape is not flat: print it on a raft or on supports.".into());
+        }
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.geom_rev != rev {
+            bail!("geometry changed during the solve; try again");
+        }
+        let summary = res.summary(&mesh);
+        s.display.field = Field::TotalDeformation;
+        s.display.show_results = true;
+        s.results = Some(Arc::new(res));
+        s.results_stale = false;
+        s.revision += 1;
+        s.log("Print warping computed: showing the part off the bed".to_string());
+        Ok(Output::json(summary))
+    }
+
     /// Measurements of real parts: the kit, the list of tests, the fit and what to test next.
     fn real_tests(&self, tool: &str, a: &Value) -> Result<Output> {
         let ws = self.workspace_dir();
@@ -3786,6 +3993,20 @@ pub fn tool_defs() -> Vec<Value> {
             "ratio": {"type": "number", "description": "bought: ratio"}, "rated_torque": {"type": "number", "description": "bought: output torque it stands for its rated life, N·m"}, "peak_torque": {"type": "number", "description": "bought: for a moment"}, "efficiency_pct": {"type": "number"}, "mass_kg": {"type": "number"}, "max_input_rpm": {"type": "number"},
             "rated_life_h": {"type": "number"}, "rated_speed_rpm": {"type": "number", "description": "bought: input speed of the rated life"}, "life_exponent": {"type": "number", "description": "bought: 3 harmonic (default), 10/3 cycloidal"}, "stl_folder": {"type": "string", "description": "also write each gear as STL into this folder"}
         }), &[]),
+        t("design_joint", "Find motor, gears and size for the work of a robot joint. Searches thousands of motors (or your bought ones), wound for the voltage, behind spur or planetary gears, keeps the best trade-offs of mass, winding temperature and efficiency, and solves each offered motor again finely with the whole cycle. Takes a few minutes. The quantities are those of the lightest offer; joint_housing builds a housing.", json!({
+            "torque": {"type": "number", "description": "at the output, N·m, for ever; or give a cycle"}, "speed_rpm": {"type": "number"},
+            "cycle": {"type": "array", "description": "stages that repeat for ever", "items": {"type": "object", "properties": {"seconds": {"type": "number"}, "torque": {"type": "number"}, "speed_rpm": {"type": "number"}}, "required": ["seconds", "torque", "speed_rpm"]}},
+            "voltage": {"type": "number", "description": "supply, V DC"}, "max_diameter": {"type": "number", "description": "outside of the housing, mm"}, "max_length": {"type": "number", "description": "mm"}, "max_mass_kg": {"type": "number"},
+            "gears": {"type": "array", "items": {"type": "string", "enum": ["none", "spur", "planetary"]}, "description": "allowed types (default all)"}, "gear_material": {"type": "string"}, "gear_safety": {"type": "number", "description": "teeth in bending (default 1.5)"},
+            "design_motor": {"type": "boolean", "description": "let SimCraft design motors (default: when no bought ones are given)"},
+            "motors": {"type": "array", "description": "bought motors by datasheet", "items": {"type": "object", "properties": {"name": {"type": "string"}, "type": {"type": "string", "enum": ["brushless", "stepper"]}, "mass_kg": {"type": "number"}, "diameter": {"type": "number", "description": "or side, mm"}, "length": {"type": "number"}, "rated_current": {"type": "number", "description": "A; stepper: RMS per phase at its holding torque"}, "resistance": {"type": "number", "description": "Ω between two wires; stepper: one phase"}, "torque_constant": {"type": "number", "description": "brushless, N·m/A"}, "max_rpm": {"type": "number"}, "holding_torque": {"type": "number", "description": "stepper, N·m"}, "inductance_mh": {"type": "number", "description": "stepper, one phase"}, "steps_per_turn": {"type": "number", "description": "stepper (default 200)"}, "run_current": {"type": "number", "description": "stepper: what the driver is set to, A RMS"}, "thermal_resistance": {"type": "number", "description": "winding to air, K/W"}, "max_temperature_c": {"type": "number"}}, "required": ["name", "type", "mass_kg", "diameter", "length", "rated_current", "resistance"]}},
+            "max_winding_c": {"type": "number", "description": "default 120"}, "ambient_c": {"type": "number", "description": "default 25"}, "housing_resistance": {"type": "number", "description": "K/W from the housing to the air, when measured"}, "housing_material": {"type": "string"},
+            "offers": {"type": "integer", "description": "1 to 8 (default 3)"}, "quality": {"type": "string", "enum": ["fine", "normal", "coarse"], "description": "of the last solve (default fine)"},
+            "radial_n": {"type": "number", "description": "load on the output bearing"}, "axial_n": {"type": "number"}, "life_h": {"type": "number", "description": "bearing life (default 10000)"}
+        }), &["voltage", "max_diameter", "max_length"]),
+        t("joint_housing", "Build the housing of an offer of design_joint as a new model: a solid with rooms for motor, gears and bearing, held at its back (free to expand), loaded by the output torque and bearing load and heated by the motor. Then run topology_optimize with the arguments it returns.", json!({
+            "offer": {"type": "integer", "description": "number in the list (default 1)"}, "wall_mm": {"type": "number", "description": "room for the optimiser around motor and gears (default 6)"}, "element_size_mm": {"type": "number", "description": "default a third of the wall"}, "material": {"type": "string"}, "safety_factor": {"type": "number", "description": "default 2"}, "max_temperature_c": {"type": "number", "description": "default: 15 °C above what the surface is expected to reach"}
+        }), &[]),
         t("bearing_life", "Life of a rolling bearing from the ratings of its catalogue (ISO 281) and its static safety, for one load or a repeated cycle, also for joints that swing.", json!({
             "type": {"type": "string", "enum": ["ball", "roller"], "description": "ball = deep groove"}, "dynamic_rating_kn": {"type": "number", "description": "C"}, "static_rating_kn": {"type": "number", "description": "C0"}, "f0": {"type": "number", "description": "from the catalogue (default 13)"},
             "radial_n": {"type": "number"}, "axial_n": {"type": "number"}, "speed_rpm": {"type": "number", "description": "with swing_deg: swings to and fro per minute"}, "swing_deg": {"type": "number", "description": "whole angle of a joint that swings"},
@@ -3816,6 +4037,29 @@ pub fn tool_defs() -> Vec<Value> {
         t("predict_surrogate", "Instant what-if: estimate every study response at new parameter values from the surrogate (with ±2σ uncertainty), without solving. Labelled 'not verified'; confirm with apply_design {values} + solve.", json!({"values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "{parameter target: value}; missing parameters use the middle of their range"}}), &["values"]),
         t("optimize_design", "Find parameter values that minimise or maximise a response subject to constraints, e.g. minimise mass with min:safety_factor >= 2. Latin-hypercube exploration + bounded Nelder-Mead. Use apply_design to adopt the result.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}, "round_to": {"type": "number", "description": "only use multiples of this, e.g. 0.5 (mm) or 1 for a count"}}, "required": ["target", "min", "max"]}}, "objective": {"type": "object", "properties": {"response": {"type": "string"}, "goal": {"type": "string", "enum": ["minimize", "maximize"]}}, "required": ["response"]}, "constraints": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}}, "max_evaluations": {"type": "integer", "description": "default 30"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "objective"]),
         t("topology_optimize", "SIMP topology optimization of the current Static Structural, Thermal Stress or Steady Thermal setup. Without limits: the stiffest material layout (Steady Thermal: the best heat path) at the given volume fraction. With limits: the lightest shape that meets them. Elements under loads/supports and bodies that make heat stay solid. Loads can be split into cases (the loads' 'case'): the shape must work in each. The finished shape is solved again on its own mesh and every limit is judged on that ('limits' in the answer, with 'met'). The design space comes from the bodies' roles: design (may be removed), keep (always solid), keep_out (always empty, with clearance_mm), start (where the first material goes). Reports mass, connected pieces and whether each region was respected. Shows the density field and exports the shape as an STL, and with 'step' as a STEP solid.", json!({"volume_fraction": {"type": "number", "description": "fraction to keep of the material that may be removed; keep regions come on top (default 0.4). Not together with limits"}, "iterations": {"type": "integer", "description": "default 40, with limits or manufacturing 80 (with limits plus up to 60 to correct the shape after checking it)"}, "load_cases": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "weight": {"type": "number", "description": "importance when looking for the stiffest shape (default 1)"}, "temperature_c": {"type": "number", "description": "uniform part temperature in this case (Static Structural)"}}, "required": ["name"]}, "description": "Weights and temperatures of load cases; only needed to change a default"}, "limits": {"type": "object", "properties": {"stress_mpa": {"type": "number", "description": "highest von Mises stress"}, "safety_factor": {"type": "number", "description": "instead of stress_mpa: yield strength / stress, per material"}, "stress_away_from": {"type": "array", "items": {"type": "string"}, "description": "faces near which stress is not judged (corners of a fixed support, where stress grows without end as elements shrink)"}, "stress_away_mm": {"type": "number", "description": "how near (default 2 elements)"}, "displacement": {"type": "array", "items": {"type": "object", "properties": {"faces": {"type": "array", "items": {"type": "string"}}, "max_mm": {"type": "number"}, "direction": {"description": "x, y, z or a vector: only movement along it (default: total movement)"}}, "required": ["faces", "max_mm"]}, "description": "largest movement of faces; the elements at these faces stay"}, "frequency_hz": {"type": "number", "description": "lowest allowed first natural frequency"}, "buckling_factor": {"type": "number", "description": "how many times each case's loads the part must take before it buckles, e.g. 3 (Static Structural, Thermal Stress). Matters for thin parts under compression; adds about as much time as a second solve per step"}, "temperature_c": {"type": "number", "description": "highest temperature (Steady Thermal, Thermal Stress)"}}, "description": "Every limit holds in every load case. Finds the lightest shape that meets them"}, "filter_radius_mm": {"type": "number", "description": "default 1.6 × element size (with a lattice at least half a cell)"}, "lattice": {"type": "object", "properties": {"cell_mm": {"type": "number", "description": "size of one gyroid cell (default 8)"}, "skin_mm": {"type": "number", "description": "thickness of the solid skin (default 1.2)"}, "min_wall_mm": {"type": "number", "description": "thinnest lattice wall the printer makes; sets the lowest density (default 0.8)"}, "max_density": {"type": "number", "description": "densest lattice, up to 0.8 (default 0.6)"}, "graded": {"type": "boolean", "description": "denser where the load is high (default true); false: the same everywhere"}, "openings": {"type": "object", "properties": {"faces": {"type": "array", "items": {"type": "string"}}, "diameter_mm": {"type": "number", "description": "default 5"}}, "required": ["faces"], "description": "one hole is drilled into each of these faces to let powder out"}}, "description": "Instead of removing material from the outside: the outer shape stays, with a solid skin and a gyroid lattice inside, for printing (process fdm, sls or none; no step). Give {} for the defaults. volume_fraction is then the share of the whole solid part's weight (default: the middle of what is possible). The part must be thick, at least two cells between the skins. Stress is judged at its peak in the walls. Writes one closed STL and beside it a .section.png picture of a cut"}, "export_path": {"type": "string"}, "step": {"type": "boolean", "description": "also write the shape as a CAD solid for FreeCAD and others: a .step file next to the STL. Original flat faces and whole holes stay exact, extruded and sheet shapes get outlines of lines and arcs. The file is read back and solved again ('STEP: …' in the answer)"}, "manufacturing": {"type": "object", "properties": {"process": {"type": "string", "enum": ["fdm", "sls", "milling", "extrusion", "sheet"], "description": "fdm: printed layer by layer, nothing overhangs too far. sls: powder bed, no enclosed cavities. milling: a tool reaches all empty space. extrusion: one profile along an axis. sheet: one flat cut sheet (no bends)"}, "min_member_mm": {"type": "number", "description": "thinnest wall or strut (needs elements of half this size)"}, "max_member_mm": {"type": "number", "description": "thickest wall or strut, not counting keep regions"}, "direction": {"type": "string", "description": "fdm: from the bed upwards, \"+z\" (default), \"-z\", \"+x\", …"}, "max_overhang_deg": {"type": "number", "description": "fdm: largest overhang from the vertical (default 45; held to 27, 35, 45, 55 or 63)"}, "directions": {"type": "array", "items": {"type": "string"}, "description": "milling: the sides the tool comes from, e.g. [\"+z\", \"-z\"]"}, "tool_diameter_mm": {"type": "number", "description": "milling: smallest tool, so no pocket or inner corner is tighter (default: one element)"}, "axis": {"type": "string", "enum": ["x", "y", "z"], "description": "extrusion: along the profile; sheet: across its thickness"}, "thickness_mm": {"type": "number", "description": "sheet: a whole number of elements"}, "at_mm": {"type": "number", "description": "sheet: position of its lower face (default: where the loads are)"}}, "description": "How the part will be made. The optimiser only looks for shapes that can be made this way, and the finished shape is measured against each rule (in 'limits', with 'met')"}, "keep_faces": {"type": "array", "items": {"type": "string"}, "description": "Faces with a solid layer behind them (bearing seats, mating faces)"}, "keep_depth_mm": {"type": "number", "description": "Thickness of that layer (default 2 elements)"}, "mirror": {"type": "array", "items": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number"}}, "required": ["axis", "at"]}, "description": "Mirror planes, at most one per axis, e.g. [{\"axis\": \"y\", \"at\": 30}]"}, "repeat": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "center": v3s("A point on the axis, mm"), "count": {"type": "integer"}}, "required": ["axis", "center", "count"], "description": "Equal copies around an axis (not together with mirror). Exact for 2 and 4 when the elements line up, otherwise to within an element."}}), &[]),
+        t("board_bending", "How a circuit board bends from uneven copper when its temperature changes. A layered plate on the imported board's outline: every cell has the real copper coverage of each layer at its real height. Gives bow and twist in % (IPC-TM-650 2.4.22; 0.75 % is the usual limit for boards with surface-mount parts) and how far the board is out of flat. The board lies free; parts ride along.", json!({
+            "from_c": {"type": "number", "description": "°C where the board is flat and free of stress (default 150, about the laminate's glass transition)"}, "to_c": {"type": "number", "description": "°C of the board now, e.g. 20 (default), 85 in use or 245 in reflow"},
+            "top_minus_bottom_c": {"type": "number", "description": "how much warmer the top is than the bottom (default 0)"},
+            "temperatures": {"type": "string", "enum": ["even", "solution"], "description": "even (default): to_c everywhere; solution: from the thermal solution on show"},
+            "cell_mm": {"type": "number", "description": "cell size of the plate (default: about 5000 cells)"}, "body": {"type": "string", "description": "the board, if there are several"}
+        }), &[]),
+        t("print_warp", "How a printed plastic part warps. Builds the mesh up layer by layer along the body's build_direction (default +z): each layer turns solid hot and shrinks onto the colder part below while the bed holds it; then the part cools and is let go. Gives the corner lift, the shrinkage and the pull of the bed, and can write the shape bent the other way as STL. Elastic and approximate until a measured lift is given. Loads and supports of the model are not used.", json!({
+            "solid_c": {"type": "number", "description": "°C where the plastic turns solid (default by the material's name: PLA 60, PETG 80, ASA 100, ABS 105, PC 145, nylon 150)"},
+            "bed_c": {"type": "number", "description": "bed °C (default by the material's name)"}, "chamber_c": {"type": "number", "description": "air around the part while printing, °C (default 25)"}, "room_c": {"type": "number", "description": "°C after cooling (default 20)"},
+            "bed": {"type": "string", "enum": ["held", "free"], "description": "held (default): the part sticks to the bed until it is cold; free: nothing holds it"},
+            "scale": {"type": "number", "description": "factor on the shrinkage from a measured part (default 1)"}, "measured_lift_mm": {"type": "number", "description": "measured corner lift of this part: answers with the factor to use as scale"},
+            "layer_mm": {"type": "number", "description": "thickness of the printed layers (default 0.2); computed layers are thicker and the answer is extended to this"},
+            "export_path": {"type": "string", "description": ".stl for the shape bent the other way"}, "max_layers": {"type": "number", "description": "most layers to compute (default 60)"}
+        }), &[]),
+        t("motion_fatigue", "Strength and fatigue of a part whose loads change with time, from forces and moments at its faces (for example from a robot simulation). Solves once for each load component and adds the stresses up for every moment: finds the worst moments, counts the stress cycles at each point (rainflow), judges printed layers along and between, and warns when the motion is fast enough to shake the part. Needs a static structural model with its supports. Other loads of the model act all the time. Shows the worst moment; the fatigue fields are for the whole motion.", json!({
+            "path": {"type": "string", "description": ".json as in 'motion', or .csv with columns time, \"<face> Fx\" … \"<face> Mz\", gx, gy, gz"},
+            "motion": {"type": "object", "description": "{time: [s], loads: [{faces, point (mm, default face centre), force: [[Fx,Fy,Fz] N per time], moment: [[Mx,My,Mz] N·m per time]}], gravity: [[x,y,z] m/s² per time, gravity less the part's own acceleration]}; what acts on the part, in the model's axes"},
+            "places": {"type": "object", "description": "faces for names used in the motion instead of face names, such as {\"hand\": [\"Arm.top\"]}"},
+            "repeats": {"type": "number", "description": "how often the motion must repeat (default 1e6)"},
+            "correction": {"type": "string", "enum": ["goodman", "gerber", "none"], "description": "for the mean stress (default goodman)"},
+            "away_from": {"type": "array", "items": {"type": "string"}, "description": "faces around which the stress is not judged, such as the clamped one"}, "away_mm": {"type": "number", "description": "how far (default two elements)"},
+            "check_speed": {"type": "boolean", "description": "compare with the part's natural frequency (default true)"}
+        }), &[]),
         t("fatigue_life", "Stress-life (S-N) fatigue of the current stress result: adds Fatigue Life [cycles], Fatigue Damage and Fatigue Safety Factor fields. Static results: the solved load is cycled (fully_reversed, zero_based or stress ratio R) with a mean-stress correction. Harmonic / response spectrum results are amplitudes (fully reversed). Random vibration uses Steinberg's 3-band method over exposure_time_s. S-N data comes from the material (σf', b, endurance limit) or is estimated from the ultimate strength.", json!({"loading": {"type": "string", "enum": ["fully_reversed", "zero_based", "ratio"]}, "ratio": {"type": "number", "description": "stress ratio σmin/σmax for loading=ratio (e.g. 0.1)"}, "correction": {"type": "string", "enum": ["goodman", "gerber", "soderberg", "none"], "description": "mean-stress correction (default goodman)"}, "scale": {"type": "number", "description": "multiplier on the solved stresses (default 1)"}, "design_life": {"type": "number", "description": "required cycles for the safety factor (default 1e6)"}, "exposure_time_s": {"type": "number", "description": "random vibration exposure time in seconds (default 3600)"}}), &[]),
         t("make_report", "Write a self-contained HTML report (model, materials, loads, mesh, rendered views, results, pass/fail checks, study tables and charts). Default check: yield safety factor >= 1.", json!({"path": {"type": "string", "description": "default: next to the project, or ~/SimCraft/report-<time>.html"}, "title": {"type": "string"}, "checks": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}, "description": "e.g. [{response: 'max:von_mises', op: '<=', value: 150}]"}}), &[]),
         t("explore_outcomes", "Run topology_optimize for every mix of material and process and compare the finished shapes: mass, largest movement, rough cost and machine time, and whether every limit is met. Marks the best trade-offs (Pareto set: no other valid outcome is as good on every goal and better on one). Mixes that fail stay listed with the reason. The mix's material goes to the design bodies and to keep bodies of the same material; other bodies keep theirs. Takes one full optimisation (seconds to minutes) per mix and strictness. The model stays as it is; open_outcome shows one. All other arguments of topology_optimize (limits, load_cases, keep_faces, mirror, repeat, iterations, step, …) hold for every mix. Cost and time compare mixes, they are not quotes: the default rates are guesses in rupees.", json!({"mixes": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "material": {"type": "string"}, "manufacturing": {"type": "object", "description": "as in topology_optimize; its process also decides cost and time"}, "limits": {"type": "object", "description": "laid over the common limits, e.g. {\"safety_factor\": 3} for plastics"}}, "required": ["material"]}}, "limits": {"type": "object", "description": "as in topology_optimize, for every mix"}, "strictness": {"type": "array", "items": {"type": "number"}, "description": "solve each mix once per number: 1.5 asks for 1.5 times the safety factor and frequency and 1/1.5 of the stress and movement (default [1])"}, "volume_fraction": {"description": "without limits: a number or a list"}, "goals": {"type": "array", "items": {"type": "string", "enum": ["mass", "cost", "time", "displacement", "temperature"]}, "description": "default mass, cost, displacement (Steady Thermal: temperature instead)"}, "quantity": {"type": "integer", "description": "parts that share setup and fees (default 1)"}, "rates": {"type": "object", "description": "changes to the default rates per process: fdm {per_hour, setup_hours, fixed_fee, deposit_mm3_s, layer_mm, layer_extra_s, material_factor}, sls {per_hour, setup_hours, fixed_fee, height_mm_per_hour, bed_mm2, material_factor}, milling {per_hour, setup_hours (per side), fixed_fee, removal_cm3_min, finish_cm2_min, stock_margin_mm}, extrusion {per_hour, setup_hours, fixed_fee, cut_s, material_factor}, sheet {per_hour, setup_hours, fixed_fee, cut_mm2_min, stock_margin_mm}. Material prices: define_material price_per_kg"}, "currency": {"type": "string", "description": "label only (default INR)"}, "folder": {"type": "string", "description": "for the STL, STEP and density files (default <project>-outcomes)"}, "resume": {"type": "boolean", "description": "take over outcomes in the folder that were made from exactly the same input (default true)"}, "step": {"type": "boolean", "description": "also write STEP solids"}, "iterations": {"type": "integer"}, "load_cases": {"type": "array", "items": {"type": "object"}}, "keep_faces": {"type": "array", "items": {"type": "string"}}, "keep_depth_mm": {"type": "number"}, "filter_radius_mm": {"type": "number"}, "mirror": {"type": "array", "items": {"type": "object"}}, "repeat": {"type": "object"}, "manufacturing": {"type": "object", "description": "for mixes without their own"}}), &["mixes"]),

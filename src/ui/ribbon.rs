@@ -298,6 +298,19 @@ impl SimApp {
                         if tool(ui, &p, "🔌", "DC drop", Some(if on { p.accent } else { p.ok }), true) {
                             self.open_pcb_dc(ui.ctx(), &path);
                         }
+                        if tool(ui, &p, "🌡", "Bending", None, true) {
+                            self.open_board_bending();
+                        }
+                    });
+                }
+                if kind == AnalysisType::StaticStructural {
+                    group(ui, &p, "OVER TIME", |ui| {
+                        if tool(ui, &p, "🏃", "Motion", None, true) {
+                            self.open_motion();
+                        }
+                        if tool(ui, &p, "🔥", "Print warping", None, true) {
+                            self.open_warp();
+                        }
                     });
                 }
                 self.preflight_group(ui);
@@ -608,6 +621,9 @@ impl SimApp {
                 group(ui, &p, "MACHINE PARTS", |ui| {
                     if tool(ui, &p, "⚙", "Gears", None, true) {
                         self.open_gears();
+                    }
+                    if tool(ui, &p, "🔩", "Joint", None, true) {
+                        self.open_joint();
                     }
                 });
                 group(ui, &p, "REALITY", |ui| {

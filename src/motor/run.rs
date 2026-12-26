@@ -254,6 +254,31 @@ pub fn run(spec: &MotorSpec, materials: &[Material], prog: Progress) -> Result<M
     unreachable!()
 }
 
+/// The winding of a motor: phase resistance at 20 °C [Ω], mass [kg], copper area of one turn [m²], and the radii between
+/// which its coils lie [m].
+pub struct Copper {
+    pub cold: f64,
+    pub mass: f64,
+    wire: f64,
+    r3: f64,
+    r4: f64,
+}
+/// Change of copper's resistance per kelvin.
+pub const COPPER_GROWTH: f64 = COPPER.1;
+pub fn copper(spec: &MotorSpec) -> Result<Copper> {
+    let coil = spec.coil_space()? * 1e-6 / if spec.layers == 1 { 1.0 } else { 2.0 };
+    let wire = coil * spec.slot_fill / spec.turns_per_coil as f64;
+    let q = spec.slot()?;
+    let (r3, r4) = (q.p[2][0].hypot(q.p[2][1]) * 1e-3, q.r_yoke * 1e-3);
+    let span = PI * (r3 + r4) * spec.coil_span as f64 / spec.slots as f64;
+    let end = PI / 2.0 * (span - if spec.layers == 1 { 0.0 } else { coil / (r4 - r3).abs() });
+    let paths = spec.parallel_paths as f64;
+    let turn = 2.0 * (spec.length * 1e-3 + end);
+    let coils = spec.winding()?.coils_per_phase as f64;
+    let turns = spec.turns_per_coil as f64;
+    Ok(Copper { cold: COPPER.0 * turn * turns / wire * coils / (paths * paths), mass: 3.0 * coils * turns * wire * turn * COPPER.2, wire, r3, r4 })
+}
+
 /// Solve with the magnets at the given temperature; with cooling given, also the temperature they then reach.
 /// `guess`: begin at the temperature the copper loss alone leads to.
 fn once(spec: &MotorSpec, mesh: MotorMesh, materials: &[Material], guess: bool, prog: Progress) -> Result<(MotorResult, Option<f64>)> {
@@ -267,21 +292,13 @@ fn once(spec: &MotorSpec, mesh: MotorMesh, materials: &[Material], guess: bool, 
         warnings.push(format!("'{}' has no magnetisation curve (bh_curve), so saturation is ignored and torque may be too high", steel.name));
     }
     // copper
-    let coil = spec.coil_space()? * 1e-6 / if spec.layers == 1 { 1.0 } else { 2.0 };
-    let wire = coil * spec.slot_fill / spec.turns_per_coil as f64;
-    let q_shape = spec.slot()?;
-    let (r3, r4) = (q_shape.p[2][0].hypot(q_shape.p[2][1]) * 1e-3, q_shape.r_yoke * 1e-3);
-    let span = PI * (r3 + r4) * spec.coil_span as f64 / spec.slots as f64;
-    let end = PI / 2.0 * (span - if spec.layers == 1 { 0.0 } else { coil / (r4 - r3).abs() });
+    let Copper { cold, mass: copper_mass, wire, r3, r4 } = copper(spec)?;
     let paths = spec.parallel_paths as f64;
-    let turn = 2.0 * (spec.length * 1e-3 + end);
-    let coils_per_phase = spec.winding()?.coils_per_phase as f64;
-    let resistance_at = |t: f64| COPPER.0 * (1.0 + COPPER.1 * (t - 20.0)) * turn * spec.turns_per_coil as f64 / wire * coils_per_phase / (paths * paths);
+    let resistance_at = |t: f64| cold * (1.0 + COPPER.1 * (t - 20.0));
     let copper_at = |t: f64| 1.5 * spec.current * spec.current * resistance_at(t);
     if spec.housing_resistance > 0.0 && !(steel.thermal_conductivity > 0.0) {
         bail!("'{}' has no thermal_conductivity, which the temperatures need: give it one with define_material, or set housing_resistance to 0", steel.name);
     }
-    let copper_mass = 3.0 * coils_per_phase * spec.turns_per_coil as f64 * wire * turn * COPPER.2;
     let warming = |iron: [f64; 2], spread: [&[f64]; 2]| -> Result<Option<Warming>> {
         if !(spec.housing_resistance > 0.0) {
             return Ok(None);

@@ -37,14 +37,18 @@ pub struct Outcome {
 }
 
 /// Tools that read a file given by "path".
-const READS: [&str; 8] = ["fit_to_tests", "suggest_test", "import_step", "import_stl", "import_kicad", "open_project", "pcb_dc", "pcb_nets"];
+const READS: [&str; 9] = ["motion_fatigue", "fit_to_tests", "suggest_test", "import_step", "import_stl", "import_kicad", "open_project", "pcb_dc", "pcb_nets"];
 /// Tools that write a file: (tool, argument, default file name after the case id).
-const WRITES: [(&str, &str, &str); 6] =
-    [("record_test", "path", "-tests.json"), ("make_test_kit", "folder", "-test-kit"), ("export_vtk", "path", ".vtk"), ("save_project", "path", ".simcraft"), ("make_report", "path", "-report.html"), ("topology_optimize", "export_path", "-topology.stl")];
+const WRITES: [(&str, &str, &str); 7] =
+    [("print_warp", "export_path", "-bent.stl"), ("record_test", "path", "-tests.json"), ("make_test_kit", "folder", "-test-kit"), ("export_vtk", "path", ".vtk"), ("save_project", "path", ".simcraft"), ("make_report", "path", "-report.html"), ("topology_optimize", "export_path", "-topology.stl")];
 /// Tools that only make sense with a window or a chat.
 const INTERACTIVE: [&str; 4] = ["screenshot_gui", "plan_simulation", "list_local_models", "cancel"];
+/// Tools that need no model and answer with quantities.
+const BY_NUMBERS: [&str; 3] = ["design_gears", "bearing_life", "design_joint"];
+/// Tools whose answer is the solution that checks look at.
+const RESULT: [&str; 4] = ["board_bending", "print_warp", "solve", "motion_fatigue"];
 /// Tools that solve something (skipped by `--estimate`).
-const SOLVES: [&str; 7] = ["explore_outcomes", "solve", "run_parameter_study", "optimize_design", "surrogate_optimize", "topology_optimize", "mesh_convergence"];
+const SOLVES: [&str; 10] = ["board_bending", "print_warp", "motion_fatigue", "explore_outcomes", "solve", "run_parameter_study", "optimize_design", "surrogate_optimize", "topology_optimize", "mesh_convergence"];
 /// Read-only or model-building tools that need no solution; everything else is skipped by `--estimate`.
 const NEEDS_RESULT: [&str; 10] = ["open_outcome", "compare_build_directions", "get_results", "render_image", "probe", "plot_path", "export_vtk", "make_report", "fatigue_life", "fit_surrogate"];
 const SEEDED: [&str; 3] = ["run_parameter_study", "optimize_design", "surrogate_optimize"];
@@ -434,13 +438,22 @@ impl Runner<'_> {
         if !self.opts.gpu && args.get("compute").and_then(|v| v.as_str()).is_some_and(|c| c != "cpu") {
             self.warnings.push(format!("{label} asks for compute '{}', but the run stays on the CPU without --gpu", args["compute"].as_str().unwrap_or("")));
         }
-        for k in ["faces", "to_faces", "keep_faces"] {
+        for k in ["faces", "to_faces", "keep_faces", "away_from"] {
             if let Some(Value::Array(list)) = args.get(k)
                 && list.iter().any(|f| !f.is_string())
             {
                 let mesh = lock(&self.core).ensure_mesh()?;
                 let names = resolve_faces(list, &mesh.patches)?;
                 args.insert(k.into(), json!(names));
+            }
+        }
+        // where the loads of a motion act
+        for v in args.get_mut("places").and_then(|p| p.as_object_mut()).into_iter().flat_map(|p| p.values_mut()) {
+            if let Value::Array(list) = v
+                && list.iter().any(|f| !f.is_string())
+            {
+                let mesh = lock(&self.core).ensure_mesh()?;
+                *v = json!(resolve_faces(list, &mesh.patches)?);
             }
         }
         // faces inside the limits of an optimisation, common ones and those of each mix
@@ -708,8 +721,8 @@ fn execute(case: &Case, r: &mut Runner, result: &mut Value) -> Result<bool> {
     let mut solved = Value::Null;
     let outs = r.steps("steps", &case.steps)?;
     if case.solve {
-        solved = if case.steps.last().is_some_and(|s| s.op == "solve") { outs.last().cloned().unwrap_or(Value::Null) } else { r.call("solve", &Step { op: "solve".into(), args: Map::new() }).context("solve")? };
-    } else if let Some(i) = case.steps.iter().rposition(|s| s.op == "solve") {
+        solved = if case.steps.last().is_some_and(|s| RESULT.contains(&s.op.as_str())) { outs.last().cloned().unwrap_or(Value::Null) } else { r.call("solve", &Step { op: "solve".into(), args: Map::new() }).context("solve")? };
+    } else if let Some(i) = case.steps.iter().rposition(|s| RESULT.contains(&s.op.as_str())) {
         solved = outs[i].clone();
     }
     let mut post = r.steps("post", &case.post)?;
@@ -720,7 +733,9 @@ fn execute(case: &Case, r: &mut Runner, result: &mut Value) -> Result<bool> {
     let materials = by_material(&lock(&r.core));
     let modes: Vec<f64> = solved["modes"].as_array().into_iter().flatten().filter_map(|m| m["frequency_hz"].as_f64()).collect();
     let mut checks: Vec<Value> = if modal { modal_check(&case.raw, &modes)?.into_iter().collect() } else { vec![] };
-    checks.extend(case.checks.iter().map(|c| judge(c, &solved, &post, &materials)));
+    // parts found by numbers can also come before the model
+    let known: Vec<Value> = post.iter().cloned().chain(case.steps.iter().zip(&outs).filter(|(s, _)| BY_NUMBERS.contains(&s.op.as_str())).map(|(_, v)| v.clone())).collect();
+    checks.extend(case.checks.iter().map(|c| judge(c, &solved, &known, &materials)));
     for (i, f) in case.raw.get("render").and_then(|v| v.as_array()).into_iter().flatten().enumerate() {
         let field = f.as_str().ok_or_else(|| anyhow!("render[{i}] must be a field name"))?;
         eprintln!("  render {field}");
@@ -739,7 +754,7 @@ fn execute(case: &Case, r: &mut Runner, result: &mut Value) -> Result<bool> {
         }
         r.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).map(|w| format!("{}: {w}", s.op)));
     }
-    for (s, v) in case.post.iter().zip(&post).filter(|(s, _)| s.op == "design_gears" || s.op == "bearing_life") {
+    for (s, v) in case.post.iter().zip(&post).filter(|(s, _)| BY_NUMBERS.contains(&s.op.as_str())) {
         r.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).map(|w| format!("{}: {w}", s.op)));
     }
     for (i, (_, v)) in case.post.iter().zip(&post).filter(|(s, _)| s.op == "explore_outcomes").enumerate() {
