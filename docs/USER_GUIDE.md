@@ -276,8 +276,9 @@ Then either:
 - **Conjugate heat transfer**: add an Air enclosure around the board, an inlet (fan speed and
   temperature) and an outlet, or gravity for natural convection — the airflow is computed.
 
-Results show the board and part temperatures; the report lists the hottest part. Structural and
-field analyses use the laminate's properties (copper is homogenised for heat only).
+Results show the board and part temperatures; the report lists the hottest part. **Broadband EM** draws
+the copper itself (see *Radiated emissions of a board* below). Structural and the other field analyses
+use the laminate's properties (copper is homogenised for heat only).
 
 #### DC current in a net (IR drop, current density, IPC-2221)
 
@@ -753,8 +754,39 @@ radiated-emissions estimates across frequency.
   (de-embedded with two line lengths); a probe-fed 30 × 38 mm patch resonates within 5 % of the
   cavity model (2.23 vs 2.35 GHz with a 2-cell substrate); over a ground plane the height scan adds
   3.5–5 dB to a horizontal dipole's free-space field (image theory allows up to 6 dB).
+- **Speed**: models of 150 000 cells or more run on the GPU, smaller ones on the CPU (`compute`).
 - *Limits*: lumped ports are a single line of grid edges (their feed inductance shows above a few
-  GHz on thick substrates); runs on the CPU; waveguide (RF Port) feeds are not used in this analysis.
+  GHz on thick substrates); waveguide (RF Port) feeds are not used in this analysis.
+
+#### Radiated emissions of a board
+
+With an imported KiCad board, Broadband EM draws every track, arc, pad, filled zone and via as a perfect
+conductor without thickness at the height of its copper layer, with the laminate between the layers. The
+grid is its own: the element size sets the cells **across the board** (automatic: 1/150 of the longer
+side, 0.2–1 mm), each layer of insulation gets one or more thin cells however thin it is, and the cells
+grow through the air. The mesh in the viewport only shows the solids.
+1. Fill all zones in KiCad, save, and import the board. Each entry of `copper_layers` in the reply has
+   `height_mm`: the height of that layer above the bottom of the board.
+2. Add an **Air** enclosure (λ/4 at the bottom of the band if you can: 2.5 m at 30 MHz is rarely
+   practical, and 150–300 mm costs some accuracy at the low end) and an **Open** boundary.
+3. Add a **Lumped Port** from a pad down to the plane under it: same x and y, z from the plane's
+   `height_mm` to the pad's. An end that misses the copper by up to a cell is moved onto it; an end that
+   touches none is reported.
+4. Solve. The model is linear: for a real source scale the 1 V result by its spectrum.
+
+- Nets never touch: two tracks closer than a cell are cut where they would, and a warning says so. A
+  track narrower than a cell is drawn about one cell wide, joined to its pads.
+- A track's width is rounded to whole cells, so **impedance needs cells much finer than emissions do**: a
+  0.35 mm track over 0.2 mm of laminate is within 1 % of the textbook with 0.05 mm cells and 11 % high
+  with 0.1 mm cells.
+- **Time** for a 100 × 60 × 1.6 mm four-layer board with 150 mm of air on every side, 30 MHz–1 GHz, on an RTX
+  3070 Ti Laptop: 21 s with 1 mm cells, 36 s with 0.7, 78 s with 0.5, 3 minutes with 0.35 and 5 minutes with
+  0.25. The strongest emission stayed within about 1 dB over that range.
+- Validation (`tests/board_em.rs`): impedance and εeff of a wide trace over the bottom plane and a thin
+  one over an inner plane against Hammerstad–Jensen; the field of a small square loop at 3 m within
+  0.6 dB of η π A I / (r λ²).
+- *Limits*: copper has no loss and no thickness; components are blocks of plastic without their leads,
+  cables are not included, and both radiate on a real product.
 
 **Microwave Heating** — Full-Wave EM followed by transient heat conduction in the solid bodies, with
 the absorbed power as the heat source (the cavity air is held at the initial temperature). Settings
@@ -1582,8 +1614,8 @@ mesh too, and check its licence terms before publishing comparisons.
   net separately (no AC / skin effect). Warpage from copper/FR-4 expansion mismatch and component 3D
   models are not imported (components are boxes).
 - Full-wave EM solves one frequency per run with free-space far fields; use Broadband EM for a whole
-  band, S-parameters and a ground plane. Neither has sub-cell thin wires or the traces of an imported
-  KiCad board in the FDTD grid; μr = 1.
+  band, S-parameters and a ground plane. Neither has sub-cell thin wires; only Broadband EM draws the copper of an
+  imported KiCad board; μr = 1.
 - Radiation is grey and diffuse (no wavelength-dependent or specular surfaces, no participating
   media); temperature tables cover conductivity and specific heat (not density, expansion or E).
 - Large deflection: no arc-length method yet (load control stops at a limit point or snap-through),

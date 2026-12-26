@@ -1103,6 +1103,13 @@ pub fn build_for(model: &crate::model::Model, h: f64, max_cells: usize) -> Resul
 }
 
 pub fn build_for_cancellable(model: &crate::model::Model, h: f64, max_cells: usize, cancel: &AtomicBool) -> Result<Mesh> {
+    // the fields around a board have a grid of their own: this mesh only shows the solids
+    let h = if model.graded_em() {
+        let (lo, hi) = domain_bounds(&model.bodies, false);
+        h.max(((hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]) / 1e5).cbrt())
+    } else {
+        h
+    };
     build_for_octree_adaptive_cancellable(model, h, max_cells, None, cancel)
 }
 

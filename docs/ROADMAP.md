@@ -81,8 +81,9 @@ loads from motion, whole-robot check, print warping, boards, more motors, drop t
 | # | Item | State |
 |---|---|---|
 | P4.0 | The stiffest shape keeps a link to a load that is hardly worth its weight (`tests/design_space.rs`); the broadband EM tests take 50 s instead of several minutes with the same results. The eddy-current tests are as slow as before: a looser inner solve gained nothing | done |
+| P4.8a | Board emissions: the tracks, zones, pads and vias of a KiCad board are conductors in Broadband EM, on a grid with thin cells through the board and growing cells in the air; broadband runs on the GPU (`tests/board_em.rs`) | done |
 
-Later: high-permeability magnetostatics, imported PCB traces in the FDTD grid,
+Later: high-permeability magnetostatics,
 AC power integrity, component 3D models, benchmark results published with each release.
 
 See also the **Platform, Security, UX & Architecture track** below (`P2.S`, `P2.A1`, `P2.A2`, `P2.U`, `P2.W`; checklist in `todo.md`) — `P2.S` and `P2.A1` are prerequisites before `P2.3` (STEP) and `P2.5` (octree).
@@ -225,7 +226,7 @@ Trilinear hex-mesh point locator and straight-line path sampling (`Mesh::locate_
   Validated: 145 mm dipole Rin 70.6 Ω at resonance, D 2.2 dBi, radiated = delivered within 1.6 %;
   microstrip Z₀ within 4 % and εeff within 5 % of Hammerstad–Jensen; patch resonance within 5 % of the
   cavity model; ground-plane gain 3.5–5 dB (≤ 6 dB by image theory). **Not done**: S-parameters of the
-  waveguide (RF Port) feeds and the matched-waveguide S11 check; broadband runs are CPU-only.
+  waveguide (RF Port) feeds and the matched-waveguide S11 check; broadband runs are CPU-only (since P4.8a also on the GPU).
 
 ### P2.7 Electronics-cooling components (M)
 

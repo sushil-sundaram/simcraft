@@ -37,8 +37,12 @@ pub struct Setup {
     /// Cells per axis including the absorbing padding.
     pub n: [usize; 3],
     pub pad: usize,
-    /// Cell size [m].
+    /// Cell size [m]; on a graded grid the reference length of the stored fields.
     pub h: f64,
+    /// Grid lines per axis [m], absorbing padding included. Cells may differ in size: the stored fields are then
+    /// E·l/h on an edge of length l and H·l'/h on a face whose cell centres are l' apart, which leaves plain
+    /// differences in both curls. On cubes of size h they are E and H.
+    pub lines: [Vec<f64>; 3],
     pub dt: f64,
     pub freq: f64,
     /// Time steps per RF period (exact).
@@ -76,6 +80,21 @@ impl Setup {
     }
     pub fn cells(&self) -> usize {
         self.n[0] * self.n[1] * self.n[2]
+    }
+    /// Width [m] of cell `i` along `a`.
+    pub(crate) fn width(&self, a: usize, i: usize) -> f64 {
+        self.lines[a][i + 1] - self.lines[a][i]
+    }
+    /// The grid line along `a` closest to `x` [m].
+    pub(crate) fn nearest(&self, a: usize, x: f64) -> usize {
+        let l = &self.lines[a];
+        let i = l.partition_point(|v| *v < x).clamp(1, l.len() - 1);
+        if x - l[i - 1] < l[i] - x { i - 1 } else { i }
+    }
+    /// The cell that holds the point [m].
+    pub(crate) fn cell_at(&self, p: [f64; 3]) -> usize {
+        let i: [usize; 3] = std::array::from_fn(|a| self.lines[a].partition_point(|v| *v <= p[a]).clamp(1, self.n[a]) - 1);
+        self.cell(i[0], i[1], i[2])
     }
 }
 
@@ -178,23 +197,43 @@ pub fn setup_grid(model: &Model, mesh: &Mesh, freq: f64, freq_check: f64) -> Res
         warnings.push(format!("only {cpw:.1} cells per wavelength in the densest material (εr = {max_eps:.0}): use an element size ≤ {:.2} mm for accurate fields (≥ 10 cells per wavelength).", lambda_min * 1e3 / 10.0));
     }
 
+    let lines = [0, 1, 2].map(|a| (0..=n[a]).map(|i| mesh.origin[a] * 1e-3 + (i as f64 - pad as f64) * h).collect());
+    Ok(assemble(Cells { lines, pad, eps: cell_eps, sig: cell_sig, pec: cell_pec }, &[], freq, h, cpw, warnings))
+}
+
+/// Materials of a grid: its lines [m] and the values of each cell, padding included.
+pub(crate) struct Cells {
+    pub lines: [Vec<f64>; 3],
+    pub pad: usize,
+    pub eps: Vec<f64>,
+    pub sig: Vec<f64>,
+    pub pec: Vec<bool>,
+}
+
+/// Update coefficients of a grid. `metal` lists edges (component·nn + node) that are perfect conductors by themselves.
+pub(crate) fn assemble(cells: Cells, metal: &[u32], freq: f64, h: f64, cpw: f64, warnings: Vec<String>) -> Setup {
+    let Cells { lines, pad, eps: cell_eps, sig: cell_sig, pec: cell_pec } = cells;
+    let n = [0, 1, 2].map(|a| lines[a].len() - 1);
+    let n1 = n.map(|v| v + 1);
+    let nn = n1[0] * n1[1] * n1[2];
+    let width: [Vec<f64>; 3] = [0, 1, 2].map(|a| lines[a].windows(2).map(|w| w[1] - w[0]).collect());
     // ---- time step: an integer number of steps per period, below the vacuum Courant limit
-    let dt_max = 0.99 * h / (C0 * 3f64.sqrt());
+    let inverse: f64 = width.iter().map(|w| w.iter().fold(f64::INFINITY, |m, v| m.min(*v)).powi(-2)).sum();
+    let dt_max = 0.99 / (C0 * inverse.sqrt());
     let period = (1.0 / freq / dt_max).ceil() as usize;
     let dt = 1.0 / freq / period as f64;
 
     // ---- absorbing-layer profile κ [1/s] (σ_e = ε κ, σ_m = μ0 κ: matched in any medium)
-    let kmax = 3.2 * C0 / h;
-    let depth = |pos: f64, a: usize| -> f64 {
+    let kappa_along = |pos: f64, a: usize| -> f64 {
         if pad == 0 {
             return 0.0;
         }
         let lo = pad as f64;
         let hi = (n[a] - pad) as f64;
-        let d = if pos < lo { (lo - pos) / pad as f64 } else if pos > hi { (pos - hi) / pad as f64 } else { 0.0 };
-        d.min(1.0).powi(3)
+        let (d, w) = if pos < lo { ((lo - pos) / pad as f64, width[a][0]) } else if pos > hi { ((pos - hi) / pad as f64, width[a][n[a] - 1]) } else { (0.0, h) };
+        3.2 * C0 / w * d.min(1.0).powi(3)
     };
-    let kappa = |p: [f64; 3]| kmax * (depth(p[0], 0) + depth(p[1], 1) + depth(p[2], 2));
+    let kappa = |p: [f64; 3]| kappa_along(p[0], 0) + kappa_along(p[1], 1) + kappa_along(p[2], 2);
 
     // ---- E coefficients per edge
     let mut ecoef = vec![0.0f32; 6 * nn];
@@ -208,13 +247,16 @@ pub fn setup_grid(model: &Model, mesh: &Mesh, freq: f64, freq_check: f64) -> Res
                 continue; // not an edge, or tangential on the outer wall (PEC)
             }
             let (mut eps, mut sig, mut pec) = (0.0, 0.0, false);
+            // face the edge pierces, halfway to the next edges on every side
+            let face = 0.25 * (width[b][p[b] - 1] + width[b][p[b]]) * (width[c][p[c] - 1] + width[c][p[c]]);
             for (db, dc) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let mut q = p;
                 q[b] -= db;
                 q[c] -= dc;
                 let cid = q[0] + n[0] * (q[1] + n[1] * q[2]);
-                eps += cell_eps[cid] / 4.0;
-                sig += cell_sig[cid] / 4.0;
+                let share = 0.25 * width[b][q[b]] * width[c][q[c]] / face;
+                eps += cell_eps[cid] * share;
+                sig += cell_sig[cid] * share;
                 pec |= cell_pec[cid];
             }
             if pec {
@@ -226,7 +268,7 @@ pub fn setup_grid(model: &Model, mesh: &Mesh, freq: f64, freq_check: f64) -> Res
             let s = sig + e * kappa(pos);
             let x = s * dt / (2.0 * e);
             ca[idx] = ((1.0 - x) / (1.0 + x)) as f32;
-            cb[idx] = (dt / (e * h) / (1.0 + x)) as f32;
+            cb[idx] = (dt * width[a][p[a]] / (e * face) / (1.0 + x)) as f32;
         }
     });
     let (da, db) = hcoef.split_at_mut(3 * nn);
@@ -242,14 +284,24 @@ pub fn setup_grid(model: &Model, mesh: &Mesh, freq: f64, freq_check: f64) -> Res
             pos[c] += 0.5;
             let x = kappa(pos) * dt / 2.0;
             da[idx] = ((1.0 - x) / (1.0 + x)) as f32;
-            db[idx] = (dt / (MU0 * h) / (1.0 + x)) as f32;
+            let across = match p[a] {
+                0 => width[a][0],
+                i if i == n[a] => width[a][n[a] - 1],
+                i => 0.5 * (width[a][i - 1] + width[a][i]),
+            };
+            db[idx] = (dt * across / (MU0 * width[b][p[b]] * width[c][p[c]]) / (1.0 + x)) as f32;
         }
     });
 
-    Ok(Setup {
+    for &k in metal {
+        (ecoef[k as usize], ecoef[3 * nn + k as usize]) = (0.0, 0.0);
+    }
+
+    Setup {
         n,
         pad,
         h,
+        lines,
         dt,
         freq,
         period,
@@ -265,7 +317,7 @@ pub fn setup_grid(model: &Model, mesh: &Mesh, freq: f64, freq_check: f64) -> Res
         power: 0.0,
         cells_per_wavelength: cpw,
         warnings,
-    })
+    }
 }
 
 /// RF ports (`Load::Port`): current sheets on their faces.
@@ -361,7 +413,7 @@ pub fn add_sheet_ports(model: &Model, mesh: &Mesh, s: &mut Setup) -> Result<()> 
 }
 
 /// H^{n+1/2} from E^n (no sources).
-pub(crate) fn step_h(s: &Setup, e: &[f32], h: &mut [f32]) {
+fn step_h(s: &Setup, e: &[f32], h: &mut [f32]) {
     let nn = s.nn;
     let n1 = s.n1();
     let (sy, sz) = (n1[0], n1[0] * n1[1]);
@@ -395,7 +447,7 @@ pub(crate) fn step_h(s: &Setup, e: &[f32], h: &mut [f32]) {
 
 /// Loop integral ∮H·dl around E edge `k` (component·nn + node): the total current [A] through
 /// the edge's dual face along +axis (conduction + source + displacement).
-pub(crate) fn loop_current(s: &Setup, h: &[f32], k: usize) -> f64 {
+fn loop_current(s: &Setup, h: &[f32], k: usize) -> f64 {
     let nn = s.nn;
     let n1 = s.n1();
     let (sy, sz) = (n1[0], n1[0] * n1[1]);
@@ -410,7 +462,7 @@ pub(crate) fn loop_current(s: &Setup, h: &[f32], k: usize) -> f64 {
 }
 
 /// E^{n+1} from H^{n+1/2} (no sources).
-pub(crate) fn step_e(s: &Setup, h: &[f32], e: &mut [f32]) {
+fn step_e(s: &Setup, h: &[f32], e: &mut [f32]) {
     let nn = s.nn;
     let n1 = s.n1();
     let (sy, sz) = (n1[0], n1[0] * n1[1]);
@@ -648,15 +700,49 @@ fn inject(@builtin(global_invocation_id) g: vec3<u32>) {
 fn advance() {
     ST[0] = ST[0] + 1u;
 }
+
+// Lumped ports, after both updates. SI: per port (first edge, edges, middle edge, 0), then the edges. SA: the source at
+// each step of the chunk, then from p2 on what it takes off each edge of SI. ST: the step, then per step and port the
+// loop current and the sum of E along the port.
+@compute @workgroup_size(1)
+fn ports() {
+    let t = ST[0];
+    let n = p.n;
+    let sy = p.nx1;
+    let sz = p.nx1 * p.ny1;
+    for (var q = 0u; q < p.p1; q++) {
+        let first = SI[4u * q];
+        let mid = SI[4u * q + 2u];
+        let a = mid / n;
+        let k = mid % n;
+        var turn = 0.0;
+        if (a == 0u) { turn = (H[2u * n + k] - H[2u * n + k - sy]) - (H[n + k] - H[n + k - sz]); }
+        else if (a == 1u) { turn = (H[k] - H[k - sz]) - (H[2u * n + k] - H[2u * n + k - 1u]); }
+        else { turn = (H[n + k] - H[n + k - 1u]) - (H[k] - H[k - sy]); }
+        var sum = 0.0;
+        for (var m = first; m < first + SI[4u * q + 1u]; m++) {
+            let e = E[SI[m]] - SA[p.p2 + m] * SA[t];
+            E[SI[m]] = e;
+            sum += e;
+        }
+        let at = 1u + 2u * (t * p.p1 + q);
+        ST[at] = bitcast<u32>(turn);
+        ST[at + 1u] = bitcast<u32>(sum);
+    }
+    ST[0] = t + 1u;
+}
 "#;
 
-struct Gpu {
+pub(crate) struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipes: [wgpu::ComputePipeline; 4],
+    pipes: [wgpu::ComputePipeline; 5],
     bind: wgpu::BindGroup,
     params: wgpu::Buffer,
+    ebuf: wgpu::Buffer,
     dbuf: wgpu::Buffer,
+    sources: wgpu::Buffer,
+    state: wgpu::Buffer,
     staging: wgpu::Buffer,
     groups: (u32, u32),
     params_data: [u32; 12],
@@ -665,7 +751,12 @@ struct Gpu {
 }
 
 impl Gpu {
+    /// Sources as sheets that run at the setup's frequency.
     fn new(s: &Setup) -> Result<Gpu> {
+        Self::open(s, &s.src_idx, &s.src_amp, 4, 2 * 3 * s.nn, [0, 0])
+    }
+    /// `sums`: length of the buffer for running sums; `state`: of the one for the step and records; `extra`: p1 and p2.
+    fn open(s: &Setup, src: &[u32], amp: &[f32], state: usize, sums: usize, extra: [u32; 2]) -> Result<Gpu> {
         let adapter = crate::gpu::pick_adapter(false)?;
         let info = adapter.get_info();
         let al = adapter.limits();
@@ -711,7 +802,7 @@ impl Gpu {
         let mk = |e: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&pl), module: &module, entry_point: Some(e), compilation_options: Default::default(), cache: None })
         };
-        let pipes = [mk("update_h"), mk("update_e"), mk("inject"), mk("advance")];
+        let pipes = [mk("update_h"), mk("update_e"), mk("inject"), mk("advance"), mk("ports")];
         let buf = |label: &str, size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16).div_ceil(4) * 4, usage, mapped_at_creation: false });
         let st = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let f = (3 * nn * 4) as u64;
@@ -719,21 +810,21 @@ impl Gpu {
         let h = buf("H", f, st);
         let ec = buf("EC", 2 * f, st);
         let hc = buf("HC", 2 * f, st);
-        let d = buf("D", 2 * f, st);
-        let si = buf("SI", (s.src_idx.len() * 4) as u64, st);
-        let sa = buf("SA", (s.src_amp.len() * 4) as u64, st);
-        let stp = buf("ST", 16, st);
+        let d = buf("D", (sums * 4) as u64, st);
+        let si = buf("SI", (src.len() * 4) as u64, st);
+        let sa = buf("SA", (amp.len() * 4) as u64, st);
+        let stp = buf("ST", (state * 4) as u64, st);
         let params = buf("params", 48, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-        let staging = buf("staging", 2 * f, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let staging = buf("staging", 4 * (3 * nn + state).max(sums) as u64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         queue.write_buffer(&ec, 0, bytemuck::cast_slice(&s.ecoef));
         queue.write_buffer(&hc, 0, bytemuck::cast_slice(&s.hcoef));
-        queue.write_buffer(&si, 0, bytemuck::cast_slice(&s.src_idx));
-        queue.write_buffer(&sa, 0, bytemuck::cast_slice(&s.src_amp));
+        queue.write_buffer(&si, 0, bytemuck::cast_slice(src));
+        queue.write_buffer(&sa, 0, bytemuck::cast_slice(amp));
         let nwg = (nn as u32).div_ceil(256);
         let gx = nwg.min(32768);
         let gy = nwg.div_ceil(gx);
         let n1 = s.n1();
-        let params_data = [n1[0] as u32, n1[1] as u32, n1[2] as u32, nn as u32, s.period as u32, (RAMP_PERIODS * s.period) as u32, s.src_idx.len() as u32, 0, gx * 256, 0, 0, 0];
+        let params_data = [n1[0] as u32, n1[1] as u32, n1[2] as u32, nn as u32, s.period as u32, (RAMP_PERIODS * s.period) as u32, src.len() as u32, 0, gx * 256, extra[0], extra[1], 0];
         queue.write_buffer(&params, 0, bytemuck::cast_slice(&params_data));
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -747,13 +838,32 @@ impl Gpu {
             bail!("not enough free GPU memory for the FDTD grid ({} MB): {err}", (f * 9) / 1_000_000);
         }
         crate::gpu::set_last_device(info.name.clone());
-        Ok(Gpu { device, queue, pipes, bind, params, dbuf: d, staging, groups: (gx, gy), params_data, name: info.name, fault })
+        Ok(Gpu { device, queue, pipes, bind, params, ebuf: e, dbuf: d, sources: sa, state: stp, staging, groups: (gx, gy), params_data, name: info.name, fault })
     }
     fn check(&self) -> Result<()> {
         if let Some(e) = self.fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             bail!("GPU error during FDTD: {e}");
         }
         Ok(())
+    }
+}
+
+impl Gpu {
+    /// The first `bytes` of the staging buffer, after what was submitted before.
+    fn read(&self, bytes: u64) -> Result<Vec<f32>> {
+        let slice = self.staging.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).map_err(|e| anyhow!("GPU poll failed: {e:?}"))?;
+        rx.recv().map_err(|_| anyhow!("GPU map callback lost"))?.map_err(|e| anyhow!("GPU buffer map failed: {e:?}"))?;
+        let all: Vec<f32> = {
+            let data = slice.get_mapped_range().map_err(|e| anyhow!("GPU buffer view failed: {e:?}"))?;
+            bytemuck::cast_slice::<u8, f32>(&data[..bytes as usize]).to_vec()
+        };
+        self.staging.unmap();
+        Ok(all)
     }
 }
 
@@ -800,18 +910,7 @@ impl Engine for Gpu {
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         enc.copy_buffer_to_buffer(&self.dbuf, 0, &self.staging, 0, bytes);
         self.queue.submit(Some(enc.finish()));
-        let slice = self.staging.slice(..bytes);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).map_err(|e| anyhow!("GPU poll failed: {e:?}"))?;
-        rx.recv().map_err(|_| anyhow!("GPU map callback lost"))?.map_err(|e| anyhow!("GPU buffer map failed: {e:?}"))?;
-        let all: Vec<f32> = {
-            let data = slice.get_mapped_range().map_err(|e| anyhow!("GPU buffer view failed: {e:?}"))?;
-            bytemuck::cast_slice::<u8, f32>(&data[..bytes as usize]).to_vec()
-        };
-        self.staging.unmap();
+        let all = self.read(bytes)?;
         self.check()?;
         let im = all[3 * s.nn..].to_vec();
         let mut re = all;
@@ -820,6 +919,93 @@ impl Engine for Gpu {
     }
     fn name(&self) -> String {
         format!("FDTD on GPU ({})", self.name)
+    }
+}
+
+/// A lumped port for the stepper: its edges and what a source of 1 takes off each of them per step.
+pub(crate) struct Feed {
+    pub edges: Vec<u32>,
+    pub mid: u32,
+    pub amp: f32,
+}
+
+/// Time steps driven through lumped ports, on the CPU or the GPU.
+pub(crate) enum Stepper {
+    Cpu { e: Vec<f32>, h: Vec<f32> },
+    Gpu { gpu: Box<Gpu>, e: Vec<f32>, chunk: usize },
+}
+
+impl Stepper {
+    /// Runs at most `chunk` steps at a time.
+    pub(crate) fn new(s: &Setup, feeds: &[Feed], chunk: usize, gpu: bool) -> Result<Stepper> {
+        if !gpu {
+            return Ok(Stepper::Cpu { e: vec![0.0; 3 * s.nn], h: vec![0.0; 3 * s.nn] });
+        }
+        let mut list = vec![0u32; 4 * feeds.len()];
+        let mut amp = vec![0f32; chunk + list.len()];
+        for (q, f) in feeds.iter().enumerate() {
+            let first = list.len() as u32;
+            list[4 * q..4 * q + 3].copy_from_slice(&[first, f.edges.len() as u32, f.mid]);
+            list.extend(&f.edges);
+            amp.resize(chunk + list.len(), f.amp);
+        }
+        let gpu = Gpu::open(s, &list, &amp, 1 + 2 * chunk * feeds.len(), 4, [feeds.len() as u32, chunk as u32])?;
+        Ok(Stepper::Gpu { gpu: Box::new(gpu), e: vec![], chunk })
+    }
+    pub(crate) fn field(&self) -> &[f32] {
+        match self {
+            Stepper::Cpu { e, .. } | Stepper::Gpu { e, .. } => e,
+        }
+    }
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Stepper::Cpu { .. } => format!("CPU ({} threads)", rayon::current_num_threads()),
+            Stepper::Gpu { gpu, .. } => format!("GPU ({})", gpu.name),
+        }
+    }
+    /// One step per value of the source: (loop current, sum of E) of each port after each step.
+    pub(crate) fn run(&mut self, s: &Setup, feeds: &[Feed], wave: &[f32]) -> Result<Vec<(f64, f64)>> {
+        match self {
+            Stepper::Cpu { e, h } => {
+                let mut out = Vec::with_capacity(wave.len() * feeds.len());
+                for w in wave {
+                    step_h(s, e, h);
+                    step_e(s, h, e);
+                    for f in feeds {
+                        f.edges.iter().for_each(|&k| e[k as usize] -= f.amp * w);
+                        out.push((loop_current(s, h, f.mid as usize), f.edges.iter().map(|&k| e[k as usize] as f64).sum()));
+                    }
+                }
+                Ok(out)
+            }
+            Stepper::Gpu { gpu, e, chunk } => {
+                if wave.len() > *chunk {
+                    bail!("{} steps do not fit a chunk of {chunk}", wave.len());
+                }
+                gpu.queue.write_buffer(&gpu.sources, 0, bytemuck::cast_slice(wave));
+                gpu.queue.write_buffer(&gpu.state, 0, bytemuck::cast_slice(&[0u32]));
+                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                    pass.set_bind_group(0, &gpu.bind, &[]);
+                    for _ in 0..wave.len() {
+                        for (pipe, groups) in [(0, gpu.groups), (1, gpu.groups), (4, (1, 1))] {
+                            pass.set_pipeline(&gpu.pipes[pipe]);
+                            pass.dispatch_workgroups(groups.0, groups.1, 1);
+                        }
+                    }
+                }
+                let (fields, records) = (12 * s.nn as u64, 8 * (wave.len() * feeds.len()) as u64);
+                enc.copy_buffer_to_buffer(&gpu.ebuf, 0, &gpu.staging, 0, fields);
+                enc.copy_buffer_to_buffer(&gpu.state, 4, &gpu.staging, fields, records);
+                gpu.queue.submit(Some(enc.finish()));
+                *e = gpu.read(fields + records)?;
+                gpu.check()?;
+                let out = e[3 * s.nn..].as_chunks::<2>().0.iter().map(|r| (r[0] as f64, r[1] as f64)).collect();
+                e.truncate(3 * s.nn);
+                Ok(out)
+            }
+        }
     }
 }
 
@@ -837,7 +1023,7 @@ pub struct Solution {
     pub fallback: Option<String>,
 }
 
-fn use_gpu(model: &Model, s: &Setup) -> bool {
+pub(crate) fn use_gpu(model: &Model, s: &Setup) -> bool {
     use crate::gpu::ComputeMode::*;
     match model.analysis.compute {
         Cpu => false,
@@ -905,7 +1091,8 @@ pub(crate) fn cell_e(s: &Setup, re: &[f32], im: &[f32], k: f64, c: usize) -> f64
                 }
             }
         }
-        tot += (sr / 4.0).powi(2) + (si / 4.0).powi(2);
+        let per_metre = s.h / s.width(a, [i, j, kk][a]) / 4.0;
+        tot += (sr * per_metre).powi(2) + (si * per_metre).powi(2);
     }
     tot.sqrt() * k
 }
@@ -1226,11 +1413,10 @@ pub(crate) fn ntff_shell(s: &Setup) -> Result<Vec<u32>> {
 /// Equivalent surface currents of the transform box at one frequency (radiation vectors N, L).
 pub(crate) struct Ntff {
     patches: Vec<([f64; 3], CV, CV)>,
-    normals: Vec<[f64; 3]>,
-    /// Patch area [m²] (J and M are stored already multiplied by it).
-    da: f64,
+    /// Per patch: outward normal and area [m²] (J and M are stored already multiplied by it).
+    normals: Vec<([f64; 3], f64)>,
     pub k0: f64,
-    /// Box centre in grid metres (from grid index 0).
+    /// Box centre [m], in the coordinates of the grid lines.
     pub centre: [f64; 3],
     pub outside: usize,
 }
@@ -1246,16 +1432,19 @@ impl Ntff {
         let omega = std::f64::consts::TAU * freq;
         // discrete-time angular frequency (Yee leapfrog)
         let wt = 2.0 / s.dt * (omega * s.dt / 2.0).sin();
+        // stored fields: E·l/h
         let e = |c: usize, idx: usize| Cx::new(re[c * nn + idx] as f64 * scale, -(im[c * nn + idx] as f64) * scale);
+        let at = |a: usize, idx: usize| [idx % n1[0], (idx / n1[0]) % n1[1], idx / sz][a];
+        let field = |c: usize, idx: usize| e(c, idx).scale(h / s.width(c, at(c, idx)));
         // H = j curl E / (ω μ0), curl from the Yee update stencils
-        let hk = Cx::new(0.0, 1.0 / (wt * MU0 * h));
         let hf = |c: usize, idx: usize| -> Cx {
             let curl = match c {
                 0 => e(2, idx + sy).sub(e(2, idx)).sub(e(1, idx + sz).sub(e(1, idx))),
                 1 => e(0, idx + sz).sub(e(0, idx)).sub(e(2, idx + 1).sub(e(2, idx))),
                 _ => e(1, idx + 1).sub(e(1, idx)).sub(e(0, idx + sy).sub(e(0, idx))),
             };
-            curl.mul(hk)
+            let (b, d) = ((c + 1) % 3, (c + 2) % 3);
+            curl.mul(Cx::new(0.0, h / (wt * MU0 * s.width(b, at(b, idx)) * s.width(d, at(d, idx)))))
         };
         let (b0, b1) = ntff_box(s)?;
         // material between the transform surface and the absorber
@@ -1271,7 +1460,7 @@ impl Ntff {
                 }
             }
         }
-        let centre = [0, 1, 2].map(|a| 0.5 * (b0[a] + b1[a]) as f64 * h);
+        let centre = [0, 1, 2].map(|a| 0.5 * (s.lines[a][b0[a]] + s.lines[a][b1[a]]));
         let mut patches: Vec<([f64; 3], CV, CV)> = Vec::new();
         let mut normals = Vec::new();
         for a in 0..3 {
@@ -1279,6 +1468,9 @@ impl Ntff {
             for (p, sign) in [(b0[a], -1.0), (b1[a], 1.0)] {
                 let mut nrm = [0.0; 3];
                 nrm[a] = sign;
+                // H lies half a cell to each side of the face
+                let after = s.width(a, p - 1) / (s.width(a, p - 1) + s.width(a, p));
+                let (before, after) = (0.5 * (1.0 - after), 0.5 * after);
                 for iu in b0[u]..b1[u] {
                     for iv in b0[v]..b1[v] {
                         let node = |pa: usize, pu: usize, pv: usize| {
@@ -1289,24 +1481,25 @@ impl Ntff {
                             s.node(q[0], q[1], q[2])
                         };
                         let mut ev: CV = [Cx::default(); 3];
-                        ev[u] = e(u, node(p, iu, iv)).add(e(u, node(p, iu, iv + 1))).scale(0.5);
-                        ev[v] = e(v, node(p, iu, iv)).add(e(v, node(p, iu + 1, iv))).scale(0.5);
+                        ev[u] = field(u, node(p, iu, iv)).add(field(u, node(p, iu, iv + 1))).scale(0.5);
+                        ev[v] = field(v, node(p, iu, iv)).add(field(v, node(p, iu + 1, iv))).scale(0.5);
                         let mut hv: CV = [Cx::default(); 3];
-                        hv[u] = hf(u, node(p - 1, iu, iv)).add(hf(u, node(p, iu, iv))).add(hf(u, node(p - 1, iu + 1, iv))).add(hf(u, node(p, iu + 1, iv))).scale(0.25);
-                        hv[v] = hf(v, node(p - 1, iu, iv)).add(hf(v, node(p, iu, iv))).add(hf(v, node(p - 1, iu, iv + 1))).add(hf(v, node(p, iu, iv + 1))).scale(0.25);
+                        hv[u] = hf(u, node(p - 1, iu, iv)).add(hf(u, node(p - 1, iu + 1, iv))).scale(before).add(hf(u, node(p, iu, iv)).add(hf(u, node(p, iu + 1, iv))).scale(after));
+                        hv[v] = hf(v, node(p - 1, iu, iv)).add(hf(v, node(p - 1, iu, iv + 1))).scale(before).add(hf(v, node(p, iu, iv)).add(hf(v, node(p, iu, iv + 1))).scale(after));
                         let j = cross_c(nrm, hv);
                         let mm = cross_c(nrm, ev).map(|x| x.scale(-1.0));
                         let mut pos = [0.0; 3];
-                        pos[a] = p as f64 * h - centre[a];
-                        pos[u] = (iu as f64 + 0.5) * h - centre[u];
-                        pos[v] = (iv as f64 + 0.5) * h - centre[v];
-                        patches.push((pos, j.map(|x| x.scale(h * h)), mm.map(|x| x.scale(h * h))));
-                        normals.push(nrm);
+                        let area = s.width(u, iu) * s.width(v, iv);
+                        pos[a] = s.lines[a][p] - centre[a];
+                        pos[u] = s.lines[u][iu] + 0.5 * s.width(u, iu) - centre[u];
+                        pos[v] = s.lines[v][iv] + 0.5 * s.width(v, iv) - centre[v];
+                        patches.push((pos, j.map(|x| x.scale(area)), mm.map(|x| x.scale(area))));
+                        normals.push((nrm, area));
                     }
                 }
             }
         }
-        Ok(Ntff { patches, normals, da: h * h, k0: omega / C0, centre, outside })
+        Ok(Ntff { patches, normals, k0: omega / C0, centre, outside })
     }
 
     /// Radiation vectors N = ∫J e^{jk r̂·r'} dA and L = ∫M e^{jk r̂·r'} dA towards unit `rhat`.
@@ -1327,15 +1520,15 @@ impl Ntff {
     pub(crate) fn poynting(&self) -> f64 {
         let crs = |a: CV, b: CV| -> CV { [a[1].mul(b[2]).sub(a[2].mul(b[1])), a[2].mul(b[0]).sub(a[0].mul(b[2])), a[0].mul(b[1]).sub(a[1].mul(b[0]))] };
         let mut p = 0.0;
-        for ((_, j, m), n) in self.patches.iter().zip(&self.normals) {
+        for ((_, j, m), (n, area)) in self.patches.iter().zip(&self.normals) {
             let nc: CV = n.map(|v| Cx::new(v, 0.0));
             let ht = crs(*j, nc); // J × n = H_t (·dA)
             let et = crs(nc, *m); // n × M = E_t (·dA)
             let hc = ht.map(|x| Cx::new(x.re, -x.im));
             let sv = crs(et, hc);
-            p += 0.5 * (sv[0].re * n[0] + sv[1].re * n[1] + sv[2].re * n[2]);
+            p += 0.5 * (sv[0].re * n[0] + sv[1].re * n[1] + sv[2].re * n[2]) / area;
         }
-        p / self.da
+        p
     }
 
     /// Radiation intensity U(θ, φ) [W/sr] = k²/(32π²η)(|L_φ+ηN_θ|²+|L_θ−ηN_φ|²).
