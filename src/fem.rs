@@ -485,7 +485,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
     res.warnings = mesh.warnings.clone();
     res.info.nodes = mesh.nodes.len();
     res.info.elements = mesh.elems.len();
-    res.info.element_size_mm = mesh.h;
+    res.info.element_size_mm = if model.graded_em() { model.em_cell() } else { mesh.h };
     res.info.mass_kg = (0..mesh.elems.len())
         .filter(|&e| mesh.elem_region[e] == crate::mesh::REGION_SOLID)
         .map(|e| mesh.materials[mesh.elem_mat[e] as usize].density * mesh.elem_volume(e) * 1e-9)
@@ -506,7 +506,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
             res.warnings.push(format!("load #{} ({}) is ignored in a {} analysis", it.id, it.load.label(), kind.label()));
         }
     }
-    if kind.requires_enclosure() && !mesh.with_enclosure {
+    if kind.requires_enclosure() && !mesh.with_enclosure && !model.graded_em() {
         bail!("{} needs an enclosure (the surrounding air or fluid region): use add_enclosure / GEOMETRY ▸ Enclosure", kind.label());
     }
 
