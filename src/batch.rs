@@ -899,11 +899,12 @@ pub fn estimate(opts: &Options) -> Result<Value> {
         let spec = motor.motor.as_ref().ok_or_else(|| anyhow!("no motor yet; describe it with set_motor"))?;
         let m = crate::motor::mesh::build(spec)?;
         // each rotor position solved at the same time keeps its matrix and factor; the fields stay in memory
-        let at_once = rayon::current_num_threads().min(m.steps) as f64;
-        let ram = 0.15 + m.nodes.len() as f64 * (at_once * MOTOR_BYTES_PER_NODE + 2.0 * 8.0 * m.steps as f64) / 1e9;
+        let rings = if spec.flux == crate::motor::Flux::Axial { spec.slices as usize } else { 1 };
+        let at_once = rayon::current_num_threads().min(m.steps * rings) as f64;
+        let ram = 0.15 + m.nodes.len() as f64 * (at_once * MOTOR_BYTES_PER_NODE + 2.0 * 8.0 * (m.steps * rings) as f64) / 1e9;
         out["analysis"] = json!(motor.analysis.kind.label());
-        out["elements"] = json!(m.tris.len());
-        out["nodes"] = json!(m.nodes.len());
+        out["elements"] = json!(m.tris.len() * rings);
+        out["nodes"] = json!(m.nodes.len() * rings);
         out["ram_gb"] = json!((ram.max(peak_memory_gb().unwrap_or(0.0)) * 100.0).ceil() / 100.0);
         out["gpu_gb"] = json!(0.0);
         out["gpu_need"] = Value::Null;

@@ -1883,6 +1883,54 @@ fn motor_cases(v: &mut Vec<Case>) {
             out(vec![e(0)?, e(1)?], &r)
         }),
     });
+    v.push(Case {
+        id: "motor_flat_measured",
+        group: "Electromagnetics",
+        title: "Flat motor, 60 slots and 10 poles, two stators: built and measured",
+        source: "C. Corey, thesis, University of Wisconsin-Madison 2019: Tables II, VII and IX; magnet thickness and yoke read from Figure 29. Rings leave out the field lost at the inner and outer edges: the author's own 16 flat slices give 135.2 V",
+        sizes: vec![1.5, 1.0],
+        size_unit: "mesh",
+        quick: false,
+        metrics: vec![m("motor_flat_measured.emf", "phase EMF of one stator at 1800 rpm, RMS", 125.1, "V", 0.10), m("motor_flat_measured.self", "self inductance of one stator", 1.62, "mH", 0.10)],
+        run: Box::new(move |q| {
+            let c = new_core();
+            let a = json!({"flux": "axial", "disc_layout": "double_stator", "slots": 60, "poles": 10, "outer_diameter": 191.7, "inner_diameter": 75.5, "air_gap": 3.8, "magnet_thickness": 13.7, "magnet_arc": 0.66,
+                "remanence": 1.375, "recoil_permeability": 1.011, "rotor_thickness": 0, "slot_width": 2.67, "slot_opening": 2.67, "stator_thickness": 44.5, "yoke_thickness": 19.1, "turns_per_coil": 8, "coil_span": 5, "layers": 2,
+                "current": 0, "speed_rpm": 1800, "steps": 12, "mesh_quality": quality(q)});
+            let r = script(&c, &[("set_motor", a), ("solve", json!({}))])?;
+            out(vec![get(&r, "Back-EMF, first harmonic")? / 2.0 / 2f64.sqrt(), 1e3 * get(&r, "Self inductance")? / 2.0], &r)
+        }),
+    });
+    v.push(Case {
+        id: "motor_buried_measured",
+        group: "Electromagnetics",
+        title: "2004 Prius motor, magnets buried in a V: torque with the rotor held",
+        source: "Oak Ridge National Laboratory TM-2004/247. The magnets' strength (1.041 T) is fitted to the measured voltage of 315.7 V; the published 1.24 T gives 23 % too much",
+        sizes: vec![1.5],
+        size_unit: "mesh",
+        quick: false,
+        metrics: vec![m("motor_buried_measured.t100", "highest torque at 100 A", 158.0, "N·m", 0.10), m("motor_buried_measured.t250", "highest torque at 250 A", 339.0, "N·m", 0.10)],
+        run: Box::new(move |_| {
+            let materials = crate::material::library();
+            let s = crate::motor::MotorSpec {
+                slots: 48, poles: 8, length: 83.6, stacking_factor: 0.97, bore_diameter: 161.93, air_gap: 0.73, magnet_layout: crate::motor::MagnetLayout::V, magnet_width: 18.9, magnet_thickness: 6.5,
+                magnet_depth: 10.96, magnet_v_angle: 145.3, magnet_bridge: 1.43, magnet_spacing: 14.0, remanence: 1.041, stator_yoke_diameter: 269.24, rotor_yoke_diameter: 110.64, yoke_thickness: 20.13,
+                tooth_width: 7.62, slot_opening: 1.93, tip_height: 1.02, turns_per_coil: 9, coil_span: 5, layers: 1, mesh_quality: crate::motor::Quality::Coarse, ..Default::default()
+            };
+            let steel = materials.iter().find(|x| x.name == s.steel).ok_or_else(|| anyhow!("no {}", s.steel))?;
+            let mesh = crate::motor::mesh::build(&s)?;
+            let machine = crate::motor::run::Machine::new(&s, &mesh, steel)?;
+            // direct current through one phase and back through the other two, as in the test
+            let peak = |i: f64| -> Result<f64> {
+                (0..45).map(|k| {
+                    let at = (k as f64 * mesh.divisions as f64 / 180.0).round() as usize;
+                    Ok(machine.torque(&machine.solve(at, [i, -i / 2.0, -i / 2.0], None, crate::fem::Progress::noop())?))
+                }).try_fold(0.0, |a: f64, t: Result<f64>| Ok(a.max(t?)))
+            };
+            let (a, b) = (peak(100.0)?, peak(250.0)?);
+            out(vec![a, b], &json!({"info": {"nodes": mesh.nodes.len()}}))
+        }),
+    });
 }
 
 // ------------------------------------------------------------------ runner

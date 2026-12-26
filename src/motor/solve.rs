@@ -43,6 +43,8 @@ pub struct Field {
     ring: Vec<f64>,
     /// Mean radial × tangential stress in the ring, as torque per length for this part of the section [N].
     torque: f64,
+    /// Force that pulls rotor and stator together across the gap, per length, for this part [N/m].
+    pull: f64,
     pub shift: usize,
     pub newton: usize,
 }
@@ -325,7 +327,7 @@ impl<'a> FieldProblem<'a> {
         }
         // torque from the stress in the ring, averaged over its thickness
         let [r1, r2] = self.mesh.ring_radii;
-        let mut torque = 0.0;
+        let (mut torque, mut pull) = (0.0, 0.0);
         for e in &ring {
             let v: [f64; 6] = std::array::from_fn(|i| if e.dof[i].0 == NONE { 0.0 } else { a[e.dof[i].0 as usize] * e.dof[i].1 });
             for g in gauss_of(&e.p) {
@@ -334,11 +336,12 @@ impl<'a> FieldProblem<'a> {
                 let r = g.at[0].hypot(g.at[1]);
                 let (br, bt) = ((bx * g.at[0] + by * g.at[1]) / r, (by * g.at[0] - bx * g.at[1]) / r);
                 torque += g.w * r * br * bt;
+                pull += g.w * (br * br - bt * bt);
             }
         }
         let nodal = (0..self.mesh.nodes.len()).map(|i| if self.dof[i].0 == NONE { given(i as u32) } else { a[self.dof[i].0 as usize] * self.dof[i].1 }).collect();
         // (r2 − r1) is negative for an outer rotor, whose torque has the opposite sign
-        Ok(Field { a: nodal, ring: a[self.n..].to_vec(), torque: torque / (MU0 * (r2 - r1)), shift, newton })
+        Ok(Field { a: nodal, ring: a[self.n..].to_vec(), torque: torque / (MU0 * (r2 - r1)), pull: pull / (2.0 * MU0 * (r2 - r1).abs()), shift, newton })
     }
 
     /// Flux density at the integration points of triangle t, in its own frame.
@@ -359,6 +362,10 @@ impl<'a> FieldProblem<'a> {
     /// Torque on the rotor per length of the stack [N·m/m], all parts of the section together.
     pub fn torque(&self, f: &Field) -> f64 {
         f.torque * self.mesh.repeats as f64
+    }
+    /// Sum of the forces across the gap per length of the stack [N/m], all parts of the section together.
+    pub fn pull(&self, f: &Field) -> f64 {
+        f.pull * self.mesh.repeats as f64
     }
     /// ∫A dS over each half slot of this part [Wb·m].
     pub fn coil_integrals(&self, f: &Field) -> Vec<[f64; 2]> {

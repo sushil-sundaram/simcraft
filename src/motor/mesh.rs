@@ -4,7 +4,7 @@
 //! the same mesh and the mesh itself makes no cogging. Rotor and stator meet at a ring in the middle of the
 //! air gap whose two circles have equal divisions; the rotor turns by whole divisions.
 
-use super::spec::{MotorSpec, Quality, Rotor};
+use super::spec::{Flux, MotorSpec, Quality, Rotor};
 use super::winding::{gcd, lcm, sector};
 use anyhow::{Context, Result, anyhow, bail};
 use spade::{AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation};
@@ -281,13 +281,21 @@ pub fn suitable_steps(wish: u32, slots: u32, poles: u32) -> u32 {
     (0..).flat_map(|d| [wish + d, wish.saturating_sub(d)]).find(|&n| n >= 5 && gcd(n, m) == 1).unwrap_or(wish)
 }
 
+/// A flat motor's mesh is that of its middle ring.
 pub fn build(s: &MotorSpec) -> Result<MotorMesh> {
+    if s.flux == Flux::Axial {
+        s.check()?;
+        return build_part(&s.ring(s.slices / 2).1, false);
+    }
     build_part(s, false)
 }
 
 /// `whole`: the full section even if it repeats.
 pub fn build_part(s: &MotorSpec, whole: bool) -> Result<MotorMesh> {
-    s.check()?;
+    // a ring's limits are those of the motor it belongs to
+    if s.slice.is_none() {
+        s.check()?;
+    }
     let q = match s.mesh_quality {
         Quality::Coarse => 1.5,
         Quality::Normal => 1.0,
@@ -317,7 +325,10 @@ pub fn build_part(s: &MotorSpec, whole: bool) -> Result<MotorMesh> {
     let [p1, p2, p3, p4] = slot.p;
     let ry = slot.r_yoke;
     let m = |p: [f64; 2]| [p[0], -p[1]];
-    let hs = (s.tooth_width / 5.0).min(s.yoke_thickness / 4.0) * q;
+    // the narrow teeth near the middle of a flat motor get fewer triangles across, and the slots larger ones
+    let wide = if s.slice.is_some() { s.slot_width / 10.0 } else { 0.0 };
+    let hs = (s.tooth_width / 5.0).max(wide.min(s.tooth_width / 2.0)).min(s.yoke_thickness / 4.0) * q;
+    let inside = hs.max(2.0 * wide * q);
     let hb = hg.min(s.slot_opening / 6.0 * q).min(s.tip_height / 2.0 * q.min(1.0));
     let t1 = p1[1].atan2(p1[0]);
     let t4 = p4[1].atan2(p4[0]);
@@ -362,7 +373,7 @@ pub fn build_part(s: &MotorSpec, whole: bool) -> Result<MotorMesh> {
         let edge = if (p4[0] - p3[0]).abs() < 1e-9 { f64::INFINITY } else { on(p3, p4) };
         if y < edge { Region::Coil { slot: 0, h: (c[1] > 0.0) as u8 } } else { Region::StatorSteel }
     };
-    let cell = triangulate(o, hs * hs * 0.6, d * d * 0.02, steel).context("stator")?;
+    let cell = triangulate(o, inside * inside * 0.6, d * d * 0.02, steel).context("stator")?;
     let ns = (s.slots / repeats) as usize;
     let (mut nodes, mut tris, mut region) = around(&cell, pitch, ns, repeats == 1, |r, k| match r {
         Region::Coil { h, .. } => Region::Coil { slot: k as u16, h },
@@ -373,41 +384,43 @@ pub fn build_part(s: &MotorSpec, whole: bool) -> Result<MotorMesh> {
     // ---- one pole pitch, the magnet in the middle
     let pole = TAU / s.poles as f64;
     let hp = pole / 2.0;
-    let ha = hp * s.magnet_arc;
-    let touching = s.magnet_arc >= 1.0;
-    let gap = if touching { f64::INFINITY } else { (hp - ha) * rm.min(rr) * 2.0 };
-    let hm = (s.magnet_thickness / 4.0 * q).min(rm * pole / 12.0 * q);
-    let he = hg.min(gap / 2.0);
-    let hr = ((rr - rsh).abs() / 4.0 * q).min(rr * pole / 8.0 * q);
-    let hrm = hm.min(gap.max(hm / 6.0));
-    let mut o = Outline::default();
-    o.arc_n(r1, -hp, hp, divisions / s.poles as usize);
-    let radii: Vec<f64> = graded(r1, rm, d, he).into_iter().chain(graded(rm, rr, he, hrm).into_iter().skip(1)).chain(graded(rr, rsh, hrm, hr).into_iter().skip(1)).collect();
-    o.side(-hp, &radii);
-    o.side(hp, &radii);
-    o.arc(rm, -ha, ha, hg);
-    if touching {
-        o.arc(rr, -hp, hp, hrm);
-    } else {
-        for f in [-1.0, 1.0] {
-            o.ray(f * ha, &graded(rm, rr, he, hrm));
-            o.arc(rr, f * ha, f * hp, hrm);
-        }
-        o.arc(rr, -ha, ha, hrm);
-    }
-    o.arc(rsh, -hp, hp, hr);
-    let iron = |c: [f64; 2]| {
-        let (r, t) = (c[0].hypot(c[1]), c[1].atan2(c[0]).abs());
-        if out * (r - rr) < 0.0 {
-            Region::RotorSteel
-        } else if out * (r - rm) < 0.0 && t < ha {
-            Region::Magnet { pole: 0 }
+    let cell = if s.buried() { buried_pole(s, q, d, divisions / s.poles as usize, r1, hg)? } else {
+        let ha = hp * s.magnet_arc;
+        let touching = s.magnet_arc >= 1.0;
+        let gap = if touching { f64::INFINITY } else { (hp - ha) * rm.min(rr) * 2.0 };
+        let hm = (s.magnet_thickness / 4.0 * q).min(rm * pole / 12.0 * q);
+        let he = hg.min(gap / 2.0);
+        let hr = ((rr - rsh).abs() / 4.0 * q).min(rr * pole / 8.0 * q);
+        let hrm = hm.min(gap.max(hm / 6.0));
+        let mut o = Outline::default();
+        o.arc_n(r1, -hp, hp, divisions / s.poles as usize);
+        let radii: Vec<f64> = graded(r1, rm, d, he).into_iter().chain(graded(rm, rr, he, hrm).into_iter().skip(1)).chain(graded(rr, rsh, hrm, hr).into_iter().skip(1)).collect();
+        o.side(-hp, &radii);
+        o.side(hp, &radii);
+        o.arc(rm, -ha, ha, hg);
+        if touching {
+            o.arc(rr, -hp, hp, hrm);
         } else {
-            Region::Air
+            for f in [-1.0, 1.0] {
+                o.ray(f * ha, &graded(rm, rr, he, hrm));
+                o.arc(rr, f * ha, f * hp, hrm);
+            }
+            o.arc(rr, -ha, ha, hrm);
         }
+        o.arc(rsh, -hp, hp, hr);
+        let iron = |c: [f64; 2]| {
+            let (r, t) = (c[0].hypot(c[1]), c[1].atan2(c[0]).abs());
+            if out * (r - rr) < 0.0 {
+                Region::RotorSteel
+            } else if out * (r - rm) < 0.0 && t < ha {
+                Region::Magnet { pole: 0 }
+            } else {
+                Region::Air
+            }
+        };
+        let hc = hr.max(hm);
+        triangulate(o, hc * hc * 0.6, d * d * 0.02, iron).context("rotor")?
     };
-    let hc = hr.max(hm);
-    let cell = triangulate(o, hc * hc * 0.6, d * d * 0.02, iron).context("rotor")?;
     let np = (s.poles / repeats) as usize;
     let (rn, rt, rg) = around(&cell, pole, np, repeats == 1, |r, k| match r {
         Region::Magnet { .. } => Region::Magnet { pole: k as u16 },
@@ -474,6 +487,71 @@ pub fn build_part(s: &MotorSpec, whole: bool) -> Result<MotorMesh> {
     }
     debug_assert_eq!(s.rotor == Rotor::Inner, out > 0.0);
     Ok(mesh)
+}
+
+/// One pole pitch of a rotor with magnets in pockets inside its iron. `d` and `n`: size and number of the ring's divisions.
+fn buried_pole(s: &MotorSpec, q: f64, d: f64, n: usize, r1: f64, hg: f64) -> Result<Cell> {
+    let p = s.pocket()?;
+    let [_, rm, _, _, rsh] = s.radii();
+    let hp = PI / s.poles as f64;
+    let t = s.magnet_thickness;
+    let bridge = rm - p.top;
+    let hm = (t / 4.0).min((p.to - p.from) / 4.0) * q;
+    let hb = (bridge / 2.0 * q.min(1.0)).min(hm);
+    // points on the pitch's sides and the shaft stay as they are, so they must be as close as the pocket is
+    let to_side = |c: [f64; 2]| c[0] * hp.sin() - c[1] * hp.cos();
+    let foot = p.at(p.to, t);
+    let beside = to_side(p.corner).min(to_side(foot));
+    let hr = ((rm - rsh) / 5.0 * q).min(rm * hp / 4.0 * q);
+    let hs = hr.min(0.8 * beside).max(d);
+    let mut o = Outline::default();
+    o.arc_n(r1, -hp, hp, n);
+    let radii: Vec<f64> = graded(r1, rm, d, hg).into_iter().chain(graded(rm, rsh, hg, hs).into_iter().skip(1)).collect();
+    o.side(-hp, &radii);
+    o.side(hp, &radii);
+    o.arc(rm, -hp, hp, hg.min(bridge * 0.7));
+    o.arc(rsh, -hp, hp, hr.min(0.8 * (p.low[0] - rsh)));
+    for f in [|c: [f64; 2]| c, |c: [f64; 2]| [c[0], -c[1]]] {
+        o.line(f(p.at(p.from, 0.0)), f(p.at(p.to, 0.0)), hm);
+        o.line_graded(f(p.at(p.to, 0.0)), f(p.end), hm, hb);
+        if p.corner != p.end {
+            let a = |c: [f64; 2]| f(c)[1].atan2(c[0]);
+            o.arc(p.top, a(p.end), a(p.corner), hb);
+        }
+        o.line_graded(f(p.corner), f(foot), hb, hm);
+        o.line(f(foot), f(p.at(p.to, 0.0)), hm);
+        o.line(f(p.at(p.from, t)), f(foot), hm);
+        if p.lean > 0.0 {
+            o.line(f(p.at(p.from, 0.0)), f(p.at(p.from, t)), hm);
+            o.line(f(p.at(p.from, t)), f(p.low), hm);
+            if p.low[1] > 0.0 {
+                o.line(f(p.low), f(p.at(p.from, 0.0)), hm);
+            }
+        }
+    }
+    let (sin, cos) = p.lean.sin_cos();
+    let region = |c: [f64; 2]| {
+        let (r, y) = (c[0].hypot(c[1]), c[1].abs());
+        if r > rm {
+            return Region::Air;
+        }
+        let along = (c[0] - p.apex) * sin + y * cos;
+        let below = -(c[0] - p.apex) * cos + y * sin;
+        if below < 0.0 || below > t || y < p.low[1] {
+            return Region::RotorSteel;
+        }
+        if along < p.from {
+            return Region::Air;
+        }
+        if along < p.to {
+            return Region::Magnet { pole: 0 };
+        }
+        // the pocket's end: below the bridge and on the magnet's side of its last line
+        let inside = (p.corner[0] - foot[0]) * (y - foot[1]) - (p.corner[1] - foot[1]) * (c[0] - foot[0]) < 0.0;
+        if r < p.top && inside { Region::Air } else { Region::RotorSteel }
+    };
+    let hc = hr.max(hm);
+    triangulate(o, hc * hc * 0.6, d * d * 0.02, region).context("rotor")
 }
 
 /// Shape functions and their derivatives at an integration point; w includes the area.
