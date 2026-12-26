@@ -63,3 +63,8 @@ pub mod topo;
 pub mod ui;
 pub mod vibration;
 pub mod vtk;
+
+/// The user's own folder, on every system.
+pub fn home() -> Option<std::path::PathBuf> {
+    std::env::home_dir().filter(|h| !h.as_os_str().is_empty())
+}

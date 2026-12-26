@@ -12,7 +12,7 @@ cargo build --release
 ./target/release/simcraft mcp        # MCP server (stdio)
 ```
 
-📖 **[User Guide](docs/USER_GUIDE.md)** · 🗺 **[Roadmap](docs/ROADMAP.md)** — installation, every analysis, loads, results, GPU compute,
+📖 **[User Guide](docs/USER_GUIDE.md)** · 🎯 **[How accurate is it?](docs/ACCURACY.md)** · 🗺 **[Roadmap](docs/ROADMAP.md)** — installation, every analysis, loads, results, GPU compute,
 the local-AI Planner and MCP setup.
 
 ## Highlights

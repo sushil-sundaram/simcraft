@@ -91,6 +91,7 @@ loads from motion, whole-robot check, print warping, boards, more motors, drop t
 | P4.8 | Board bending: a layered plate on the imported board's outline with the real copper share of each layer, for even heat, a warmer side or a thermal solution; bow and twist by IPC-TM-650; `board_bending` (`tests/board_bending.rs`: one-sided copper within 1 % of theory, half-covered within 5 % of a 3D solve). Imported traces in the broadband solver came with P4.8a | done |
 | P4.9 | More motors: magnets buried flat or in a V, the current angle of most torque, flat (axial-flux) motors as rings; `set_motor` (`tests/motor.rs`, `examples/buried_magnet_motor.yaml`, `examples/flat_motor.yaml`). Prius torque within 8.2 % with magnets fitted to its voltage; a built flat motor's voltage 8 % high, a second one 22 % above a 3D solution | done |
 | P4.10 | Drop test: a part hits a hard floor, stepped through time; yielding, permanent bending, force on the floor, further corners, flights jumped over; `drop_test` (`tests/drop.rs`, `examples/drop_test.yaml`). Rods shot at a wall: length within 3.7 %, foot within 1 % at 275 m/s and 9 % narrow at 373 m/s. No cracking | done |
+| P4.11 | Downloads: GitHub builds SimCraft for Linux, Windows and macOS (`.github/workflows/downloads.yml`), a version tag makes a draft release; accuracy page `docs/ACCURACY.md` from `simcraft bench`. Windows and macOS not tried by hand; nothing is released yet | done |
 
 Later: high-permeability magnetostatics,
 AC power integrity, component 3D models, benchmark results published with each release.

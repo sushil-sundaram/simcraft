@@ -29,6 +29,13 @@ drive it for you.
 
 ## 1. Installing and starting
 
+**Ready-made programs** for Linux (x86-64), Windows (x86-64) and macOS (Apple silicon) will be on the
+[releases page](https://github.com/sushil-sundaram/simcraft/releases) once the first release is out. Unpack the file and start
+`simcraft`. GitHub builds the Windows and macOS programs and runs part of the accuracy checks on them, but **nobody has tried
+them by hand**. They are not signed, so the system asks before the first start.
+
+**From source:**
+
 ```bash
 git clone https://github.com/sushil-sundaram/simcraft
 cd simcraft
@@ -1746,17 +1753,18 @@ elements (simply supported and clamped plates vs Kirchhoff theory, plate frequen
 roof, pinched cylinder, a STEP sheet vs the same plates, a sheet bonded into a solid),
 plate-with-hole stress concentration, Lamé thick cylinder, pipe-wall conduction and rod bending frequency (boundary-fitted), lid-driven cavity (Ghia), natural convection (de Vahl Davis), LVEL turbulent
 channel friction (Dean), conjugate-heat energy balance, contact reactions, cylindrical stress paths and Richardson mesh-convergence extrapolation) and the GPU solver against the CPU. See the README for the
-numbers.
+numbers, and **[How accurate is SimCraft?](ACCURACY.md)** for every benchmark with its reference, difference and source,
+and for the comparisons that came out badly.
 
 ### Benchmark suite (`simcraft bench`)
 
-`simcraft bench` runs 57 reference cases — NAFEMS LE1 and T4, closed-form structural (including
+`simcraft bench` runs 60 reference cases — NAFEMS LE1 and T4, closed-form structural (including
 large-deflection elastica and rubber, and shells: Kirchhoff plate, Scordelis–Lo roof, pinched cylinder), thermal and eddy-current /
 electromagnetic problems, Ghia / de Vahl Davis / Dean flows, waveguide and dipole fields, a measured motor, KiCad copper,
 cylindrical paths and convergence checks — each at several element sizes, and writes `bench-out/bench.json` and a self-contained
-`bench-out/bench.html`: per case the reference and its source, value, error, unknowns and time per
+`bench-out/bench.html` (and `bench.md`, the accuracy page): per case the reference and its source, value, error, unknowns and time per
 mesh, the observed convergence order, and a log-log plot of error against unknowns with the pass
-tolerance. `--quick` runs the 40 cheap cases at one size (≈ 50 s; CI runs it on every change and
+tolerance. `--quick` runs the 41 cheap cases at one size (about a minute or two; CI runs it on every change and
 fails if a case leaves its tolerance), `--filter thermal` selects by id or group.
 
 **Comparing with another solver** (Ansys, COMSOL, Abaqus …): `simcraft bench --template > ansys.json`
