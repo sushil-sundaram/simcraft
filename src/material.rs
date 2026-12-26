@@ -407,6 +407,8 @@ pub fn library() -> Vec<Material> {
         // unless the body has a build direction. Along the layers: the strength between them is 55-60 % of it
         m("PETG (printed)", 2.0, 0.38, 1270.0, 22.0, 22.0, 0.20, 6.0e-5, 1200.0).em(3.0, 1e-14, 1.0).loss(0.01).price(1000.0).along_layers(38.0),
         m("ASA (printed)", 2.0, 0.35, 1070.0, 20.0, 20.0, 0.18, 9.5e-5, 1300.0).em(3.2, 1e-14, 1.0).loss(0.01).price(1600.0).along_layers(35.0),
+        // makers' data sheets for printed PLA: 35-52 MPa along the layers, 21-40 MPa between them, 2.1-3.4 GPa
+        m("PLA (printed)", 2.5, 0.36, 1240.0, 25.0, 25.0, 0.13, 6.8e-5, 1800.0).em(3.0, 1e-14, 1.0).loss(0.01).price(1000.0).along_layers(40.0),
         m("PTFE (Teflon)", 0.5, 0.46, 2200.0, 12.0, 25.0, 0.25, 1.2e-4, 1000.0).em(2.1, 1e-16, 1.0).loss(0.0002).price(2500.0),
         m("FR-4 (PCB laminate)", 22.0, 0.14, 1850.0, 300.0, 300.0, 0.3, 1.4e-5, 1100.0).em(4.4, 1e-14, 1.0).loss(0.02),
         m("Carbon Fiber (quasi-iso)", 70.0, 0.10, 1600.0, 600.0, 600.0, 5.0, 2.0e-6, 1000.0).em(10.0, 1e4, 1.0).price(8000.0),
@@ -433,6 +435,8 @@ pub fn find(lib: &[Material], name: &str) -> Option<Material> {
     let n = name.to_lowercase();
     lib.iter()
         .find(|m| m.name.to_lowercase() == n)
+        // "PLA" means "PLA Plastic", not "ABS Plastic"
+        .or_else(|| lib.iter().find(|m| m.name.to_lowercase().starts_with(&n)))
         .or_else(|| lib.iter().find(|m| m.name.to_lowercase().contains(&n)))
         .cloned()
 }

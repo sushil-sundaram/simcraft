@@ -56,6 +56,21 @@ fn noise(seed: u64) -> f64 {
     (0..12).map(|_| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s >> 11) as f64 / (1u64 << 53) as f64 }).sum::<f64>() - 6.0
 }
 
+/// Bars of printed PLA that break 20 % later than the library says, in both directions.
+#[test]
+fn pla_bars_correct_printed_pla() {
+    let l = Log::new("pla");
+    let rec = |id: String, direction: &str, mpa: f64| {
+        call(&l.c, "record_test", json!({"path": l.file, "id": id, "bar": {"direction": direction}, "material": "PLA (printed)", "value": force(mpa, 4.0), "unit": "N"}));
+    };
+    for i in 0..5 {
+        rec(format!("flat {i}"), "flat", 48.0 * (1.0 + 0.02 * noise(i)));
+        rec(format!("upright {i}"), "upright", 30.0 * (1.0 + 0.02 * noise(i + 50)));
+    }
+    let r = call(&l.c, "fit_to_tests", json!({"path": l.file, "material": "PLA (printed)"}));
+    assert_eq!(r["material"], "PLA (printed) (tested)", "{r:#}");
+}
+
 #[test]
 fn records_are_kept_as_given() {
     let l = Log::new("records");

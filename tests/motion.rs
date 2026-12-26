@@ -143,7 +143,7 @@ fn shaking_and_wrong_input_are_told() {
 #[test]
 fn plastics_do_not_outlive_their_strength() {
     let lib = simcraft::material::library();
-    for name in ["PLA Plastic", "PETG (printed)", "ABS Plastic", "Nylon PA12"] {
+    for name in ["PLA Plastic", "PLA (printed)", "PETG (printed)", "ABS Plastic", "Nylon PA12"] {
         let m = simcraft::material::find(&lib, name).unwrap();
         let c = m.sn_curve();
         let at = |n: f64| c.sigma_f * (2.0 * n).powf(c.b);
