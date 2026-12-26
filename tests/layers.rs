@@ -30,6 +30,12 @@ fn near(a: f64, b: f64) {
 }
 
 #[test]
+fn printed_pla_is_judged_by_its_layers() {
+    near(lowest(&pulled(json!({"material": "PLA (printed)", "build_direction": "+z"}))), 4.0);
+    near(lowest(&pulled(json!({"material": "PLA (printed)", "build_direction": "x"}))), 2.5);
+}
+
+#[test]
 fn a_bar_is_strongest_pulled_along_its_layers() {
     near(lowest(&pulled(json!({}))), 2.2); // no direction: the strength between layers everywhere
     near(lowest(&pulled(json!({"build_direction": "+z"}))), 3.8);

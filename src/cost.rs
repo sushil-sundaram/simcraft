@@ -357,10 +357,13 @@ mod tests {
     #[test]
     fn printed_materials() {
         let lib = crate::material::library();
-        for (n, e, nu, rho, s) in [("PETG (printed)", 2.0, 0.38, 1270.0, 22.0), ("ASA (printed)", 2.0, 0.35, 1070.0, 20.0)] {
+        for (n, e, nu, rho, s, along) in [("PETG (printed)", 2.0, 0.38, 1270.0, 22.0, 38.0), ("ASA (printed)", 2.0, 0.35, 1070.0, 20.0, 35.0), ("PLA (printed)", 2.5, 0.36, 1240.0, 25.0, 40.0)] {
             let m = crate::material::find(&lib, n).unwrap();
             assert_eq!((m.youngs_modulus_gpa, m.poisson_ratio, m.density, m.yield_strength_mpa), (e, nu, rho, s));
+            assert_eq!(m.strength_along_layers_mpa, Some(along));
             assert!(m.price_per_kg.is_some());
         }
+        // not "ABS Plastic", which also contains "pla"
+        assert_eq!(crate::material::find(&lib, "PLA").unwrap().name, "PLA Plastic");
     }
 }

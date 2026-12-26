@@ -364,8 +364,10 @@ app, **✏ New / edit material…** shows `hyperelastic model` (`neo_hookean`, `
 
 ### Printed parts: strength by layer direction
 
-A printed part holds less where a load pulls its layers apart. **PETG (printed)** and **ASA (printed)** carry two strengths:
-the yield strength is the one between layers (22 and 20 MPa), and `strength_along_layers_mpa` the one along them (38 and 35 MPa).
+A printed part holds less where a load pulls its layers apart. **PETG (printed)**, **ASA (printed)** and **PLA (printed)** carry two
+strengths: the yield strength is the one between layers (22, 20 and 25 MPa), and `strength_along_layers_mpa` the one along them
+(38, 35 and 40 MPa). **PLA Plastic** is solid, moulded PLA with one strength of 50 MPa: do not use it for prints. PLA brands
+differ a lot (data sheets give 21 to 40 MPa between layers), so test your own.
 
 1. Give the body such a material and set **Printed** to the side that is up on the print bed (**GEOMETRY**, the body's
    form; MCP: `build_direction` of `edit_body`, `"+x"` to `"-z"` or a vector).
@@ -1358,7 +1360,7 @@ with the reason. Each outcome is a full optimisation of seconds to several minut
 - The mix's material goes to the design bodies, and to keep bodies made of the same material. A steel insert stays steel.
 - The STL, density and (if ticked) STEP files are in `<project>-outcomes/`. **Stop** keeps what is finished, and the
   next run into the same folder goes on from there. Anything that changes a shape solves it again; a price or rate never does.
-- **PETG (printed)** and **ASA (printed)** are weaker between layers than along them. A mix with `process: fdm` is judged by
+- **PETG (printed)**, **ASA (printed)** and **PLA (printed)** are weaker between layers than along them. A mix with `process: fdm` is judged by
   its print `direction` (see [Printed parts](#printed-parts-strength-by-layer-direction)). For filled plastics such as PETG-CF,
   enter your supplier's values with `define_material`.
 
