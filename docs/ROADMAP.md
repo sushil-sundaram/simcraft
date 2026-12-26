@@ -81,6 +81,7 @@ loads from motion, whole-robot check, print warping, boards, more motors, drop t
 | # | Item | State |
 |---|---|---|
 | P4.0 | The stiffest shape keeps a link to a load that is hardly worth its weight (`tests/design_space.rs`); the broadband EM tests take 50 s instead of several minutes with the same results. The eddy-current tests are as slow as before: a looser inner solve gained nothing | done |
+| P4.8a | Board emissions: the tracks, zones, pads and vias of a KiCad board are conductors in Broadband EM, on a grid with thin cells through the board and growing cells in the air; broadband runs on the GPU (`tests/board_em.rs`) | done |
 | P4.1 | Real tests correct the material: a test kit to print, a list of measurements, factors on stiffness, strengths and cooling that must beat plain SimCraft on tests held back, a learned effect of the shape, the 90 % range in results, and what to test next; `make_test_kit`, `record_test`, `fit_to_tests`, `suggest_test` (`tests/tested.rs`) | done |
 | P4.2 | Motor warm-up over time: heat stored in copper, iron, magnets and housing in the stator's section, time to the winding's limit, continuous current and torque, and the peaks of a repeated work cycle; `set_motor` with `housing_mass` and `cycle` (`tests/warm_up.rs`) | done |
 | P4.3 | Gears and bearings by numbers: straight-toothed pairs and planetary stages (root stress by the ISO 6336 method less the load's compression, contact pressure, efficiency, size, mass, STL), bought gearboxes by datasheet, bearing life by ISO 281; `design_gears`, `bearing_life`. Root stress within 8 % of a fine 2D solve on 11 gears and 7 % of SimCraft's 3D solve. Fitted meshes no longer keep cells that are inside out within (`tests/gears.rs`) | done |
@@ -88,7 +89,7 @@ loads from motion, whole-robot check, print warping, boards, more motors, drop t
 | P4.5 | Loads from motion: forces and moments over time at faces (CSV or JSON), stresses added up from one solve per component, worst moments, rainflow cycles with Miner's rule at every point, printed layers judged along and between, warning when the motion shakes the part; `motion_fatigue` (`tests/motion.rs`, `examples/swinging_arm.yaml`) | done |
 | P4.7 | Print warping: the part built up layer by layer, held by the bed, cooled and let go; corner lift, shrinkage, pull of the bed, the shape bent the other way as STL, a factor from a measured lift; `print_warp` (`tests/warp.rs`, `examples/print_warping.yaml`). Exact strips within 2–3 %; not yet compared with a print | done |
 
-Later: high-permeability magnetostatics, imported PCB traces in the FDTD grid,
+Later: high-permeability magnetostatics,
 AC power integrity, component 3D models, benchmark results published with each release.
 
 See also the **Platform, Security, UX & Architecture track** below (`P2.S`, `P2.A1`, `P2.A2`, `P2.U`, `P2.W`; checklist in `todo.md`) — `P2.S` and `P2.A1` are prerequisites before `P2.3` (STEP) and `P2.5` (octree).
@@ -231,7 +232,7 @@ Trilinear hex-mesh point locator and straight-line path sampling (`Mesh::locate_
   Validated: 145 mm dipole Rin 70.6 Ω at resonance, D 2.2 dBi, radiated = delivered within 1.6 %;
   microstrip Z₀ within 4 % and εeff within 5 % of Hammerstad–Jensen; patch resonance within 5 % of the
   cavity model; ground-plane gain 3.5–5 dB (≤ 6 dB by image theory). **Not done**: S-parameters of the
-  waveguide (RF Port) feeds and the matched-waveguide S11 check; broadband runs are CPU-only.
+  waveguide (RF Port) feeds and the matched-waveguide S11 check; broadband runs are CPU-only (since P4.8a also on the GPU).
 
 ### P2.7 Electronics-cooling components (M)
 

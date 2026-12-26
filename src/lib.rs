@@ -3,6 +3,7 @@
 pub mod assistant;
 pub mod batch;
 pub mod bench;
+pub mod board_em;
 pub mod broadband;
 pub mod brep;
 pub mod bridge;

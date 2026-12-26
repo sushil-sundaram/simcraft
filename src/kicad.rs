@@ -170,6 +170,26 @@ pub struct Footprint {
     pub hi: P2,
 }
 
+/// A piece of copper of one net, in board coordinates [mm].
+#[derive(Debug, Clone)]
+pub struct Copper {
+    /// Pieces with the same number belong together; copper without a net has a number of its own.
+    pub net: u32,
+    /// Copper layers it lies on, top first.
+    pub layers: Vec<usize>,
+    pub shape: CopperShape,
+    /// A filled zone: it leaves room for everything else.
+    pub fill: bool,
+    /// A via or plated hole: joins its layers.
+    pub barrel: bool,
+}
+#[derive(Debug, Clone)]
+pub enum CopperShape {
+    Area(Vec<[f64; 2]>),
+    /// From, to, width.
+    Line([f64; 2], [f64; 2], f64),
+}
+
 /// Imported board: outline, stack-up and copper coverage maps.
 #[derive(Debug)]
 pub struct PcbData {
@@ -180,6 +200,9 @@ pub struct PcbData {
     pub thickness: f64,
     /// copper layers: name, thickness [mm]
     pub layers: Vec<(String, f64)>,
+    /// height of each copper layer above the bottom face [mm]: the insulation between them has its true thickness
+    pub heights: Vec<f64>,
+    pub copper: Vec<Copper>,
     pub footprints: Vec<Footprint>,
     /// raster: pixel size [mm], dims
     pub res: f64,
@@ -454,6 +477,32 @@ fn pad_geometry(fx: f64, fy: f64, frot: f64, pad: &Sx) -> Option<PadGeo> {
     }
 }
 
+/// Height of each copper layer above the bottom face, from the insulation between them; evenly spread when the file has
+/// no usable stack-up.
+fn layer_heights(stack: Option<&Sx>, layers: &[(String, f64)], thickness: f64) -> Vec<f64> {
+    let nl = layers.len();
+    let (top, bottom) = (layers[0].1, layers[nl - 1].1);
+    if nl == 1 {
+        return vec![thickness - top];
+    }
+    let mut gaps = vec![0.0; nl - 1];
+    let mut above = None;
+    for l in stack.iter().flat_map(|s| s.all("layer")) {
+        if let Some(i) = layers.iter().position(|x| Some(x.0.as_str()) == l.atom(1)) {
+            above = Some(i);
+        } else if let Some(g) = above.and_then(|i| gaps.get_mut(i)) {
+            *g += l.all("thickness").filter_map(|t| t.num(1)).sum::<f64>();
+        }
+    }
+    let room = thickness - top - bottom;
+    let total: f64 = gaps.iter().sum();
+    if gaps.iter().any(|g| !(*g > 0.0)) || (total / room - 1.0).abs() > 0.15 {
+        return (0..nl).map(|i| bottom + room * (nl - 1 - i) as f64 / (nl - 1) as f64).collect();
+    }
+    let mut z = bottom + total + (room - total) / 2.0;
+    std::iter::once(z).chain(gaps.iter().map(|g| { z -= g; z })).collect()
+}
+
 impl PcbData {
     pub fn load(path: &str) -> Result<PcbData> {
         let meta = std::fs::metadata(path).map_err(|e| anyhow!("reading {path}: {e}"))?;
@@ -509,6 +558,8 @@ impl PcbData {
         }
         let thickness = root.get("general").and_then(|g| g.get("thickness")).and_then(|t| t.num(1)).filter(|t| *t > 0.0).unwrap_or(if stack_total > 0.2 { stack_total } else { 1.6 });
         let layers: Vec<(String, f64)> = layer_names.iter().map(|n| (n.clone(), cu_t.get(n).copied().filter(|t| *t > 0.0).unwrap_or(0.035))).collect();
+
+        let heights = layer_heights(root.get("setup").and_then(|s| s.get("stackup")), &layers, thickness);
 
         // ---- outline
         let mut pieces: Vec<Vec<P2>> = Vec::new();
@@ -674,6 +725,69 @@ impl PcbData {
         }
         let loops: Vec<Vec<P2>> = loops.into_iter().map(|l| l.into_iter().map(tf).collect()).collect();
 
+        // ---- copper by net
+        let table: BTreeMap<String, String> = root.all("net").filter_map(|n| Some((n.atom(1)?.to_string(), n.atom(2).unwrap_or("").to_string()))).collect();
+        let index = |names: &[String]| -> Vec<usize> {
+            let mut v: Vec<usize> = names
+                .iter()
+                .flat_map(|n| match n.as_str() {
+                    "*.Cu" => (0..layers.len()).collect(),
+                    "F&B.Cu" => vec![0, layers.len() - 1],
+                    n => layers.iter().position(|l| l.0 == n).into_iter().collect::<Vec<_>>(),
+                })
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let mut nets: BTreeMap<String, u32> = BTreeMap::new();
+        let mut copper: Vec<Copper> = Vec::new();
+        let mut alone = u32::MAX / 2;
+        let mut net_of = |s: &Sx| match dc::net_name(s, &table).filter(|n| !n.is_empty()) {
+            Some(n) => {
+                let next = nets.len() as u32;
+                *nets.entry(n).or_insert(next)
+            }
+            None => {
+                alone += 1;
+                alone
+            }
+        };
+        let line = |a: P2, b: P2, w: f64| CopperShape::Line(tf(a), tf(b), w);
+        for s in root.all("segment").chain(root.all("arc")) {
+            let (Some(a), Some(b), Some(w)) = (s.xy("start"), s.xy("end"), s.get("width").and_then(|w| w.num(1))) else { continue };
+            let (a, b) = ([a.0, a.1], [b.0, b.1]);
+            let pts = s.xy("mid").map_or(vec![a, b], |m| arc_points(a, [m.0, m.1], b));
+            let (net, on) = (net_of(s), index(&[s.str_of("layer").unwrap_or("F.Cu").to_string()]));
+            copper.extend(pts.windows(2).map(|p| Copper { net, layers: on.clone(), shape: line(p[0], p[1], w), fill: false, barrel: false }));
+        }
+        for z in root.all("zone") {
+            let net = net_of(z);
+            for fp in z.all("filled_polygon") {
+                let layer = fp.str_of("layer").map(String::from).or_else(|| z.layers().first().cloned()).unwrap_or_default();
+                let pts: Vec<P2> = fp.get("pts").map(|p| p.all("xy").filter_map(|q| Some(tf([q.num(1)?, q.num(2)?]))).collect()).unwrap_or_default();
+                copper.push(Copper { net, layers: index(&[layer]), shape: CopperShape::Area(pts), fill: true, barrel: false });
+            }
+        }
+        for fp in &footprints_sx {
+            let (fx, fy, frot) = fp.xy("at").unwrap_or((0.0, 0.0, 0.0));
+            for pad in fp.all("pad") {
+                let on = index(&pad.layers());
+                let Some(geo) = pad_geometry(fx, fy, frot, pad).filter(|_| !on.is_empty() && pad.atom(2) != Some("np_thru_hole")) else { continue };
+                let shape = match geo {
+                    PadGeo::Poly(p) => CopperShape::Area(p.into_iter().map(tf).collect()),
+                    PadGeo::Capsule(a, b, w) => line(a, b, w),
+                };
+                copper.push(Copper { net: net_of(pad), barrel: on.len() > 1 && pad.get("drill").is_some(), layers: on, shape, fill: false });
+            }
+        }
+        for v in root.all("via") {
+            let (Some((x, y, _)), Some(d)) = (v.xy("at"), v.get("size").and_then(|s| s.num(1))) else { continue };
+            let on = index(&v.layers());
+            let (l0, l1) = (on.first().copied().unwrap_or(0), on.last().copied().unwrap_or(layers.len() - 1));
+            copper.push(Copper { net: net_of(v), layers: (l0..=l1).collect(), shape: line([x, y], [x, y], d), fill: false, barrel: true });
+        }
+
         // ---- rasterise copper
         let area = size[0] * size[1];
         let mut res = (area / 4.0e6).sqrt().max(0.05).max(0.1f64.min(area.sqrt() / 50.0));
@@ -760,7 +874,7 @@ impl PcbData {
                 Footprint { lo: [a[0].min(b[0]), a[1].min(b[1])], hi: [a[0].max(b[0]), a[1].max(b[1])], ..f }
             })
             .collect();
-        Ok(PcbData { path: path.to_string(), loops, size, thickness, layers, footprints, res, nx, ny, sat, via_sat, copper_fraction, n_vias: vias.len(), n_tracks, warnings, frame: [fx0, fy1] })
+        Ok(PcbData { path: path.to_string(), loops, size, thickness, layers, heights, copper, footprints, res, nx, ny, sat, via_sat, copper_fraction, n_vias: vias.len(), n_tracks, warnings, frame: [fx0, fy1] })
     }
 
     /// Board coordinates contain (x, y) (inside the outline, outside cutouts)?
@@ -840,7 +954,7 @@ impl PcbData {
         serde_json::json!({
             "size_mm": [crate::results::float(self.size[0]), crate::results::float(self.size[1])],
             "thickness_mm": self.thickness,
-            "copper_layers": self.layers.iter().zip(&self.copper_fraction).map(|((n, t), f)| serde_json::json!({"layer": n, "thickness_mm": t, "copper_coverage_percent": crate::results::float(100.0 * f)})).collect::<Vec<_>>(),
+            "copper_layers": self.layers.iter().zip(&self.copper_fraction).zip(&self.heights).map(|(((n, t), f), z)| serde_json::json!({"layer": n, "thickness_mm": t, "height_mm": crate::results::float(*z), "copper_coverage_percent": crate::results::float(100.0 * f)})).collect::<Vec<_>>(),
             "outline_loops": self.loops.len(),
             "tracks": self.n_tracks,
             "vias": self.n_vias,

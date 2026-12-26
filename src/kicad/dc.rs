@@ -42,7 +42,7 @@ struct NetPad {
     centre: P2,
 }
 
-fn net_name(s: &Sx, table: &BTreeMap<String, String>) -> Option<String> {
+pub(super) fn net_name(s: &Sx, table: &BTreeMap<String, String>) -> Option<String> {
     if let Some(n) = s.str_of("net_name") {
         return Some(n.to_string());
     }
