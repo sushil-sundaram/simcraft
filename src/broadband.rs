@@ -54,31 +54,70 @@ impl Pulse {
 }
 
 /// Snap the lumped ports to grid edges and load them with their resistance.
-fn lumped_ports(model: &Model, mesh: &Mesh, s: &mut Setup, warnings: &mut Vec<String>) -> Result<Vec<LPort>> {
+fn lumped_ports(model: &Model, s: &mut Setup, warnings: &mut Vec<String>) -> Result<Vec<LPort>> {
     let nn = s.nn;
     let pad = s.pad as i64;
+    let graded = model.graded_em();
     let mut out = Vec::new();
     for it in &model.loads {
         let Load::LumpedPort { from, to, impedance, voltage } = &it.load else { continue };
         if !(*impedance > 0.0) || !impedance.is_finite() || !voltage.is_finite() {
             bail!("lumped port #{}: impedance must be > 0 and the voltage finite", it.id);
         }
-        let g = |p: &[f64; 3], k: usize| ((p[k] - mesh.origin[k]) / mesh.h).round() as i64 + pad;
-        let a0 = [g(from, 0), g(from, 1), g(from, 2)];
-        let a1 = [g(to, 0), g(to, 1), g(to, 2)];
+        let g = |p: &[f64; 3], k: usize| s.nearest(k, p[k] * 1e-3) as i64;
+        let mut a0 = [g(from, 0), g(from, 1), g(from, 2)];
+        let mut a1 = [g(to, 0), g(to, 1), g(to, 2)];
         let diff: Vec<usize> = (0..3).filter(|&k| a0[k] != a1[k]).collect();
         if diff.len() != 1 {
             bail!(
                 "lumped port #{}: 'from' and 'to' must differ along exactly one axis after snapping to the {:.3} mm grid (got {} differing axes) — put both points on a line parallel to x, y or z",
                 it.id,
-                mesh.h,
+                s.h * 1e3,
                 diff.len()
             );
         }
+        if graded {
+            // on copper at both ends: the closest place at most a cell away
+            let nn = s.nn;
+            let n1 = s.n1();
+            let stride = [1, n1[0], n1[0] * n1[1]];
+            let on_metal = |a: [i64; 3]| {
+                let i = s.node(a[0] as usize, a[1] as usize, a[2] as usize);
+                (0..3).any(|c| [i, i - stride[c]].iter().any(|k| s.ecoef[3 * nn + c * nn + k] == 0.0))
+            };
+            let (ax, u, v) = (diff[0], (diff[0] + 1) % 3, (diff[0] + 2) % 3);
+            let inside = |a: [i64; 3]| (0..3).all(|k| a[k] > pad && a[k] < s.n[k] as i64 - pad);
+            let away = |a: [i64; 3], p: &[f64; 3]| (0..3).map(|k| (s.lines[k][a[k] as usize] * 1e3 - p[k]).powi(2)).sum::<f64>();
+            let mut best: Option<(f64, [i64; 3], [i64; 3])> = None;
+            for q in 0..81 {
+                let d = [q % 3 - 1, q / 3 % 3 - 1, q / 9 % 3 - 1, q / 27 - 1];
+                let (mut p0, mut p1) = (a0, a1);
+                (p0[u], p0[v], p0[ax]) = (a0[u] + d[0], a0[v] + d[1], a0[ax] + d[2]);
+                (p1[u], p1[v], p1[ax]) = (p0[u], p0[v], a1[ax] + d[3]);
+                if (p1[ax] - p0[ax]).signum() != (a1[ax] - a0[ax]).signum() || !inside(p0) || !inside(p1) || !on_metal(p0) || !on_metal(p1) {
+                    continue;
+                }
+                let far = away(p0, from) + away(p1, to);
+                if best.is_none_or(|b| far < b.0) {
+                    best = Some((far, p0, p1));
+                }
+            }
+            match best {
+                Some((_, p0, p1)) => (a0, a1) = (p0, p1),
+                None => {
+                    for (name, p, a) in [("from", from, a0), ("to", to, a1)] {
+                        if inside(a) && !on_metal(a) {
+                            warnings.push(format!("lumped port #{}: its '{name}' end ({:.3}, {:.3}, {:.3}) mm touches no copper: move it onto a pad, track or plane", it.id, p[0], p[1], p[2]));
+                        }
+                    }
+                }
+            }
+        }
         for (p, a) in [(from, a0), (to, a1)] {
             for k in 0..3 {
-                let snapped = (a[k] - pad) as f64 * mesh.h + mesh.origin[k];
-                if (snapped - p[k]).abs() > 0.26 * mesh.h {
+                let snapped = s.lines[k][a[k] as usize] * 1e3;
+                // pads of a board lie between the grid lines and are moved with the port
+                if (snapped - p[k]).abs() > if graded { 0.75 } else { 0.26 } * s.h * 1e3 {
                     warnings.push(format!("lumped port #{}: point ({:.3}, {:.3}, {:.3}) mm snapped to the grid by {:.3} mm", it.id, p[0], p[1], p[2], (snapped - p[k]).abs()));
                     break;
                 }
@@ -155,69 +194,68 @@ impl Dft {
     }
 }
 
+/// Steps from one field sample to the next: the pulse has nothing left (1e-9) three bandwidths above its centre, so the
+/// field sums need only enough samples for that frequency, not one per time step.
+fn sampling(pulse: Pulse, dt: f64) -> usize {
+    let top = pulse.fc + 3.0 * (10f64.ln()).sqrt() / (std::f64::consts::PI * pulse.tau);
+    ((1.0 / (2.5 * top * dt)) as usize).clamp(1, 256)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run(s: &Setup, ports: &[LPort], drive: usize, pulse: Pulse, max_steps: usize, dfts: &mut [&mut Dft], prog: &Prog, frac: (f64, f64)) -> Result<RunOut> {
+fn run(s: &Setup, ports: &[LPort], drive: usize, pulse: Pulse, max_steps: usize, dfts: &mut [&mut Dft], gpu: bool, prog: &Prog, frac: (f64, f64)) -> Result<(RunOut, String)> {
     let nn = s.nn;
-    let mut e = vec![0.0f32; 3 * nn];
-    let mut h = vec![0.0f32; 3 * nn];
     let np = ports.len();
+    let every = sampling(pulse, s.dt);
+    // Norton source I = Vs / R along the port direction: ∂E/∂t = … − J/ε
+    let feeds: Vec<fdtd::Feed> = ports
+        .iter()
+        .enumerate()
+        .map(|(p, lp)| fdtd::Feed {
+            edges: lp.edges.iter().map(|&k| k as u32).collect(),
+            mid: lp.mid as u32,
+            amp: if p == drive { (s.ecoef[3 * nn + lp.edges[0]] as f64 * lp.dir / lp.z / s.h) as f32 } else { 0.0 },
+        })
+        .collect();
+    let mut steps = fdtd::Stepper::new(s, &feeds, every, gpu)?;
     let (mut v, mut cur) = (vec![Vec::new(); np], vec![Vec::new(); np]);
     let mut vs = Vec::new();
     let min_steps = (2.0 * pulse.t0 / s.dt).ceil() as usize;
     let window = ((1.0 / (pulse.fc * s.dt)).ceil() as usize).max(16);
     let mut peak = vec![0.0f64; np];
     let mut decayed = false;
-    let dp = &ports[drive];
-    // The pulse has nothing left (1e-9) three bandwidths above its centre, so the field sums need only enough
-    // samples for that frequency, not one per time step.
-    let every = ((1.0 / (2.5 * (pulse.fc + 3.0 * (10f64.ln()).sqrt() / (std::f64::consts::PI * pulse.tau)) * s.dt)) as usize).clamp(1, 64);
-    let mut n = 0usize;
-    while n < max_steps {
-        fdtd::step_h(s, &e, &mut h);
-        for (p, lp) in ports.iter().enumerate() {
-            cur[p].push(lp.dir * s.h * fdtd::loop_current(s, &h, lp.mid));
+    let mut checked = 0;
+    while vs.len() < max_steps {
+        // sources at t = (n+½)·dt
+        let wave: Vec<f64> = (vs.len()..vs.len() + every).map(|n| pulse.v((n as f64 + 0.5) * s.dt)).collect();
+        let seen = steps.run(s, &feeds, &wave.iter().map(|w| *w as f32).collect::<Vec<_>>())?;
+        vs.extend(wave);
+        for (q, (turn, sum)) in seen.into_iter().enumerate() {
+            let (p, lp) = (q % np, &ports[q % np]);
+            let (i, u) = (lp.dir * s.h * turn, -lp.dir * sum * s.h);
+            cur[p].push(i);
+            v[p].push(u);
+            peak[p] = peak[p].max(u.abs()).max((i * lp.z).abs());
         }
-        fdtd::step_e(s, &h, &mut e);
-        let t_half = (n as f64 + 0.5) * s.dt;
-        let src = pulse.v(t_half);
-        vs.push(src);
-        // Norton source I = Vs / R along the port direction: ∂E/∂t = … − J/ε
-        let j = dp.dir * src / dp.z / (s.h * s.h);
-        for &k in &dp.edges {
-            e[k] -= (s.ecoef[3 * nn + k] as f64 * s.h * j) as f32;
+        let n = vs.len();
+        dfts.iter_mut().for_each(|d| d.add(steps.field(), n as f64 * s.dt, every as f64));
+        if n < checked + window {
+            continue;
         }
-        for (p, lp) in ports.iter().enumerate() {
-            let sum: f64 = lp.edges.iter().map(|&k| e[k] as f64).sum();
-            v[p].push(-lp.dir * sum * s.h);
+        checked = n;
+        if peak.iter().any(|p| !p.is_finite()) || !steps.field().iter().step_by(97).all(|x| x.is_finite()) {
+            bail!("the FDTD solution became unstable (non-finite fields)");
         }
-        let t1 = (n as f64 + 1.0) * s.dt;
-        if n.is_multiple_of(every) {
-            dfts.iter_mut().for_each(|d| d.add(&e, t1, every as f64));
-        }
-        n += 1;
-        for p in 0..np {
-            peak[p] = peak[p].max(v[p][n - 1].abs()).max((cur[p][n - 1] * ports[p].z).abs());
-        }
-        if n.is_multiple_of(window) {
-            if !e.iter().step_by(97).all(|x| x.is_finite()) {
-                bail!("the FDTD solution became unstable (non-finite fields)");
-            }
-            prog.report(frac.0 + (frac.1 - frac.0) * (n as f64 / max_steps as f64).min(1.0), &format!("broadband FDTD: step {n}"))?;
-            if n >= min_steps {
-                let quiet = (0..np).all(|p| {
-                    let w = &v[p][n - window..];
-                    let wi = &cur[p][n - window..];
-                    let m = w.iter().map(|x| x.abs()).fold(0.0, f64::max).max(wi.iter().map(|x| (x * ports[p].z).abs()).fold(0.0, f64::max));
-                    m <= DECAY * peak[p].max(1e-300)
-                });
-                if quiet {
-                    decayed = true;
-                    break;
-                }
-            }
+        prog.report(frac.0 + (frac.1 - frac.0) * (n as f64 / max_steps as f64).min(1.0), &format!("broadband FDTD: step {n}"))?;
+        decayed = n >= min_steps
+            && (0..np).all(|p| {
+                let last = |x: &[f64], z: f64| x[n - window..].iter().map(|x| (x * z).abs()).fold(0.0, f64::max);
+                last(&v[p], 1.0).max(last(&cur[p], ports[p].z)) <= DECAY * peak[p].max(1e-300)
+            });
+        if decayed {
+            break;
         }
     }
-    Ok(RunOut { v, i: cur, vs, decayed })
+    Ok((RunOut { v, i: cur, vs, decayed }, steps.name()))
 }
 
 /// Σ x_n e^{−jω(t0 + n·dt)} (same convention as the field DFTs: Ê = re − j·im).
@@ -258,9 +296,9 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     let fc = 0.5 * (flo + fhi);
     let bw = (0.5 * (fhi - flo)).max(0.2 * fc);
     prog.report(0.0, "building the FDTD grid")?;
-    let mut s = fdtd::setup_grid(model, mesh, fc, fhi)?;
+    let mut s = if model.graded_em() { crate::board_em::setup(model, model.em_cell(), fc, fhi)? } else { fdtd::setup_grid(model, mesh, fc, fhi)? };
     let mut warnings = std::mem::take(&mut s.warnings);
-    let ports = lumped_ports(model, mesh, &mut s, &mut warnings)?;
+    let ports = lumped_ports(model, &mut s, &mut warnings)?;
     if ports.is_empty() {
         bail!("broadband EM needs a lumped port (add_lumped_port): a source across the gap between two conductors, e.g. the feed of an antenna or the end of a trace");
     }
@@ -301,13 +339,27 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     // field DFTs superpose the driven runs, each weighted by its port's voltage
     let mut ff_acc: Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)> = None;
     let mut c_acc: Option<(Vec<f32>, Vec<f32>)> = None;
+    let mut gpu = fdtd::use_gpu(model, &s);
+    let mut engine = String::new();
     for (r, &j) in driven.iter().enumerate() {
         for d in [&mut ff, &mut centre] {
             d.re.iter_mut().chain(d.im.iter_mut()).for_each(|v| v.iter_mut().for_each(|x| *x = 0.0));
         }
         let frac = (0.02 + 0.85 * r as f64 / nd as f64, 0.02 + 0.85 * (r + 1) as f64 / nd as f64);
         let mut dfts: Vec<&mut Dft> = if open { vec![&mut ff, &mut centre] } else { vec![&mut centre] };
-        let out = run(&s, &ports, j, pulse, max_steps, &mut dfts, &prog, frac)?;
+        let tried = run(&s, &ports, j, pulse, max_steps, &mut dfts, gpu, &prog, frac);
+        let (out, name) = match tried {
+            Err(e) if gpu && !e.is::<crate::fem::Cancelled>() => {
+                warnings.push(format!("the GPU could not be used ({e:#}): solved on the CPU"));
+                gpu = false;
+                for d in dfts.iter_mut() {
+                    d.re.iter_mut().chain(d.im.iter_mut()).for_each(|v| v.iter_mut().for_each(|x| *x = 0.0));
+                }
+                run(&s, &ports, j, pulse, max_steps, &mut dfts, false, &prog, frac)?
+            }
+            r => r?,
+        };
+        engine = name;
         total_steps += out.vs.len();
         all_decayed &= out.decayed;
         prog.report(frac.1, "Fourier transforms")?;
@@ -435,11 +487,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     let (cre, cim) = c_acc.unwrap();
     let cnorm = cdiv(Cx::new(1.0, 0.0), fc_vs);
     let (nre, nim): (Vec<f32>, Vec<f32>) = cre.par_iter().zip(cim.par_iter()).map(|(r, i)| normalise(*r, *i, cnorm)).unzip();
-    let pad = s.pad;
-    let cell_of = |e: usize| {
-        let c = mesh.elem_cell[e];
-        s.cell(c[0] as usize + pad, c[1] as usize + pad, c[2] as usize + pad)
-    };
+    let cell_of = |e: usize| s.cell_at([0, 1, 2].map(|a| mesh.elems[e].iter().map(|&n| mesh.nodes[n as usize][a]).sum::<f64>() / 8e3));
     let emag: Vec<f64> = (0..mesh.elems.len()).into_par_iter().map(|e| fdtd::cell_e(&s, &nre, &nim, 1.0, cell_of(e))).collect();
     let nn = mesh.nodes.len();
     let (mut acc, mut cnt) = (vec![0.0; nn], vec![0u32; nn]);
@@ -483,7 +531,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
             }
         }
         if lo[0] != usize::MAX {
-            let gap = (0..3).map(|a| (lo[a] - s.pad).min(n[a] - s.pad - hi[a])).min().unwrap_or(0) as f64 * s.h;
+            let gap = (0..3).map(|a| (s.lines[a][lo[a]] - s.lines[a][s.pad]).min(s.lines[a][n[a] - s.pad] - s.lines[a][hi[a]])).fold(f64::INFINITY, f64::min);
             let lam = C0 / flo.max(0.5 * fc);
             if gap < 0.25 * lam {
                 warnings.push(format!(
@@ -511,7 +559,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog, res: &mut Results) -> Resul
     res.quantity("FDTD cells", s.cells() as f64, "");
     res.warnings.extend(warnings);
     res.note = format!("|E| at the band centre ({:.4} GHz) for the port source voltages (peak)", fc / 1e9);
-    res.info.solver = format!("broadband FDTD on CPU ({} threads), {} run{}", rayon::current_num_threads(), nd, if nd == 1 { "" } else { "s" });
+    res.info.solver = format!("broadband FDTD on {engine}, {} run{}", nd, if nd == 1 { "" } else { "s" });
     res.info.dofs = 6 * s.cells();
     res.info.iterations = total_steps;
     res.info.linear_solve_seconds = t_start.elapsed().as_secs_f64();
@@ -600,7 +648,7 @@ fn emissions(model: &Model, mesh: &Mesh, s: &Setup, ff: &Dft, ar: &[Vec<f32>], a
                 let e = |r: f64| (2.0 * eta * umax).sqrt() / r;
                 return Ok((f, e(3.0), e(10.0)));
             }
-            let centre_z_mm = (nt.centre[2] / s.h - s.pad as f64) * mesh.h + mesh.origin[2];
+            let centre_z_mm = nt.centre[2] * 1e3;
             let hc = st.eut_height_m.max(0.0) + ((centre_z_mm - zmin_mm) * 1e-3).max(0.0);
             let field_at = |d: f64| -> f64 {
                 let mut best: f64 = 0.0;
