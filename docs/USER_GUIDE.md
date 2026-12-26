@@ -353,7 +353,8 @@ the yield strength is the one between layers (22 and 20 MPa), and `strength_alon
 Without a build direction the lower strength counts everywhere, which is safe and a little heavy. Shape optimisation with
 `process: fdm` uses the print `direction` you give there, unless the body has its own.
 
-- The values are typical ones. Print and pull a few test bars, and enter yours in the material editor or with
+- The values are typical ones. Break a few printed bars and let SimCraft correct them
+  ([Real tests](#real-tests-correct-the-material)), or enter your own in the material editor or with
   `define_material`: `yield_strength_mpa` between layers, `strength_along_layers_mpa`, and `layer_shear_strength_mpa` for
   sliding between layers (without it, the strength between layers divided by √3, which is an estimate).
 - A layer fails where (pull across / strength between)² + (slide / shear strength)² reaches 1; pressing layers together does
@@ -656,7 +657,16 @@ then `solve`, `get_results` and `render_image` (`position` picks the rotor posit
   `housing_resistance`: how much warmer the stator's far edge gets than the air for each watt (K/W; from a test, or
   1 ÷ (surface in m² × about 10 W/(m²·K)) in still air). Resistance, magnet strength, torque and
   temperatures are then made to fit each other, for a motor that runs like this for hours. The results are the
-  winding's mean and hottest spot, the magnets and the stator's surface. If the winding would heat up without end, the solve stops and says so.
+  winding's mean and hottest spot, the magnets and the stator's surface.
+- **Warming up**: with `housing_resistance` set, the curves *Warm-up* show the temperatures from cold, *Warm-up time* is
+  when 95 % of the rise is reached, and *Continuous current* and *Continuous torque* are what the winding stands for good.
+  With more, you get *Time to winding limit*; a motor that would heat up without end gives that and a warning. Set
+  `housing_mass` (kg) and `housing_heat_capacity` (aluminium 900, PETG 1200 J/(kg·K)) for what the stator is fixed to:
+  they change the times, not where it ends.
+- **Work cycle**: `cycle` is a list of stages such as `{"seconds": 2, "torque": 1.5, "speed_rpm": 60}` or
+  `{"seconds": 8, "current": 0}` that repeats for ever. The temperatures are then those of the settled cycle: the winding's
+  mean, and the peaks of the hottest spot, magnets and surface. Set `current` to the cycle's highest, because the torque per
+  ampere is taken from there; more current than that gives a warning.
 - **Steel**: the library's *Electrical Steel (M19)*, or your own with `define_material` (`bh_curve` as
   `[[H in A/m, B in T], …]`, and `iron_loss` as `{k_h, beta, k_e}` in W/kg). A steel without a curve is linear.
 - **Mesh** `coarse` is for searching, `normal` for results, `fine` to check that the answer no longer moves.
@@ -673,7 +683,7 @@ drawing and the steel is assumed, so expect less luck with yours). Real motors d
 - Cogging depends on fractions of a millimetre in the tooth tips and on magnet tolerances: use it to compare
   designs, and expect tens of percent between a real motor and any calculation.
 - Temperatures are an estimate, good for comparing designs and spotting trouble: 0.3 mm of paper around the coils and
-  resin between the wires are assumed, all heat leaves through the stator's far edge, the ends of the winding
+  resin between the wires are assumed (its stored heat is left out, so short bursts come out slightly too hot), all heat leaves through the stator's far edge, the ends of the winding
   are as warm as the slots, and the magnets are as warm as the stator's teeth (an outer rotor in open air
   stays cooler). Losses in magnets, rotor iron, bearings
   and from fast switching are not included, so the efficiency is an upper limit.
@@ -1256,6 +1266,38 @@ MCP tools: `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `
 `pcb_dc` (DC drop and current density in a net).
 
 ---
+
+### Real tests: correct the material
+
+**OPTIMIZE ▸ REALITY ▸ Real tests** corrects a material by what you measured on printed bars and real parts, and later
+solves with it show the range to expect.
+
+1. **Save test kit…** writes three bars that lie as they must be printed (flat, on edge, upright), a guide for breaking
+   them on two supports with a hanging scale, and a warm-up log for a motor.
+2. **New…** makes a file for your tests. Enter each measurement: the breaking force, or how far a bar bends under a known
+   force. For a real part, choose **Open model**: the open model is stored with the test, so set its loads as in the test.
+3. **Correct the material** solves every test and makes a new material, `PETG (printed) (tested)`. The old one stays as it is.
+   **Give it to the bodies** uses it.
+4. **What to test next?** names the bar or part that would teach the most.
+
+MCP and `simcraft run`: `make_test_kit`, `record_test`, `fit_to_tests`, `suggest_test`.
+
+- **What is corrected**: stiffness, strength along the layers, between them, and in shear between them where the material
+  has that number. A factor stays between 0.4 and 2.5, and one that no test depends on stays 1. Cooling is found from
+  measured temperatures but only reported: multiply your convection coefficients by it.
+- **When it is refused**: every test is predicted once by a fit that has not seen it. A correction counts only if it does
+  better there than SimCraft without it, by more than chance would. It needs at least 3 tests of a kind (strength, stiffness
+  or temperature).
+- **Shape**: from 8 tests of a kind on at least 4 different shapes, SimCraft may also learn how the error depends on the
+  wall thickness and on how much the load pulls the layers apart.
+- **Slips**: a value far off all others (a wrong unit, a missing point) is named and left out. The file is not changed.
+- **Expected range**: a static solve with the corrected material adds `Expected lowest safety factor, low end` and `high end`,
+  and the same for the largest deformation if stiffness was tested: 9 of 10 real parts should lie between them. For a part
+  unlike everything you tested there is a warning and no range.
+- The breaking force of an open model is its total force times the lowest safety factor. A sharp inner corner or the
+  edge of a fixed support has a stress that grows with a finer mesh, so do not use a part that breaks there.
+- Bars that are bent hold more than bars that are pulled, by up to half for brittle prints. For parts that are pulled,
+  test one of those too.
 
 ## 11. CPU and GPU compute
 

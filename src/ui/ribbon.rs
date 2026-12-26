@@ -605,6 +605,11 @@ impl SimApp {
                         self.open_outcomes_form();
                     }
                 });
+                group(ui, &p, "REALITY", |ui| {
+                    if tool(ui, &p, "🔨", "Real tests", Some(p.warn), true) {
+                        self.open_real_tests();
+                    }
+                });
                 group(ui, &p, "RESULTS", |ui| {
                     let has = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).study.is_some();
                     if tool(ui, &p, "📋", "Study results", Some(p.weak), has) {

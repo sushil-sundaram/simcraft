@@ -285,6 +285,12 @@ impl Session {
             anyhow!("unknown material '{name}'. Available: {:?}", lib.iter().map(|m| m.name.clone()).collect::<Vec<_>>())
         })
     }
+    /// Add a material to the model, in place of one with the same name.
+    pub fn install_material(&mut self, m: Material) {
+        self.model.custom_materials.retain(|x| x.name != m.name);
+        self.model.custom_materials.push(m);
+        self.touch_geometry();
+    }
     pub fn add_load(&mut self, load: Load) -> Result<u32> {
         // validate faces against the current mesh
         if !load.faces().is_empty() {
@@ -380,31 +386,7 @@ impl Session {
         let txt = std::fs::read_to_string(&resolved).with_context(|| format!("reading {path}"))?;
         let v: Value = serde_json::from_str(&txt)?;
         let mut model: Model = serde_json::from_value(v.get("model").cloned().unwrap_or(v.clone()))?;
-        let mut step_cache: std::collections::HashMap<(String, u64), Vec<crate::step::StepData>> = Default::default();
-        for b in model.bodies.iter_mut() {
-            if let Shape::Stl { path: sp, scale, offset, data } = &mut b.shape {
-                let asset = resolve_io_path(sp, workspace, false, &["stl"])?;
-                *data = Some(Arc::new(load_stl(&asset.to_string_lossy(), *scale, *offset)?));
-            }
-            if let Shape::Step { path: sp, part_index, scale, offset, data, .. } = &mut b.shape {
-                let asset = resolve_io_path(sp, workspace, false, &["step", "stp"])?;
-                let key_path = asset.to_string_lossy().to_string();
-                let parts = match step_cache.entry((key_path.clone(), scale.to_bits())) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(crate::step::load_step_bodies(&key_path, *scale, [0.0; 3], None)?)
-                    }
-                };
-                let part = parts.get(*part_index).ok_or_else(|| {
-                    anyhow!("STEP '{sp}' only has {} part(s) (missing part_index {part_index})", parts.len())
-                })?;
-                *data = Some(Arc::new(part.translated(*offset)));
-            }
-            if let Shape::Pcb { path: pp, data, .. } = &mut b.shape {
-                let asset = resolve_io_path(pp, workspace, false, &["kicad_pcb"])?;
-                *data = Some(Arc::new(crate::kicad::PcbData::load(&asset.to_string_lossy())?));
-            }
-        }
+        load_shapes(&mut model, workspace)?;
         self.model = model;
         if let Some(d) = v.get("display")
             && let Ok(d) = serde_json::from_value::<Display>(d.clone()) {
@@ -441,6 +423,36 @@ impl Output {
     fn text(s: impl Into<String>) -> Output {
         Output { text: s.into(), image_png: None }
     }
+}
+
+/// Read the shapes that a project file only names (STL, STEP, KiCad).
+fn load_shapes(model: &mut Model, workspace: Option<&std::path::Path>) -> Result<()> {
+    let mut step_cache: std::collections::HashMap<(String, u64), Vec<crate::step::StepData>> = Default::default();
+    for b in model.bodies.iter_mut() {
+        if let Shape::Stl { path: sp, scale, offset, data } = &mut b.shape {
+            let asset = resolve_io_path(sp, workspace, false, &["stl"])?;
+            *data = Some(Arc::new(load_stl(&asset.to_string_lossy(), *scale, *offset)?));
+        }
+        if let Shape::Step { path: sp, part_index, scale, offset, data, .. } = &mut b.shape {
+            let asset = resolve_io_path(sp, workspace, false, &["step", "stp"])?;
+            let key_path = asset.to_string_lossy().to_string();
+            let parts = match step_cache.entry((key_path.clone(), scale.to_bits())) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(crate::step::load_step_bodies(&key_path, *scale, [0.0; 3], None)?)
+                }
+            };
+            let part = parts.get(*part_index).ok_or_else(|| {
+                anyhow!("STEP '{sp}' only has {} part(s) (missing part_index {part_index})", parts.len())
+            })?;
+            *data = Some(Arc::new(part.translated(*offset)));
+        }
+        if let Shape::Pcb { path: pp, data, .. } = &mut b.shape {
+            let asset = resolve_io_path(pp, workspace, false, &["kicad_pcb"])?;
+            *data = Some(Arc::new(crate::kicad::PcbData::load(&asset.to_string_lossy())?));
+        }
+    }
+    Ok(())
 }
 
 pub const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
@@ -1038,7 +1050,7 @@ fn tool_may_mutate(tool: &str) -> bool {
     matches!(
         tool,
         "new_model" | "add_box" | "add_cylinder" | "add_sphere" | "add_plate" | "add_cylinder_shell" | "import_stl" | "import_step" | "import_kicad" | "link_cad" | "unlink_cad"
-            | "add_enclosure" | "remove_body" | "define_material" | "set_material"
+            | "add_enclosure" | "remove_body" | "define_material" | "fit_to_tests" | "set_material"
             | "set_analysis" | "set_motor" | "set_mesh" | "edit_body" | "edit_load" | "transform_body"
             | "remove_load" | "clear_loads" | "apply_design" | "open_outcome" | "open_project"
             | "add_fixed_support" | "add_displacement" | "add_force" | "add_pressure"
@@ -1152,6 +1164,9 @@ impl Core {
         }
         if tool == "explore_outcomes" {
             return self.run_job(tool, || self.explore(a));
+        }
+        if matches!(tool, "make_test_kit" | "record_test" | "fit_to_tests" | "suggest_test") {
+            return self.run_job(tool, || self.real_tests(tool, a));
         }
         if tool == "plan_simulation" {
             return self.plan_simulation(a);
@@ -1375,6 +1390,7 @@ impl Core {
                 let base = opt_str(a, "based_on").map(|b| s.resolve_material(b)).transpose()?.unwrap_or_else(|| material::library()[0].clone());
                 let mut m = base;
                 m.name = name.to_string();
+                m.tested = None; // the tests were of the other numbers
                 let old_yield = m.yield_strength_mpa;
                 let set = |k: &str, f: &mut f64| {
                     if let Some(v) = opt_num(a, k) {
@@ -1500,9 +1516,7 @@ impl Core {
                 if !(m.poisson_ratio > -1.0 && m.poisson_ratio < 0.5) || m.youngs_modulus_gpa <= 0.0 {
                     bail!("invalid material: need E > 0 and -1 < poisson < 0.5");
                 }
-                s.model.custom_materials.retain(|x| x.name != m.name);
-                s.model.custom_materials.push(m.clone());
-                s.touch_geometry();
+                s.install_material(m.clone());
                 match fit_note {
                     Some(f) => Ok(Output::json(json!({"defined": m, "fit": f}))),
                     None => Ok(Output::json(json!({"defined": m}))),
@@ -3253,6 +3267,59 @@ impl Core {
         self.changed();
     }
 
+    /// Measurements of real parts: the kit, the list of tests, the fit and what to test next.
+    fn real_tests(&self, tool: &str, a: &Value) -> Result<Output> {
+        let ws = self.workspace_dir();
+        let ws = ws.as_deref();
+        if tool == "make_test_kit" {
+            let folder = opt_str(a, "folder").ok_or_else(|| anyhow!("missing 'folder' for the files"))?;
+            let made = crate::tested::make_kit(&resolve_io_path(folder, ws, true, &[])?)?;
+            return Ok(Output::json(json!({"files": made.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(), "next": "Print the bars as they lie in the files, follow GUIDE.md, and enter each result with record_test."})));
+        }
+        let path = opt_str(a, "path").ok_or_else(|| anyhow!("missing 'path', the file with the tests (.json)"))?;
+        let file = resolve_io_path(path, ws, tool == "record_test", &["json"])?;
+        let (open, base) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let name = match opt_str(a, "material") {
+                Some(m) => m.to_string(),
+                None if tool == "record_test" && a.get("bar").is_none() => s.model.bodies.iter().find(|b| b.role.is_solid() && b.op == Op::Add).map(|b| b.material.clone()).ok_or_else(|| anyhow!("missing 'material'"))?,
+                None => crate::tested::only_material(&file).ok_or_else(|| anyhow!("missing 'material', the one that was tested"))?,
+            };
+            let m = s.resolve_material(&name)?;
+            // tests of a corrected material count for the one it came from
+            let m = match &m.tested {
+                Some(t) => s.resolve_material(&t.base)?,
+                None => m,
+            };
+            let mut open = s.model.clone();
+            for b in open.bodies.iter_mut().filter(|b| b.material.eq_ignore_ascii_case(&name)) {
+                b.material = m.name.clone();
+            }
+            (open, m)
+        };
+        if tool == "record_test" {
+            return Ok(Output::json(crate::tested::record(&file, a, &open, base)?));
+        }
+        let all = if tool == "suggest_test" && !file.exists() { vec![] } else { crate::tested::of_material(crate::tested::read(&file)?, &base.name) };
+        let cb = |f: f64, m: &str| self.say(f, m);
+        let prog = fem::Progress::new(&self.cancel, &cb);
+        let shapes = |m: &mut Model| load_shapes(m, ws);
+        if tool == "suggest_test" {
+            return Ok(Output::json(crate::tested::suggest(&all, &base, Some(&open).filter(|m| !m.bodies.is_empty()), &shapes, prog)?));
+        }
+        let name = opt_str(a, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| format!("{} (tested)", base.name), String::from);
+        if material::library().iter().any(|m| m.name.eq_ignore_ascii_case(&name)) || name.eq_ignore_ascii_case(&base.name) {
+            bail!("'{name}' is the name of a material that stays as it is: choose another name");
+        }
+        let (report, new) = crate::tested::fit_material(&all, &base, &name, &shapes, prog)?;
+        if let Some(m) = new {
+            let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.log(format!("Material '{}' made from {} tests", m.name, all.len()));
+            s.install_material(m);
+        }
+        Ok(Output::json(report))
+    }
+
     fn link_cad(&self, a: &Value) -> Result<Output> {
         let ws = self.workspace_dir();
         let ws = ws.as_deref();
@@ -3582,7 +3649,7 @@ fn motor_props() -> Value {
         ("yoke_thickness", "stator iron behind the slots"), ("tooth_width", "width of a tooth"), ("slot_opening", "gap between tooth tips"), ("tip_height", "height of the tooth tip at the opening"), ("tip_angle", "slope of the tip's back, degrees"),
         ("steel", "material with a bh_curve"), ("turns_per_coil", "turns"), ("coil_span", "slots a coil spans; 1 = around one tooth"), ("layers", "coil sides per slot, 1 or 2"), ("parallel_paths", "parallel wire paths per phase"),
         ("slot_fill", "share of the coil space that is copper"), ("winding_temperature", "°C; unused with housing_resistance"), ("winding_limit", "highest temperature of the wire's insulation, °C"),
-        ("housing_resistance", "stator's far edge to the surroundings, K/W; above 0 the temperatures follow from the losses"), ("ambient_temperature", "surroundings, °C"), ("current", "peak current per phase, A"), ("advance_angle", "current ahead of the back-EMF, electrical degrees"), ("speed_rpm", "speed"),
+        ("housing_resistance", "stator's far edge to the surroundings, K/W; above 0 the temperatures follow from the losses"), ("housing_mass", "what the stator's far edge is fixed to and warms up with it, kg"), ("housing_heat_capacity", "of that mass, J/(kg·K); aluminium 900, PETG 1200, steel 460"), ("ambient_temperature", "surroundings, °C"), ("current", "peak current per phase, A"), ("advance_angle", "current ahead of the back-EMF, electrical degrees"), ("speed_rpm", "speed"),
         ("steps", "rotor positions per half electrical turn"), ("mesh_quality", "coarse, normal or fine"),
     ];
     let d = serde_json::to_value(crate::motor::MotorSpec::default()).unwrap_or_default();
@@ -3591,6 +3658,8 @@ fn motor_props() -> Value {
         let kind = if d[k].is_string() { "string" } else if crate::motor::spec::COUNTS.contains(&k) { "integer" } else { "number" };
         out.insert(k.into(), json!({"type": kind, "description": format!("{text} (default {})", d[k].as_str().map_or(d[k].to_string(), String::from))}));
     }
+    out.insert("cycle".into(), json!({"type": "array", "description": "Work cycle that repeats for ever, for the temperatures (needs housing_resistance): the hottest spot is then the cycle's peak. Set 'current' to its highest. [] = current and speed for ever.", "items": {"type": "object", "properties": {
+        "seconds": {"type": "number"}, "current": {"type": "number", "description": "peak current per phase, A"}, "torque": {"type": "number", "description": "N·m, instead of current"}, "speed_rpm": {"type": "number", "description": "default: speed_rpm of the motor"}}, "required": ["seconds"]}}));
     Value::Object(out)
 }
 
@@ -3689,7 +3758,7 @@ pub fn tool_defs() -> Vec<Value> {
             &[],
         ),
         t("solve", "Mesh (if needed) and solve the current analysis. Returns min/max of every result, reactions and modal frequencies.", json!({}), &[]),
-        t("set_motor", "Describe a round three-phase motor with surface magnets as a 2D section and switch to the motor analysis: torque, cogging, ripple, back-EMF, inductance, copper and iron loss with saturating steel, a warning when magnets would lose magnetisation, and with housing_resistance the temperatures of winding and magnets. The first call starts from a 12-slot, 10-pole example; give only what differs. Lengths in mm. In studies every number is a parameter 'motor.<field>', with responses such as 'quantity:Average torque', 'quantity:Cogging torque', 'quantity:Hottest winding spot', 'quantity:Demagnetisation reserve', mass. For motors you design; for bought ones use the datasheet.", motor_props(), &[]),
+        t("set_motor", "Describe a round three-phase motor with surface magnets as a 2D section and switch to the motor analysis: torque, cogging, ripple, back-EMF, inductance, copper and iron loss with saturating steel, a warning when magnets would lose magnetisation, and with housing_resistance the temperatures of winding and magnets, how they rise over time, the time until the winding's limit, the current and torque it stands for good, and the peaks of a repeated work cycle. The first call starts from a 12-slot, 10-pole example; give only what differs. Lengths in mm. In studies every number is a parameter 'motor.<field>', with responses such as 'quantity:Average torque', 'quantity:Cogging torque', 'quantity:Hottest winding spot', 'quantity:Continuous torque', 'quantity:Demagnetisation reserve', mass. For motors you design; for bought ones use the datasheet.", motor_props(), &[]),
         t("get_results", "Summary of the last solution: min/max with locations, reaction forces / heat flows, natural frequencies.", json!({}), &[]),
         t("probe", "Result values at the node nearest to a point (mm), including radial/hoop/axial stresses around the cylindrical axis.", json!({"point": v3s("[x,y,z] mm"), "mode": {"type": "integer", "description": "1-based mode number for modal"}, "cylindrical_origin": v3s("Origin on cylindrical axis mm (optional)"), "cylindrical_axis": {"description": "'x', 'y', 'z' or [dx,dy,dz] (optional)"}}), &["point"]),
         t("compare_build_directions", "Which way up to print: the lowest safety factor of a printed body for layers across x, y and z, from the stresses of the last structural solve (no new solve: stiffness does not depend on the direction here). Needs a material with strength_along_layers_mpa, such as 'PETG (printed)'. Set the winner with edit_body build_direction.", json!({"body": {"type": "string", "description": "Body to judge (default: every body of such a material)"}, "stress_away_from": {"type": "array", "items": {"type": "string"}, "description": "Faces near which stress is not judged, e.g. a fixed support whose edge concentrates stress"}, "stress_away_mm": {"type": "number", "description": "That distance (default 2 elements)"}}), &[]),
@@ -3704,6 +3773,10 @@ pub fn tool_defs() -> Vec<Value> {
         t("unlink_cad", "Remove the link made by link_cad; the part keeps its shape.", json!({}), &[]),
         t("list_parameter_targets", "Numbers in the current model that studies can vary (e.g. Bracket.size.z, Hole.radius, load2.vector.z, element_size) with current values, plus suggested responses.", json!({}), &[]),
         t("run_parameter_study", "Sweep parameters (full grid, or Latin hypercube with 'samples') and tabulate responses such as mass, max:von_mises, min:safety_factor, frequency:1.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}, "round_to": {"type": "number", "description": "only use multiples of this, e.g. 0.5 (mm) or 1 for a count"}, "steps": {"type": "integer"}}, "required": ["target", "min", "max"]}}, "responses": {"type": "array", "items": {"type": "string"}}, "samples": {"type": "integer", "description": "Latin-hypercube sample count instead of a grid"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "responses"]),
+        t("make_test_kit", "Write a kit for testing your own prints: three STL bars that lie as they must be printed (flat, on edge, upright), a guide for breaking them with a hanging scale, and a warm-up log for a motor. Then record_test and fit_to_tests.", json!({"folder": {"type": "string"}}), &["folder"]),
+        t("record_test", "Add a measurement of a real part to a file of tests, with the model that was tested. Give 'bar' for a bar of the test kit; without it the open model is the tested one (its loads as in the test). A break force on the open model is compared with its total force times the lowest safety factor, so keep supports and loads away from the critical spot.", json!({"path": {"type": "string", "description": "file with the tests (.json); made when missing"}, "value": {"type": "number", "description": "measured number, more than 0"}, "quantity": {"type": "string", "description": "break_force (default), deflection, temperature, or a study response such as frequency:1"}, "unit": {"type": "string", "enum": ["N", "kN", "kg", "g", "mm", "°C", "Hz"]}, "uncertainty": {"type": "number", "description": "one standard deviation of the reading, same unit"}, "material": {"type": "string", "description": "material in SimCraft it was printed in, e.g. 'PETG (printed)'"}, "bar": {"type": "object", "properties": {"direction": {"type": "string", "enum": crate::tested::DIRECTIONS}, "width": {"type": "number"}, "thickness": {"type": "number"}, "span": {"type": "number"}}, "required": ["direction"], "description": "bar of the kit on two supports; width 10, thickness 4 and span 64 mm unless given"}, "force_n": {"type": "number", "description": "deflection of a bar: the force it was measured at; break force of the open model: its total force when the loads do not tell"}, "id": {"type": "string"}, "date": {"type": "string"}, "printer": {"type": "string"}, "filament": {"type": "string"}, "note": {"type": "string"}}), &["path", "value"]),
+        t("fit_to_tests", "Correct a material by real tests: factors on stiffness, strength along and between layers, and cooling; from 8 tests up also an effect of the shape. Every test is predicted by a fit that has not seen it, and only a correction that does better there than SimCraft without it is accepted. Makes a new material '<base> (tested)'; later solves with it show the range to expect 90 % of the time. Tests far off all others are named and left out. Cooling is only reported.", json!({"path": {"type": "string"}, "material": {"type": "string", "description": "the base material (default: the one of the tests)"}, "name": {"type": "string", "description": "name of the new material"}}), &["path"]),
+        t("suggest_test", "Which test to do next: of the kit's bars and the open model, the one that narrows the uncertain strengths and stiffness most.", json!({"path": {"type": "string", "description": "file with the tests so far (may be missing)"}, "material": {"type": "string"}}), &["path"]),
         t("mesh_convergence", "Mesh-convergence assistant: solve at h, h/1.4 and h/2, Richardson-extrapolate chosen responses, report discretisation error and element size needed for target accuracy.", json!({"responses": {"type": "array", "items": {"type": "string"}, "description": "responses to check (default suggested physics responses)"}, "base_element_size_mm": {"type": "number", "description": "coarsest element size h mm (default current mesh size)"}, "target_error_pct": {"type": "number", "description": "target discretisation error % (default 1.0)"}}), &[]),
         t("surrogate_optimize", "Bayesian optimisation with surrogates: Gaussian-process response surfaces of the objective and constraints choose each next design (expected improvement × probability of meeting the constraints), and every proposal is verified with a real solve — usually finds the optimum in far fewer solves than optimize_design. Reuses the current study's designs when the parameters match.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}, "round_to": {"type": "number", "description": "only use multiples of this, e.g. 0.5 (mm) or 1 for a count"}}, "required": ["target", "min", "max"]}}, "objective": {"type": "object", "properties": {"response": {"type": "string"}, "goal": {"type": "string", "enum": ["minimize", "maximize"]}}, "required": ["response"]}, "constraints": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}}, "max_solves": {"type": "integer", "description": "real solves allowed (default 12)"}, "reuse": {"type": "boolean", "description": "reuse matching designs of the current study (default true)"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "objective"]),
         t("fit_surrogate", "Fit Gaussian-process response surfaces to the current study's designs and report their quality (leave-one-out RMSE and Q²) and which parameters drive each response.", json!({}), &[]),

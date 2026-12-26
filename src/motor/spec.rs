@@ -33,6 +33,23 @@ fn count<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     Ok(v as u32)
 }
 
+/// A part of a work cycle that repeats for ever.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stage {
+    pub seconds: f64,
+    /// Peak current per phase [A], or the torque [N·m] it has to make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torque: Option<f64>,
+    /// The motor's own speed when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_rpm: Option<f64>,
+}
+/// Stages of one cycle.
+const MOST_STAGES: usize = 300;
+
 /// Lengths in mm, temperatures in °C.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -88,6 +105,12 @@ pub struct MotorSpec {
     pub winding_limit: f64,
     /// From the stator's far edge to the surroundings [K/W]; 0: the temperatures are given.
     pub housing_resistance: f64,
+    /// What the stator's far edge is fixed to and warms up with it [kg], and its heat capacity [J/(kg·K)].
+    pub housing_mass: f64,
+    pub housing_heat_capacity: f64,
+    /// Work cycle for the temperatures; empty: `current` and `speed_rpm` for ever.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cycle: Vec<Stage>,
     pub ambient_temperature: f64,
     /// Peak current per phase [A].
     pub current: f64,
@@ -136,6 +159,10 @@ impl Default for MotorSpec {
             winding_temperature: 20.0,
             winding_limit: 155.0,
             housing_resistance: 0.0,
+            housing_mass: 0.0,
+            // aluminium
+            housing_heat_capacity: 900.0,
+            cycle: vec![],
             ambient_temperature: 25.0,
             current: 10.0,
             advance_angle: 0.0,
@@ -147,9 +174,9 @@ impl Default for MotorSpec {
 }
 
 /// Fields a study can vary.
-pub const NUMERIC: [&str; 34] = [
+pub const NUMERIC: [&str; 36] = [
     "slots", "poles", "length", "stacking_factor", "bore_diameter", "air_gap", "magnet_thickness", "magnet_arc", "remanence", "recoil_permeability", "magnet_temperature", "remanence_temp_coeff",
-    "coercivity", "coercivity_temp_coeff", "winding_limit", "housing_resistance", "ambient_temperature", "stator_yoke_diameter", "rotor_yoke_diameter", "yoke_thickness", "tooth_width", "slot_opening", "tip_height", "tip_angle", "turns_per_coil", "coil_span", "layers", "parallel_paths",
+    "coercivity", "coercivity_temp_coeff", "winding_limit", "housing_resistance", "housing_mass", "housing_heat_capacity", "ambient_temperature", "stator_yoke_diameter", "rotor_yoke_diameter", "yoke_thickness", "tooth_width", "slot_opening", "tip_height", "tip_angle", "turns_per_coil", "coil_span", "layers", "parallel_paths",
     "slot_fill", "winding_temperature", "current", "advance_angle", "speed_rpm", "steps",
 ];
 
@@ -257,7 +284,7 @@ impl MotorSpec {
         let ranges = [
             ("stacking_factor", self.stacking_factor, 0.5, 1.0), ("magnet_arc", self.magnet_arc, 0.2, 1.0), ("remanence", self.remanence, 0.05, 1.6), ("recoil_permeability", self.recoil_permeability, 1.0, 2.0),
             ("magnet_temperature", self.magnet_temperature, -60.0, 300.0), ("remanence_temp_coeff", self.remanence_temp_coeff, -0.5, 0.1), ("coercivity", self.coercivity, 10.0, 5000.0), ("coercivity_temp_coeff", self.coercivity_temp_coeff, -1.5, 0.6),
-            ("winding_limit", self.winding_limit, 0.0, 400.0), ("housing_resistance", self.housing_resistance, 0.0, 1e4), ("ambient_temperature", self.ambient_temperature, -60.0, 200.0), ("tip_angle", self.tip_angle, 0.0, 60.0),
+            ("winding_limit", self.winding_limit, 0.0, 400.0), ("housing_resistance", self.housing_resistance, 0.0, 1e4), ("housing_mass", self.housing_mass, 0.0, 1e4), ("housing_heat_capacity", self.housing_heat_capacity, 0.0, 1e4), ("ambient_temperature", self.ambient_temperature, -60.0, 200.0), ("tip_angle", self.tip_angle, 0.0, 60.0),
             ("slot_fill", self.slot_fill, 0.05, 0.9), ("winding_temperature", self.winding_temperature, -60.0, 300.0), ("current", self.current, 0.0, 1e5), ("advance_angle", self.advance_angle, -180.0, 180.0),
             ("speed_rpm", self.speed_rpm, 0.0, 1e6), ("slots", self.slots as f64, 3.0, 180.0), ("poles", self.poles as f64, 2.0, 120.0), ("steps", self.steps as f64, 8.0, 200.0), ("turns_per_coil", self.turns_per_coil as f64, 1.0, 1e5),
         ];
@@ -273,6 +300,27 @@ impl MotorSpec {
         let [_, rm, rr, _, rsh] = self.radii();
         if !(rr > 0.0 && rm > 0.0 && s * (rr - rsh) > 0.02 * rr) {
             bail!("rotor_yoke_diameter leaves no iron behind the magnets; it must be {} {:.2} mm", if s > 0.0 { "below" } else { "above" }, 2.0 * rr);
+        }
+        if self.cycle.len() > MOST_STAGES {
+            bail!("cycle has {} stages; at most {MOST_STAGES}", self.cycle.len());
+        }
+        for (i, c) in self.cycle.iter().enumerate() {
+            let at = format!("stage {} of the cycle", i + 1);
+            if !(c.seconds > 0.0 && c.seconds <= 1e7) {
+                bail!("{at}: seconds must be above 0");
+            }
+            if c.current.is_some() == c.torque.is_some() {
+                bail!("{at}: give either current or torque");
+            }
+            if [c.current, c.torque, c.speed_rpm].iter().flatten().any(|v| !(v.abs() <= 1e6)) || c.speed_rpm.is_some_and(|v| v < 0.0) {
+                bail!("{at}: current, torque and speed_rpm must be ordinary numbers, and the speed not negative");
+            }
+        }
+        if !self.cycle.is_empty() && !(self.housing_resistance > 0.0) {
+            bail!("a cycle needs housing_resistance above 0, the way the heat gets out; or clear it with cycle: []");
+        }
+        if self.cycle.iter().any(|c| c.torque.is_some_and(|t| t != 0.0)) && !(self.current > 0.0) {
+            bail!("a cycle with torque needs a current above 0, for which the torque per ampere is solved");
         }
         self.winding()?;
         self.slot()?;

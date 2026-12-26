@@ -559,6 +559,7 @@ pub fn solve(model: &Model, mesh: &Mesh, prog: Prog) -> Result<Results> {
         InductionHeating => crate::eddy::induction_heating(model, mesh, prog, &mut res)?,
         Fluid | ConjugateHeatTransfer => crate::cfd::solve(model, mesh, prog, &mut res)?,
     }
+    crate::tested::annotate(model, mesh, &mut res);
     // a non-finite field means a degenerate model (zero stiffness, extreme properties, unstable
     // explicit run): report it instead of showing garbage
     if !res.is_finite() {
