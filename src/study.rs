@@ -1127,7 +1127,7 @@ pub fn mesh_convergence(model: &Model, responses: Vec<String>, base_h: Option<f6
             responses = vec!["mass".into()];
         }
     }
-    let h0 = base_h.unwrap_or_else(|| model.element_size.unwrap_or_else(|| mesh::auto_size(&model.bodies, model.mesh_with_enclosure())));
+    let h0 = base_h.or(model.graded_em().then(|| model.em_cell())).unwrap_or_else(|| model.element_size.unwrap_or_else(|| mesh::auto_size(&model.bodies, model.mesh_with_enclosure())));
     let hs = [h0, h0 / 1.4, h0 / 2.0];
     let t0 = std::time::Instant::now();
     let mut steps = Vec::with_capacity(3);
