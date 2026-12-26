@@ -505,6 +505,29 @@ tangent modulus (bilinear hardening). Setting: load steps (default 10). Results:
 plastic strain, reaction forces, load-factor history. If a load step cannot converge the structure is
 collapsing (plastic hinge) — the results show the last load level reached.
 
+**Drop Test** — a part falls on a hard, flat floor, or is shot at a wall. It needs no supports and no loads.
+- **SOLVE ▸ SETTINGS**: drop height (or the speed at the floor), the direction in which the part falls (the floor is square to
+  it; `[1, 1, -1]` lands on a corner), friction of the floor and, if you want, the time to follow. MCP and `simcraft run`:
+  `set_analysis` with `type: drop_test`, `drop_height_mm` or `impact_speed`, `drop_direction`, `floor_friction`, `drop_time_ms`.
+- Point masses count: put a battery or a motor on the faces that hold it. All bodies are joined; loads and supports are ignored.
+- Results: the highest stress and lowest safety factor over the whole impact, plastic strain, the bending that stays, the force
+  on the floor over time, the deceleration in g, the speed after the bounce, and frames for the time slider. The frames leave out the flight
+  and the turning of the part; the last one shows the highest stress of the whole drop on the shape that stays.
+- By itself the test goes on while the part still falls: after a landing on one corner it turns, and the next corner is
+  followed too. The time in the air costs nothing. A full bounce ends it.
+- Metals and plastics yield and keep their new shape, with the yield strength and `tangent_modulus_gpa` of the material
+  (`define_material`; 0 = 1 % of the stiffness).
+- **Not covered**: cracks and pieces that break off (you get a warning where the tension reaches the breaking strength),
+  strength that grows with speed, soft floors, rubber, contacts that open, bolts, sheet bodies.
+- The stress right at a sharp corner that hits the floor rises as the mesh gets finer. Judge it a few elements away, or round
+  the corner as on the real part. The energy balance error should stay below 2 %; SimCraft warns when it does not.
+- The force is averaged over the time sound needs through about six elements, as a filter does in a real drop test.
+- How good is it? A rod of 6061-T6 shot at a wall at 275 m/s (measured, Wilkins & Guinan 1973): length 3.7 % short, foot within
+  1 %. At 373 m/s: length 2.8 % short, foot 9 % narrow, where the measured edge has lips. The copper bar that other programs
+  use: within 1 %. The strength of the rod comes from published fits. Drops of printed parts have not been compared with tests.
+- Time: seconds to a few minutes. Thin walls and small elements need many short steps. One element across a wall is enough
+  for bending. Try `simcraft run examples/drop_test.yaml`.
+
 **Harmonic Response** — steady-state vibration amplitude when the loads oscillate sinusoidally
 (an unbalanced motor, a shaker, a pump). Forces and pressures you apply are the **amplitudes**; gravity
 is ignored. Uses mode superposition (at least 12 modes, more for wide sweeps) with the damping ratio.

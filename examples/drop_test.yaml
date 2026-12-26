@@ -1,0 +1,26 @@
+# A printed box with a battery inside falls 1 m onto a hard floor and lands on a corner, turns, and
+# hits with two more corners.
+#   simcraft run drop_test.yaml --out out
+# Read "Highest stress", "Permanent bending" and the safety factor. SimCraft does not crack the part: it warns where the
+# tension reaches the breaking strength. Millimetres.
+id: drop_test
+title: Printed box dropped 1 m on its corner
+steps:
+  - op: define_material
+    name: Printed PLA
+    youngs_modulus_gpa: 2.6
+    poisson_ratio: 0.35
+    density: 1200
+    yield_strength_mpa: 45
+    ultimate_strength_mpa: 50
+    tangent_modulus_gpa: 0.05
+  - {op: add_box, name: Box, min: [0, 0, 0], size: [70, 45, 22], material: Printed PLA}
+  - {op: add_box, name: Inside, min: [3, 3, 3], size: [64, 39, 19], operation: subtract}
+  - {op: add_point_mass, faces: [Inside.zmin], mass_kg: 0.05}      # the battery, glued to the floor of the box
+  - {op: set_mesh, element_size_mm: 2}
+  - {op: set_analysis, type: drop_test, drop_height_mm: 1000, drop_direction: [-1, -1, -1]}
+solve: true
+checks:
+  - {name: speed at the floor, quantity: Impact speed, op: ">=", value: 4.4}
+  - {name: energy kept, quantity: Energy balance error, op: "<=", value: 2}
+render: [von_mises, safety_factor]

@@ -13,6 +13,8 @@ pub enum AnalysisType {
     LinearBuckling,
     TransientStructural,
     NonlinearStructural,
+    /// A part hits a hard floor (`crate::drop`).
+    DropTest,
     HarmonicResponse,
     ResponseSpectrum,
     RandomVibration,
@@ -43,6 +45,7 @@ impl AnalysisType {
             LinearBuckling => "Linear Buckling",
             TransientStructural => "Transient Structural",
             NonlinearStructural => "Nonlinear Structural (Plasticity)",
+            DropTest => "Drop Test",
             HarmonicResponse => "Harmonic Response",
             ResponseSpectrum => "Response Spectrum",
             RandomVibration => "Random Vibration (PSD)",
@@ -66,15 +69,15 @@ impl AnalysisType {
     pub fn group(self) -> &'static str {
         use AnalysisType::*;
         match self {
-            StaticStructural | Modal | LinearBuckling | TransientStructural | NonlinearStructural | HarmonicResponse | ResponseSpectrum | RandomVibration => "Structural",
+            StaticStructural | Modal | LinearBuckling | TransientStructural | NonlinearStructural | DropTest | HarmonicResponse | ResponseSpectrum | RandomVibration => "Structural",
             SteadyThermal | TransientThermal | ThermalStress => "Thermal",
             Electrostatic | CurrentFlow | ThermalElectric | Magnetostatic | EddyCurrent | InductionHeating | FullWaveEm | BroadbandEm | MicrowaveHeating | Motor => "Electromagnetic",
             Fluid | ConjugateHeatTransfer => "Fluids",
         }
     }
-    pub fn all() -> [AnalysisType; 23] {
+    pub fn all() -> [AnalysisType; 24] {
         use AnalysisType::*;
-        [StaticStructural, Modal, LinearBuckling, TransientStructural, NonlinearStructural, HarmonicResponse, ResponseSpectrum, RandomVibration, SteadyThermal, TransientThermal, ThermalStress, Electrostatic, CurrentFlow, ThermalElectric, Magnetostatic, EddyCurrent, InductionHeating, FullWaveEm, BroadbandEm, MicrowaveHeating, Motor, Fluid, ConjugateHeatTransfer]
+        [StaticStructural, Modal, LinearBuckling, TransientStructural, NonlinearStructural, DropTest, HarmonicResponse, ResponseSpectrum, RandomVibration, SteadyThermal, TransientThermal, ThermalStress, Electrostatic, CurrentFlow, ThermalElectric, Magnetostatic, EddyCurrent, InductionHeating, FullWaveEm, BroadbandEm, MicrowaveHeating, Motor, Fluid, ConjugateHeatTransfer]
     }
     pub fn key(self) -> String {
         serde_json::to_value(self).unwrap().as_str().unwrap().to_string()
@@ -82,7 +85,7 @@ impl AnalysisType {
     /// Uses structural loads (forces, supports).
     pub fn structural(self) -> bool {
         use AnalysisType::*;
-        matches!(self, StaticStructural | Modal | LinearBuckling | TransientStructural | NonlinearStructural | HarmonicResponse | ResponseSpectrum | RandomVibration | ThermalStress)
+        matches!(self, StaticStructural | Modal | LinearBuckling | TransientStructural | NonlinearStructural | DropTest | HarmonicResponse | ResponseSpectrum | RandomVibration | ThermalStress)
     }
     /// Uses thermal loads.
     pub fn thermal(self) -> bool {
@@ -111,6 +114,19 @@ impl AnalysisType {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AnalysisSettings {
+    /// Drop test: height above the floor [mm], or the speed at the floor [m/s] when it is not 0.
+    #[serde(default = "thousand")]
+    pub drop_height_mm: f64,
+    #[serde(default)]
+    pub impact_speed: f64,
+    /// The way the part falls, in the model's axes; the floor is square to it.
+    #[serde(default = "fall")]
+    pub drop_direction: V3,
+    #[serde(default = "rub")]
+    pub floor_friction: f64,
+    /// Time followed after the first touch [ms]; 0 = until the part has left the floor.
+    #[serde(default)]
+    pub drop_time_ms: f64,
     #[serde(rename = "type", default)]
     pub kind: AnalysisType,
     /// Number of modes (modal) or buckling modes.
@@ -199,6 +215,15 @@ pub struct AnalysisSettings {
     /// Where linear solves run: auto (GPU for large iterative solves), cpu or gpu.
     #[serde(default)]
     pub compute: crate::gpu::ComputeMode,
+}
+fn thousand() -> f64 {
+    1000.0
+}
+fn fall() -> V3 {
+    [0.0, 0.0, -1.0]
+}
+fn rub() -> f64 {
+    0.3
 }
 fn six() -> usize {
     6
@@ -313,6 +338,11 @@ impl Default for AnalysisSettings {
             inner_iterations: inner_its(),
             average_from: half(),
             eut_height_m: 0.8,
+            drop_height_mm: thousand(),
+            impact_speed: 0.0,
+            drop_direction: fall(),
+            floor_friction: rub(),
+            drop_time_ms: 0.0,
         }
     }
 }
@@ -738,6 +768,7 @@ impl Load {
         use AnalysisType::*;
         match kind {
             Motor => false,
+            DropTest => matches!(self, Load::PointMass { .. }),
             StaticStructural | NonlinearStructural | TransientStructural | LinearBuckling => self.is_structural(),
             Modal | ResponseSpectrum | RandomVibration => {
                 self.is_support() || matches!(self, Load::Spring { .. } | Load::PointMass { .. } | Load::BoltPretension { .. })
@@ -965,7 +996,7 @@ impl Model {
     pub fn has_enclosure(&self) -> bool {
         self.bodies.iter().any(|b| b.role == crate::geometry::Role::Enclosure)
     }
-    /// Whether the current analysis uses a boundary-fitted mesh: linear structural, thermal,
+    /// Whether the current analysis uses a boundary-fitted mesh: linear structural, drop tests, thermal,
     /// thermal-stress, modal and vibration analyses (not buckling, plasticity, fields, CFD, FDTD).
     /// Models with an imported PCB stay on plain voxels: its homogenised copper conductivity is
     /// already scaled to the voxel layer thickness.
@@ -974,7 +1005,7 @@ impl Model {
         self.analysis.boundary_fit
             && !self.mesh_with_enclosure()
             && !self.bodies.iter().any(|b| matches!(b.shape, crate::geometry::Shape::Pcb { .. }))
-            && matches!(self.analysis.kind, StaticStructural | ThermalStress | SteadyThermal | TransientThermal | Modal | HarmonicResponse | ResponseSpectrum | RandomVibration | TransientStructural)
+            && matches!(self.analysis.kind, StaticStructural | ThermalStress | SteadyThermal | TransientThermal | Modal | HarmonicResponse | ResponseSpectrum | RandomVibration | TransientStructural | DropTest)
     }
     /// Whether the mesh for the current analysis includes the enclosure region.
     pub fn mesh_with_enclosure(&self) -> bool {
@@ -1129,6 +1160,7 @@ pub fn preflight_check(model: &Model, mesh: Option<&crate::mesh::Mesh>, elem_siz
 
     match kind {
         Motor => {} // answered above
+        DropTest => out.push(item("drop", "Drop", format!("Hits the floor at {:.2} m/s; no support or load is needed.", crate::drop::impact_speed(&model.analysis)), PreflightStatus::Pass, "setup")),
         StaticStructural | NonlinearStructural | LinearBuckling | TransientStructural => {
             if !has_support {
                 out.push(item("support", "Needs Support", "Add a Fixed Support, Displacement, or Symmetry restraint.".into(), PreflightStatus::Fail, "setup"));
