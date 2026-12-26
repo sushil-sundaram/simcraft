@@ -605,6 +605,11 @@ impl SimApp {
                         self.open_outcomes_form();
                     }
                 });
+                group(ui, &p, "MACHINE PARTS", |ui| {
+                    if tool(ui, &p, "⚙", "Gears", None, true) {
+                        self.open_gears();
+                    }
+                });
                 group(ui, &p, "REALITY", |ui| {
                     if tool(ui, &p, "🔨", "Real tests", Some(p.warn), true) {
                         self.open_real_tests();

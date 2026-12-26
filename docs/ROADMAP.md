@@ -84,6 +84,7 @@ loads from motion, whole-robot check, print warping, boards, more motors, drop t
 | P4.8a | Board emissions: the tracks, zones, pads and vias of a KiCad board are conductors in Broadband EM, on a grid with thin cells through the board and growing cells in the air; broadband runs on the GPU (`tests/board_em.rs`) | done |
 | P4.1 | Real tests correct the material: a test kit to print, a list of measurements, factors on stiffness, strengths and cooling that must beat plain SimCraft on tests held back, a learned effect of the shape, the 90 % range in results, and what to test next; `make_test_kit`, `record_test`, `fit_to_tests`, `suggest_test` (`tests/tested.rs`) | done |
 | P4.2 | Motor warm-up over time: heat stored in copper, iron, magnets and housing in the stator's section, time to the winding's limit, continuous current and torque, and the peaks of a repeated work cycle; `set_motor` with `housing_mass` and `cycle` (`tests/warm_up.rs`) | done |
+| P4.3 | Gears and bearings by numbers: straight-toothed pairs and planetary stages (root stress by the ISO 6336 method less the load's compression, contact pressure, efficiency, size, mass, STL), bought gearboxes by datasheet, bearing life by ISO 281; `design_gears`, `bearing_life`. Root stress within 8 % of a fine 2D solve on 11 gears and 7 % of SimCraft's 3D solve. Fitted meshes no longer keep cells that are inside out within (`tests/gears.rs`) | done |
 
 Later: high-permeability magnetostatics,
 AC power integrity, component 3D models, benchmark results published with each release.

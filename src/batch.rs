@@ -164,10 +164,11 @@ fn parse_case(raw: Value, stem: &str) -> Result<Case> {
         bail!("case id '{id}' is used in file names: use letters, digits, '-', '_' and '.' only");
     }
     let steps = parse_steps(&raw, "steps", &tools, &mut warnings)?;
-    if steps.is_empty() {
+    let post = parse_steps(&raw, "post", &tools, &mut warnings)?;
+    // gears and bearings need no model
+    if steps.is_empty() && !(raw.get("solve") == Some(&Value::Bool(false)) && !post.is_empty()) {
         bail!("the case has no \"steps\"");
     }
-    let post = parse_steps(&raw, "post", &tools, &mut warnings)?;
     let checks = match raw.get("checks") {
         None | Some(Value::Null) => vec![],
         Some(Value::Array(v)) => v.iter().enumerate().map(|(i, c)| parse_check(i, c)).collect::<Result<Vec<_>>>()?,
@@ -406,6 +407,13 @@ impl Runner<'_> {
         } else {
             None
         };
+        if op == "design_gears"
+            && let Some(f) = text(&args, "stl_folder")
+        {
+            let p = self.output(&f)?;
+            self.files.pop(); // a folder
+            args.insert("stl_folder".into(), json!(p.to_string_lossy()));
+        }
         let outcomes = if op == "explore_outcomes" {
             let name = text(&args, "folder").unwrap_or_else(|| format!("{}-outcomes", self.id));
             let p = self.output(&name)?;
@@ -729,6 +737,9 @@ fn execute(case: &Case, r: &mut Runner, result: &mut Value) -> Result<bool> {
         for l in v["limits"].as_array().into_iter().flatten() {
             checks.push(json!({"name": format!("limit: {}", l["name"].as_str().unwrap_or("")), "op": if l["at_least"] == json!(true) { ">=" } else { "<=" }, "limit": l["limit"], "limit_source": "topology_optimize", "at_mm": null, "field": l["name"], "stat": "value", "value": l["value"], "pass": l["met"]}));
         }
+        r.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).map(|w| format!("{}: {w}", s.op)));
+    }
+    for (s, v) in case.post.iter().zip(&post).filter(|(s, _)| s.op == "design_gears" || s.op == "bearing_life") {
         r.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).map(|w| format!("{}: {w}", s.op)));
     }
     for (i, (_, v)) in case.post.iter().zip(&post).filter(|(s, _)| s.op == "explore_outcomes").enumerate() {

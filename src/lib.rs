@@ -21,6 +21,7 @@ pub mod fatigue;
 pub mod fdtd;
 pub mod fem;
 pub mod fields;
+pub mod gears;
 pub mod geometry;
 pub mod kicad;
 pub mod gpu;

@@ -1277,7 +1277,8 @@ impl Mesh {
     }
 }
 
-/// Smallest corner det J (relative to the undistorted cube) a fitted element may have.
+/// Smallest det J (relative to the undistorted cube) a fitted element may have at its corners, at the points where its
+/// stiffness is integrated and in its middle.
 pub const MIN_QUALITY: f64 = 0.05;
 /// What the nodes around an element are moved for when it falls below that.
 const ROOM_QUALITY: f64 = 0.2;
@@ -1723,10 +1724,12 @@ impl Mesh {
         if !self.hanging.is_empty() {
             sync_hanging(&mut d, &self.hanging);
         }
-        // keep every element valid: min corner det J ≥ MIN_QUALITY × the cube's
+        // keep every element valid: min det J ≥ MIN_QUALITY × the cube's. A cell can be sound at all corners and still inside
+        // out where its stiffness is integrated, which makes the matrix indefinite
         let ne = self.elems.len();
         let elem_cubes: Vec<f64> = (0..ne).map(|e| (self.elem_h_mm(e) / 2.0).powi(3)).collect();
-        let corners: Vec<V3> = CORNER.iter().map(|c| c.map(|v| 2.0 * v as f64 - 1.0)).collect();
+        let signs = CORNER.map(|c| c.map(|v| 2.0 * v as f64 - 1.0));
+        let corners: Vec<V3> = signs.into_iter().chain(signs.map(|c| scale(c, 1.0 / 3f64.sqrt()))).chain([[0.0; 3]]).collect();
         let quality = |e: usize, d: &[V3]| -> f64 {
             let x = self.elems[e].map(|n| add(base[n as usize], d[n as usize]));
             corners.iter().map(|xi| hex_det_j(&x, *xi)).fold(f64::INFINITY, f64::min) / elem_cubes[e]
