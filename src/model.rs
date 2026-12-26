@@ -1009,7 +1009,19 @@ impl Model {
     }
     /// Whether the mesh for the current analysis includes the enclosure region.
     pub fn mesh_with_enclosure(&self) -> bool {
-        self.analysis.kind.uses_enclosure() && self.has_enclosure()
+        self.analysis.kind.uses_enclosure() && self.has_enclosure() && !self.graded_em()
+    }
+    /// Cell size [mm] of that grid across the board.
+    pub fn em_cell(&self) -> f64 {
+        self.element_size.unwrap_or_else(|| {
+            let (lo, hi) = crate::mesh::domain_bounds(&self.bodies, false);
+            ((hi[0] - lo[0]).max(hi[1] - lo[1]) / 15.0).ceil().clamp(2.0, 10.0) / 10.0
+        })
+    }
+    /// Whether the fields are solved on their own grid with thin cells through an imported board; the mesh then only
+    /// shows the solids.
+    pub fn graded_em(&self) -> bool {
+        self.analysis.kind == AnalysisType::BroadbandEm && self.bodies.iter().any(|b| matches!(b.shape, crate::geometry::Shape::Pcb { .. }))
     }
     /// Whether the current model and analysis use a 2:1-balanced octree mesh.
     pub fn uses_octree(&self) -> bool {
