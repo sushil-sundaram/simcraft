@@ -823,6 +823,7 @@ fn memory_need(model: &crate::model::Model, mesh: &crate::mesh::Mesh, gpu: bool,
     let kind = model.analysis.kind;
     // full-wave grids add the absorbing layer on every side
     let grid = mesh.dims.iter().map(|d| (d + 2 * crate::fdtd::NPML) as f64).product::<f64>() * refine;
+    let grid = if model.graded_em() { crate::board_em::count(model).map_or(grid, |n| n as f64 * refine) } else { grid };
     let modes = model.analysis.modes.max(1) as f64;
     // (kB per node, unknowns per node of an assembled matrix; 0 = none)
     let (kb, dof) = match kind {
