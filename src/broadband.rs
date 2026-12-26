@@ -140,11 +140,12 @@ impl Dft {
         let z = || vec![vec![0.0f32; idx.len()]; freqs.len()];
         Dft { re: z(), im: z(), freqs, idx }
     }
-    fn add(&mut self, e: &[f32], t: f64) {
+    /// Add the field at `t`, standing for `weight` time steps.
+    fn add(&mut self, e: &[f32], t: f64, weight: f64) {
         let idx = &self.idx;
         self.freqs.par_iter().zip(self.re.par_iter_mut()).zip(self.im.par_iter_mut()).for_each(|((f, re), im)| {
             let ph = std::f64::consts::TAU * f * t;
-            let (c, s) = (ph.cos() as f32, ph.sin() as f32);
+            let (c, s) = ((ph.cos() * weight) as f32, (ph.sin() * weight) as f32);
             for (q, &k) in idx.iter().enumerate() {
                 let v = e[k as usize];
                 re[q] += v * c;
@@ -167,6 +168,9 @@ fn run(s: &Setup, ports: &[LPort], drive: usize, pulse: Pulse, max_steps: usize,
     let mut peak = vec![0.0f64; np];
     let mut decayed = false;
     let dp = &ports[drive];
+    // The pulse has nothing left (1e-9) three bandwidths above its centre, so the field sums need only enough
+    // samples for that frequency, not one per time step.
+    let every = ((1.0 / (2.5 * (pulse.fc + 3.0 * (10f64.ln()).sqrt() / (std::f64::consts::PI * pulse.tau)) * s.dt)) as usize).clamp(1, 64);
     let mut n = 0usize;
     while n < max_steps {
         fdtd::step_h(s, &e, &mut h);
@@ -187,8 +191,8 @@ fn run(s: &Setup, ports: &[LPort], drive: usize, pulse: Pulse, max_steps: usize,
             v[p].push(-lp.dir * sum * s.h);
         }
         let t1 = (n as f64 + 1.0) * s.dt;
-        for d in dfts.iter_mut() {
-            d.add(&e, t1);
+        if n.is_multiple_of(every) {
+            dfts.iter_mut().for_each(|d| d.add(&e, t1, every as f64));
         }
         n += 1;
         for p in 0..np {

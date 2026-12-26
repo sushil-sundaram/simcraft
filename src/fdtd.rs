@@ -365,28 +365,31 @@ pub(crate) fn step_h(s: &Setup, e: &[f32], h: &mut [f32]) {
     let nn = s.nn;
     let n1 = s.n1();
     let (sy, sz) = (n1[0], n1[0] * n1[1]);
-    let coord = |idx: usize| (idx % n1[0], (idx / n1[0]) % n1[1], idx / sz);
     let (da, db) = s.hcoef.split_at(3 * nn);
-    let (hx, rest) = h.split_at_mut(nn);
-    let (hy, hz) = rest.split_at_mut(nn);
-    let (ex, ey, ez) = (&e[..nn], &e[nn..2 * nn], &e[2 * nn..]);
-    hx.par_iter_mut().enumerate().for_each(|(idx, v)| {
-        let (_, j, k) = coord(idx);
-        if j + 1 < n1[1] && k + 1 < n1[2] {
-            *v = da[idx] * *v - db[idx] * ((ez[idx + sy] - ez[idx]) - (ey[idx + sz] - ey[idx]));
-        }
-    });
-    hy.par_iter_mut().enumerate().for_each(|(idx, v)| {
-        let (i, _, k) = coord(idx);
-        if i + 1 < n1[0] && k + 1 < n1[2] {
-            *v = da[nn + idx] * *v - db[nn + idx] * ((ex[idx + sz] - ex[idx]) - (ez[idx + 1] - ez[idx]));
-        }
-    });
-    hz.par_iter_mut().enumerate().for_each(|(idx, v)| {
-        let (i, j, _) = coord(idx);
-        if i + 1 < n1[0] && j + 1 < n1[1] {
-            *v = da[2 * nn + idx] * *v - db[2 * nn + idx] * ((ey[idx + 1] - ey[idx]) - (ex[idx + sy] - ex[idx]));
-        }
+    let e: [&[f32]; 3] = [&e[..nn], &e[nn..2 * nn], &e[2 * nn..]];
+    h.par_chunks_mut(nn).enumerate().for_each(|(a, ha)| {
+        // component a: the curl of the other two, each stepped along the other's axis
+        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+        let step = [1, sy, sz];
+        let last = |axis: usize, i: usize| axis != a && i + 1 >= n1[axis];
+        ha.par_chunks_mut(sz).enumerate().for_each(|(k, plane)| {
+            if last(2, k) {
+                return;
+            }
+            for (j, row) in plane.chunks_mut(sy).enumerate() {
+                if last(1, j) {
+                    continue;
+                }
+                let at = k * sz + j * sy;
+                let n = if a == 0 { sy } else { sy - 1 };
+                let (da, db) = (&da[a * nn + at..][..n], &db[a * nn + at..][..n]);
+                let (c0, c1) = (&e[c][at..][..n], &e[c][at + step[b]..][..n]);
+                let (b0, b1) = (&e[b][at..][..n], &e[b][at + step[c]..][..n]);
+                for (i, v) in row[..n].iter_mut().enumerate() {
+                    *v = da[i] * *v - db[i] * ((c1[i] - c0[i]) - (b1[i] - b0[i]));
+                }
+            }
+        });
     });
 }
 
@@ -412,19 +415,30 @@ pub(crate) fn step_e(s: &Setup, h: &[f32], e: &mut [f32]) {
     let n1 = s.n1();
     let (sy, sz) = (n1[0], n1[0] * n1[1]);
     let (ca, cb) = s.ecoef.split_at(3 * nn);
-    let (hx, hy, hz) = (&h[..nn], &h[nn..2 * nn], &h[2 * nn..]);
+    let h: [&[f32]; 3] = [&h[..nn], &h[nn..2 * nn], &h[2 * nn..]];
     e.par_chunks_mut(nn).enumerate().for_each(|(a, ea)| {
-        ea.par_iter_mut().enumerate().for_each(|(idx, v)| {
-            let k = a * nn + idx;
-            if cb[k] == 0.0 {
+        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+        let step = [1, sy, sz];
+        // the first plane, row or edge across the component is on the outer wall, where E is held (cb = 0)
+        let first = |axis: usize, i: usize| axis != a && i == 0;
+        ea.par_chunks_mut(sz).enumerate().for_each(|(k, plane)| {
+            if first(2, k) {
                 return;
             }
-            let curl = match a {
-                0 => (hz[idx] - hz[idx - sy]) - (hy[idx] - hy[idx - sz]),
-                1 => (hx[idx] - hx[idx - sz]) - (hz[idx] - hz[idx - 1]),
-                _ => (hy[idx] - hy[idx - 1]) - (hx[idx] - hx[idx - sy]),
-            };
-            *v = ca[k] * *v + cb[k] * curl;
+            for (j, row) in plane.chunks_mut(sy).enumerate() {
+                if first(1, j) {
+                    continue;
+                }
+                let from = if a == 0 { 0 } else { 1 };
+                let (at, n) = (k * sz + j * sy + from, sy - from);
+                let (ca, cb) = (&ca[a * nn + at..][..n], &cb[a * nn + at..][..n]);
+                let (c1, c0) = (&h[c][at..][..n], &h[c][at - step[b]..][..n]);
+                let (b1, b0) = (&h[b][at..][..n], &h[b][at - step[c]..][..n]);
+                for (i, v) in row[from..].iter_mut().enumerate() {
+                    let next = ca[i] * *v + cb[i] * ((c1[i] - c0[i]) - (b1[i] - b0[i]));
+                    *v = if cb[i] == 0.0 { *v } else { next };
+                }
+            }
         });
     });
 }

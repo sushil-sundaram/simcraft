@@ -350,6 +350,62 @@ impl Space {
         (self.loads.iter().filter(|(_, v)| v.iter().any(|&e| reach[e as usize])).count(), self.loads.len())
     }
 
+    /// Keep a way from every load that has lost its support: the elements with the most material between the two,
+    /// one element thicker on each side. Returns how many elements became solid for good (0: nothing was lost).
+    pub fn link(&mut self, mesh: &Mesh, density: &[f64], threshold: f64) -> usize {
+        let reach = self.held(mesh, density, threshold);
+        let lost: Vec<(String, Vec<u32>)> = self.loads.iter().filter(|(_, v)| !v.iter().any(|&e| reach[e as usize])).cloned().collect();
+        if lost.is_empty() {
+            return 0;
+        }
+        let g = grid(mesh);
+        let beside = |e: u32| {
+            let c = mesh.elem_cell[e as usize].map(|v| v as i64);
+            (0..6).filter_map(|d| {
+                let mut q = c;
+                q[d / 2] += if d % 2 == 0 { -1 } else { 1 };
+                at(mesh, &g, q)
+            }).collect::<Vec<u32>>()
+        };
+        // steps through what is already solid cost next to nothing
+        let cost = |e: u32| 1 + (1000.0 * (1.0 - density[e as usize]).clamp(0.0, 1.0)) as u64;
+        let mut far = vec![u64::MAX; density.len()];
+        let mut from = vec![u32::MAX; density.len()];
+        let mut todo = std::collections::BinaryHeap::new();
+        for &e in self.supports.iter().filter(|&&e| !self.void[e as usize]) {
+            far[e as usize] = 0;
+            todo.push(std::cmp::Reverse((0, e)));
+        }
+        while let Some(std::cmp::Reverse((d, e))) = todo.pop() {
+            if d > far[e as usize] {
+                continue;
+            }
+            for o in beside(e).into_iter().filter(|&o| !self.void[o as usize]) {
+                let n = d + cost(o);
+                if n < far[o as usize] {
+                    (far[o as usize], from[o as usize]) = (n, e);
+                    todo.push(std::cmp::Reverse((n, o)));
+                }
+            }
+        }
+        let mut way = HashSet::new();
+        for (name, v) in &lost {
+            let Some(&end) = v.iter().filter(|&&e| far[e as usize] < u64::MAX).min_by_key(|&&e| far[e as usize]) else { continue };
+            let mut e = end;
+            while e != u32::MAX {
+                way.insert(e);
+                way.extend(beside(e));
+                e = from[e as usize];
+            }
+            self.warnings.push(format!("{name} is so light that the stiffest shape would drop it: a link to a support was kept."));
+        }
+        let twins: Vec<u32> = self.groups.iter().filter(|g| g.iter().any(|e| way.contains(e))).flatten().copied().collect();
+        way.extend(twins);
+        let new: Vec<usize> = way.into_iter().map(|e| e as usize).filter(|&e| !self.keep[e] && !self.void[e]).collect();
+        new.iter().for_each(|&e| self.keep[e] = true);
+        new.len()
+    }
+
     /// Judge the finished design: regions, warnings, number of connected pieces, loads that reach a support.
     pub fn judge(&self, mesh: &Mesh, density: &[f64], threshold: f64) -> (Vec<Region>, Vec<String>, usize, usize) {
         let solid = |e: usize| density[e] >= threshold;
