@@ -294,7 +294,10 @@ impl SimApp {
                 let board = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pcb_path();
                 if let Some(path) = board {
                     group(ui, &p, "PCB", |ui| {
-                        let on = self.pcb.open;
+                        if tool(ui, &p, "⚡", "Power", Some(p.ok), true) {
+                            self.open_board_power();
+                        }
+                        let on = self.pcb.open && self.power.one_net;
                         if tool(ui, &p, "🔌", "DC drop", Some(if on { p.accent } else { p.ok }), true) {
                             self.open_pcb_dc(ui.ctx(), &path);
                         }

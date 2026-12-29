@@ -51,6 +51,8 @@ pub struct Session {
     pub study: Option<crate::study::Study>,
     /// Last answer of `design_joint`, for its housing.
     pub joint: Option<Value>,
+    /// Last answer of `pcb_power`, for its maps.
+    pub power: Option<Arc<crate::kicad::power::Power>>,
 }
 
 impl Default for Session {
@@ -82,6 +84,7 @@ impl Default for Session {
             saved_rev: Some(0),
             study: None,
             joint: None,
+            power: None,
             surrogate: None,
         }
     }
@@ -180,6 +183,14 @@ impl Session {
         matches!(self.model.analysis.kind, AnalysisType::FullWaveEm | AnalysisType::MicrowaveHeating)
     }
     /// File of the first imported KiCad board.
+    /// The board file that 'path' names, or that of the imported board.
+    fn board_file(&self, a: &Value, workspace: Option<&std::path::Path>) -> Result<String> {
+        let raw = match opt_str(a, "path") {
+            Some(p) => p.to_string(),
+            None => self.pcb_path().ok_or_else(|| anyhow!("give 'path' (.kicad_pcb) or import a board first"))?,
+        };
+        Ok(resolve_io_path(&raw, workspace, false, &["kicad_pcb"])?.to_string_lossy().to_string())
+    }
     pub fn pcb_path(&self) -> Option<String> {
         self.model.bodies.iter().find_map(|b| match &b.shape {
             Shape::Pcb { path, .. } => Some(path.clone()),
@@ -1174,6 +1185,9 @@ impl Core {
         if tool == "board_bending" {
             return self.run_job(tool, || self.board_bending(a));
         }
+        if tool == "pcb_power" {
+            return self.run_job(tool, || self.board_power(a));
+        }
         if tool == "print_warp" {
             return self.run_job(tool, || self.print_warp(a));
         }
@@ -1329,28 +1343,46 @@ impl Core {
                 Ok(Output::text(format!("Imported '{path}' as body '{n}' ({ntri} triangles, {nseg} smooth faces). Use list_faces to see face names.")))
             }
             "pcb_nets" => {
-                let raw = match opt_str(a, "path") {
-                    Some(p) => p.to_string(),
-                    None => s.pcb_path().ok_or_else(|| anyhow!("give 'path' (.kicad_pcb) or import a board first"))?,
-                };
-                let resolved = resolve_io_path(&raw, ws_ref, false, &["kicad_pcb"])?;
-                let path = resolved.to_string_lossy().to_string();
+                let path = s.board_file(a, ws_ref)?;
                 let nets = crate::kicad::dc::net_pads(&path)?;
                 Ok(Output::json(json!({"path": path, "nets": nets.iter().map(|(n, p)| json!({"net": n, "pads": p})).collect::<Vec<_>>()})))
             }
             "pcb_dc" => {
-                let raw = match opt_str(a, "path") {
-                    Some(p) => p.to_string(),
-                    None => s.pcb_path().ok_or_else(|| anyhow!("give 'path' (.kicad_pcb) or import a board first"))?,
-                };
-                let resolved = resolve_io_path(&raw, ws_ref, false, &["kicad_pcb"])?;
-                let path = resolved.to_string_lossy().to_string();
+                let path = s.board_file(a, ws_ref)?;
                 let from = opt_str(a, "from").ok_or_else(|| anyhow!("missing 'from' (pad as REFERENCE.PAD, e.g. U1.3)"))?;
                 let to = opt_str(a, "to").ok_or_else(|| anyhow!("missing 'to' (pad as REFERENCE.PAD, e.g. J1.1)"))?;
                 let current = opt_num(a, "current").unwrap_or(1.0);
                 let temp = opt_num(a, "temperature_c").unwrap_or(20.0);
                 let r = crate::kicad::dc::dc_drop(&path, opt_str(a, "net"), from, to, current, temp)?;
                 Ok(Output::json(r))
+            }
+            "pcb_rails" => {
+                let path = s.board_file(a, ws_ref)?;
+                let mut v = crate::kicad::power::suggest(&path)?;
+                v["path"] = json!(path);
+                Ok(Output::json(v))
+            }
+            "pcb_power_map" => {
+                use crate::kicad::power::Show;
+                let r = s.power.clone().ok_or_else(|| anyhow!("run pcb_power first"))?;
+                let raw = opt_str(a, "show").unwrap_or("voltage");
+                let show = Show::parse(raw).ok_or_else(|| anyhow!("show must be voltage, current or heat, got '{raw}'"))?;
+                let layer = match opt_str(a, "layer") {
+                    Some(l) => r.layers.iter().position(|x| x.eq_ignore_ascii_case(l)).ok_or_else(|| anyhow!("no layer '{l}'; the board has {}", r.layers.join(", ")))?,
+                    None => r.busiest_layer(),
+                };
+                let w = opt_num(a, "width").unwrap_or(1000.0).clamp(200.0, 2400.0) as usize;
+                let h = opt_num(a, "height").unwrap_or(700.0).clamp(150.0, 2400.0) as usize;
+                let what = match show {
+                    Show::Drop => "voltage lost on the way (on the ground: voltage above its zero) [mV]",
+                    Show::Current => "current density [A/mm²]",
+                    Show::Heat => "board temperature [°C]",
+                };
+                let mut text = format!("{} of {}: {what}. Solved nets: {}. Numbered: weak spots of the pcb_power answer.", r.layers[layer], r.path, r.nets.join(", "));
+                if s.pcb_path().is_some_and(|p| p != r.path) {
+                    text += " The board in the model is another one.";
+                }
+                Ok(Output { text, image_png: Some(r.draw(show, layer, w, h, true, s.display.dark).png()?) })
             }
             "import_kicad" => {
                 let raw = opt_str(a, "path").ok_or_else(|| anyhow!("missing 'path' (.kicad_pcb file)"))?;
@@ -3485,6 +3517,50 @@ impl Core {
         Ok(Output::json(summary))
     }
 
+    fn board_power(&self, a: &Value) -> Result<Output> {
+        use crate::kicad::power;
+        let mut args = a.clone();
+        if let Some(o) = args.as_object_mut() {
+            o.remove("path");
+            o.retain(|_, v| !v.is_null());
+        }
+        if args.get("rails").is_none() {
+            // the currents of the last check, with whatever is given anew
+            let old = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).model.power.clone();
+            let mut old = match old {
+                Some(Value::Object(old)) => old,
+                _ => {
+                    self.say(0.0, "reading the parts");
+                    let path = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).board_file(a, self.workspace_dir().as_deref())?;
+                    let (rails, notes) = power::automatic(&path)?;
+                    serde_json::Map::from_iter([("rails".to_string(), rails), ("notes".to_string(), json!(notes))])
+                }
+            };
+            old.extend(args.as_object().cloned().unwrap_or_default());
+            args = Value::Object(old);
+        }
+        let ask: power::Ask = serde_json::from_value(args.clone()).map_err(|e| anyhow!("pcb_power: {e}"))?;
+        let ws = self.workspace_dir();
+        let (path, laminate) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = s.board_file(a, ws.as_deref())?;
+            let own = s.model.bodies.iter().find(|b| matches!(&b.shape, Shape::Pcb { path: p, .. } if *p == path)).map(|b| b.material.clone());
+            (path, s.resolve_material(own.as_deref().unwrap_or("FR-4 (PCB laminate)"))?)
+        };
+        let cb = |f: f64, m: &str| self.say(f, m);
+        let r = power::check(&path, &ask, laminate.thermal_conductivity, fem::Progress::new(&self.cancel, &cb))?;
+        let out = Output::json(r.answer.clone());
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.pcb_path().as_deref() == Some(path.as_str()) && s.model.power.as_ref() != Some(&args) {
+            s.model.power = Some(args);
+            s.revision += 1;
+            s.bump_model_rev();
+        }
+        s.power = Some(Arc::new(r));
+        s.log("Power check of the board done".to_string());
+        Ok(out)
+    }
+
     fn print_warp(&self, a: &Value) -> Result<Output> {
         let d = crate::warp::Options::default();
         let held = match opt_str(a, "bed").unwrap_or("held") {
@@ -4081,6 +4157,26 @@ pub fn tool_defs() -> Vec<Value> {
         t("predict_surrogate", "Instant what-if: estimate every study response at new parameter values from the surrogate (with ±2σ uncertainty), without solving. Labelled 'not verified'; confirm with apply_design {values} + solve.", json!({"values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "{parameter target: value}; missing parameters use the middle of their range"}}), &["values"]),
         t("optimize_design", "Find parameter values that minimise or maximise a response subject to constraints, e.g. minimise mass with min:safety_factor >= 2. Latin-hypercube exploration + bounded Nelder-Mead. Use apply_design to adopt the result.", json!({"parameters": {"type": "array", "items": {"type": "object", "properties": {"target": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"}, "round_to": {"type": "number", "description": "only use multiples of this, e.g. 0.5 (mm) or 1 for a count"}}, "required": ["target", "min", "max"]}}, "objective": {"type": "object", "properties": {"response": {"type": "string"}, "goal": {"type": "string", "enum": ["minimize", "maximize"]}}, "required": ["response"]}, "constraints": {"type": "array", "items": {"type": "object", "properties": {"response": {"type": "string"}, "op": {"type": "string", "enum": ["<=", ">="]}, "value": {"type": "number"}}, "required": ["response", "op", "value"]}}, "max_evaluations": {"type": "integer", "description": "default 30"}, "seed": {"type": "integer", "description": "random seed of the sampled designs (default 0)"}}), &["parameters", "objective"]),
         t("topology_optimize", "SIMP topology optimization of the current Static Structural, Thermal Stress or Steady Thermal setup. Without limits: the stiffest material layout (Steady Thermal: the best heat path) at the given volume fraction. With limits: the lightest shape that meets them. Elements under loads/supports and bodies that make heat stay solid. Loads can be split into cases (the loads' 'case'): the shape must work in each. The finished shape is solved again on its own mesh and every limit is judged on that ('limits' in the answer, with 'met'). The design space comes from the bodies' roles: design (may be removed), keep (always solid), keep_out (always empty, with clearance_mm), start (where the first material goes). Reports mass, connected pieces and whether each region was respected. Shows the density field and exports the shape as an STL, and with 'step' as a STEP solid.", json!({"volume_fraction": {"type": "number", "description": "fraction to keep of the material that may be removed; keep regions come on top (default 0.4). Not together with limits"}, "iterations": {"type": "integer", "description": "default 40, with limits or manufacturing 80 (with limits plus up to 60 to correct the shape after checking it)"}, "load_cases": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "weight": {"type": "number", "description": "importance when looking for the stiffest shape (default 1)"}, "temperature_c": {"type": "number", "description": "uniform part temperature in this case (Static Structural)"}}, "required": ["name"]}, "description": "Weights and temperatures of load cases; only needed to change a default"}, "limits": {"type": "object", "properties": {"stress_mpa": {"type": "number", "description": "highest von Mises stress"}, "safety_factor": {"type": "number", "description": "instead of stress_mpa: yield strength / stress, per material"}, "stress_away_from": {"type": "array", "items": {"type": "string"}, "description": "faces near which stress is not judged (corners of a fixed support, where stress grows without end as elements shrink)"}, "stress_away_mm": {"type": "number", "description": "how near (default 2 elements)"}, "displacement": {"type": "array", "items": {"type": "object", "properties": {"faces": {"type": "array", "items": {"type": "string"}}, "max_mm": {"type": "number"}, "direction": {"description": "x, y, z or a vector: only movement along it (default: total movement)"}}, "required": ["faces", "max_mm"]}, "description": "largest movement of faces; the elements at these faces stay"}, "frequency_hz": {"type": "number", "description": "lowest allowed first natural frequency"}, "buckling_factor": {"type": "number", "description": "how many times each case's loads the part must take before it buckles, e.g. 3 (Static Structural, Thermal Stress). Matters for thin parts under compression; adds about as much time as a second solve per step"}, "temperature_c": {"type": "number", "description": "highest temperature (Steady Thermal, Thermal Stress)"}}, "description": "Every limit holds in every load case. Finds the lightest shape that meets them"}, "filter_radius_mm": {"type": "number", "description": "default 1.6 × element size (with a lattice at least half a cell)"}, "lattice": {"type": "object", "properties": {"cell_mm": {"type": "number", "description": "size of one gyroid cell (default 8)"}, "skin_mm": {"type": "number", "description": "thickness of the solid skin (default 1.2)"}, "min_wall_mm": {"type": "number", "description": "thinnest lattice wall the printer makes; sets the lowest density (default 0.8)"}, "max_density": {"type": "number", "description": "densest lattice, up to 0.8 (default 0.6)"}, "graded": {"type": "boolean", "description": "denser where the load is high (default true); false: the same everywhere"}, "openings": {"type": "object", "properties": {"faces": {"type": "array", "items": {"type": "string"}}, "diameter_mm": {"type": "number", "description": "default 5"}}, "required": ["faces"], "description": "one hole is drilled into each of these faces to let powder out"}}, "description": "Instead of removing material from the outside: the outer shape stays, with a solid skin and a gyroid lattice inside, for printing (process fdm, sls or none; no step). Give {} for the defaults. volume_fraction is then the share of the whole solid part's weight (default: the middle of what is possible). The part must be thick, at least two cells between the skins. Stress is judged at its peak in the walls. Writes one closed STL and beside it a .section.png picture of a cut"}, "export_path": {"type": "string"}, "step": {"type": "boolean", "description": "also write the shape as a CAD solid for FreeCAD and others: a .step file next to the STL. Original flat faces and whole holes stay exact, extruded and sheet shapes get outlines of lines and arcs. The file is read back and solved again ('STEP: …' in the answer)"}, "manufacturing": {"type": "object", "properties": {"process": {"type": "string", "enum": ["fdm", "sls", "milling", "extrusion", "sheet"], "description": "fdm: printed layer by layer, nothing overhangs too far. sls: powder bed, no enclosed cavities. milling: a tool reaches all empty space. extrusion: one profile along an axis. sheet: one flat cut sheet (no bends)"}, "min_member_mm": {"type": "number", "description": "thinnest wall or strut (needs elements of half this size)"}, "max_member_mm": {"type": "number", "description": "thickest wall or strut, not counting keep regions"}, "direction": {"type": "string", "description": "fdm: from the bed upwards, \"+z\" (default), \"-z\", \"+x\", …"}, "max_overhang_deg": {"type": "number", "description": "fdm: largest overhang from the vertical (default 45; held to 27, 35, 45, 55 or 63)"}, "directions": {"type": "array", "items": {"type": "string"}, "description": "milling: the sides the tool comes from, e.g. [\"+z\", \"-z\"]"}, "tool_diameter_mm": {"type": "number", "description": "milling: smallest tool, so no pocket or inner corner is tighter (default: one element)"}, "axis": {"type": "string", "enum": ["x", "y", "z"], "description": "extrusion: along the profile; sheet: across its thickness"}, "thickness_mm": {"type": "number", "description": "sheet: a whole number of elements"}, "at_mm": {"type": "number", "description": "sheet: position of its lower face (default: where the loads are)"}}, "description": "How the part will be made. The optimiser only looks for shapes that can be made this way, and the finished shape is measured against each rule (in 'limits', with 'met')"}, "keep_faces": {"type": "array", "items": {"type": "string"}, "description": "Faces with a solid layer behind them (bearing seats, mating faces)"}, "keep_depth_mm": {"type": "number", "description": "Thickness of that layer (default 2 elements)"}, "mirror": {"type": "array", "items": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "at": {"type": "number"}}, "required": ["axis", "at"]}, "description": "Mirror planes, at most one per axis, e.g. [{\"axis\": \"y\", \"at\": 30}]"}, "repeat": {"type": "object", "properties": {"axis": {"type": "string", "enum": ["x", "y", "z"]}, "center": v3s("A point on the axis, mm"), "count": {"type": "integer"}}, "required": ["axis", "center", "count"], "description": "Equal copies around an axis (not together with mirror). Exact for 2 and 4 when the elements line up, otherwise to within an element."}}), &[]),
+        t("pcb_rails", "The supply rails of a KiCad board, to fill pcb_power from: each with its voltage by name, a likely source (and the regulator behind an inductor), the parts that may draw current, and the ground net. Each part has an estimated current ('amps') with where it is 'from': circuit (resistors and LEDs), datasheet (a part SimCraft knows), guess (by kind or size), unknown (needs the user: connectors, motor drivers, transistors). Improve the guesses by looking the part up in its datasheet, and ask the user about the unknown ones. Uses the imported board unless 'path' is given.", json!({"path": {"type": "string", "description": ".kicad_pcb (default: the imported board)"}}), &[]),
+        t("pcb_power", "Power check of a whole KiCad board: all rails with all their loads at once, the shared ground they return through, and the board's temperature from copper loss and parts. Gives the voltage that reaches each part, the drop in the rail and in the ground, the weak spots (thin tracks, crowded vias, parts below the limit) with what to change, and temperatures. Direct current only. See pcb_rails for rails and parts, and pcb_power_map for pictures.", json!({
+            "path": {"type": "string", "description": ".kicad_pcb (default: the imported board)"},
+            "rails": {"type": "array", "description": "left out: those of the last check, which the project keeps, or else all rails that can be told from the board, with estimated currents", "items": {"type": "object", "properties": {
+                "net": {"type": "string"}, "volts": {"type": "number", "description": "default: from the net's name, e.g. +3V3"},
+                "source": {"type": "string", "description": "part that feeds the rail (J1), or one pad of it (J1.1)"},
+                "regulator": {"type": "string", "description": "the part the ground current returns to, when the source has no ground pad: the chip behind an inductor, the connector behind a fuse"},
+                "efficiency": {"type": "number", "description": "of a switching regulator, 0 to 1; left out: linear, draws the current it gives"},
+                "loads": {"type": "array", "items": {"type": "object", "properties": {"part": {"type": "string"}, "amps": {"type": "number", "description": "leave out for a regulator that feeds another of the rails (worked out from there) or to have it estimated"}, "estimate": {"type": "string", "description": "says that amps is an estimate, and where it comes from"}}, "required": ["part"]}}
+            }, "required": ["net", "source", "loads"]}},
+            "ground": {"type": "string", "description": "net of the return current (default: found by its name)"},
+            "ambient_c": {"type": "number", "description": "surroundings (default 25)"}, "copper_c": {"type": "number", "description": "copper temperature for its resistance (default: the surroundings)"},
+            "film": {"type": "number", "description": "heat taken off each side, W/m²K (default 10: still air with radiation; 25 to 50 with a fan)"},
+            "max_drop_percent": {"type": "number", "description": "drop, there and back, that is still fine (default 5)"},
+            "heat_w": {"type": "object", "additionalProperties": {"type": "number"}, "description": "heat of parts in W by reference, in place of voltage times current (for parts that pass power on, such as motor drivers)"}
+        }), &[]),
+        t("pcb_power_map", "Picture of the last pcb_power: the board seen from above with the copper of one layer coloured by voltage lost, current density or temperature, and the weak spots numbered.", json!({
+            "show": {"type": "string", "enum": ["voltage", "current", "heat"], "description": "default voltage"}, "layer": {"type": "string", "description": "e.g. F.Cu (default: the one with most current)"},
+            "width": {"type": "number"}, "height": {"type": "number"}
+        }), &[]),
         t("board_bending", "How a circuit board bends from uneven copper when its temperature changes. A layered plate on the imported board's outline: every cell has the real copper coverage of each layer at its real height. Gives bow and twist in % (IPC-TM-650 2.4.22; 0.75 % is the usual limit for boards with surface-mount parts) and how far the board is out of flat. The board lies free; parts ride along.", json!({
             "from_c": {"type": "number", "description": "°C where the board is flat and free of stress (default 150, about the laminate's glass transition)"}, "to_c": {"type": "number", "description": "°C of the board now, e.g. 20 (default), 85 in use or 245 in reflow"},
             "top_minus_bottom_c": {"type": "number", "description": "how much warmer the top is than the bottom (default 0)"},

@@ -93,8 +93,16 @@ loads from motion, whole-robot check, print warping, boards, more motors, drop t
 | P4.10 | Drop test: a part hits a hard floor, stepped through time; yielding, permanent bending, force on the floor, further corners, flights jumped over; `drop_test` (`tests/drop.rs`, `examples/drop_test.yaml`). Rods shot at a wall: length within 3.7 %, foot within 1 % at 275 m/s and 9 % narrow at 373 m/s. No cracking | done |
 | P4.11 | Downloads: GitHub builds SimCraft for Linux, Windows and macOS (`.github/workflows/downloads.yml`), a version tag makes a draft release; accuracy page `docs/ACCURACY.md` from `simcraft bench`. Windows and macOS not tried by hand; nothing is released yet | done |
 
-Later: high-permeability magnetostatics,
-AC power integrity, component 3D models, benchmark results published with each release.
+## Phase 5: how a board works
+
+| # | Item | State |
+|---|---|---|
+| P5.1 | Power check of a whole board: every rail with all its loads and the shared ground, voltage, current and heat as maps on the copper, weak spots marked; currents and feeding parts estimated from the board, each with its origin; `pcb_rails`, `pcb_power`, `pcb_power_map` (`tests/power.rs`) | done |
+| P5.2 | Track impedance and crosstalk with a fast cross-section solver | next |
+| P5.3 | Supply impedance over frequency with the decoupling capacitors | planned |
+| P5.4 | Emissions from the board's real signals and its cables | planned |
+
+Later: high-permeability magnetostatics, component 3D models, benchmark results published with each release.
 
 See also the **Platform, Security, UX & Architecture track** below (`P2.S`, `P2.A1`, `P2.A2`, `P2.U`, `P2.W`; checklist in `todo.md`) — `P2.S` and `P2.A1` are prerequisites before `P2.3` (STEP) and `P2.5` (octree).
 
