@@ -955,7 +955,7 @@ pub fn rasterize(scene: &Scene, cam: &Camera, w: usize, h: usize, show_mesh: boo
     Frame { w, h, rgba, face_id }
 }
 
-fn draw_line(img: &mut [u8], w: usize, h: usize, x0: f64, y0: f64, x1: f64, y1: f64, c: [u8; 3]) {
+pub fn draw_line(img: &mut [u8], w: usize, h: usize, x0: f64, y0: f64, x1: f64, y1: f64, c: [u8; 3]) {
     let n = ((x1 - x0).abs().max((y1 - y0).abs()).ceil() as usize).max(1);
     for i in 0..=n {
         let t = i as f64 / n as f64;
@@ -1021,6 +1021,7 @@ const FONT: &[(char, [u8; 7])] = &[
     ('Y', [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04]),
     ('%', [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03]),
     ('Ω', [0x0E, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x1B]),
+    ('k', [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12]),
     (' ', [0; 7]),
 ];
 

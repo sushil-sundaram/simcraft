@@ -106,6 +106,8 @@ press **B** (fill all zones) and save first.
    **Check power** and click the numbered weak spots.
 9. **SOLVE ▸ PCB ▸ Signals** shows the impedance of every track and how much neighbours disturb each other. Pick a
    net in the list to correct what SimCraft took for it, and enter your board maker's insulation thickness.
+10. **SOLVE ▸ PCB ▸ Supply noise** shows how steady each chip's supply stays when its current jumps. Pick a chip to see its
+    curve and its capacitors: blue ones reach it quickly, red ones are too far away to help.
 
 **Try next:** widen a hot track in KiCad, save, re-import and compare. For the board's real
 temperature with that copper loss, add it as heat generation and solve the thermal model again.

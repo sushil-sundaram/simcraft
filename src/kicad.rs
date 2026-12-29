@@ -24,6 +24,12 @@ const CP_CU: f64 = 385.0;
 /// via barrel plating thickness [mm]
 const PLATING: f64 = 0.025;
 
+/// Hole of a via with a pad of `size` [mm]. Some boards write next to nothing where a via is filled: nobody drills that, so
+/// it is taken as half the pad, as where nothing is written.
+fn via_drill(via: &Sx, size: f64) -> f64 {
+    via.get("drill").and_then(|s| s.num(1)).filter(|d| *d >= 0.05).unwrap_or(size * 0.5)
+}
+
 const MAX_PCB_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SX_DEPTH: usize = 256;
 const MAX_PCB_PIXELS: usize = 16_000_000;
@@ -100,14 +106,17 @@ impl Sx {
 }
 
 pub mod bend;
+mod caps;
 mod copper;
 mod cut;
 mod draw;
 mod kinds;
+mod loops;
 pub mod dc;
 pub mod power;
 mod section;
 pub mod signals;
+pub mod supply;
 
 pub fn parse(text: &str) -> Result<Sx> {
     let b = text.as_bytes();
@@ -631,7 +640,7 @@ impl PcbData {
         let mut vias: Vec<(P2, f64, f64)> = Vec::new();
         for v in root.all("via") {
             if let (Some((x, y, _)), Some(d)) = (v.xy("at"), v.get("size").and_then(|s| s.num(1))) {
-                let drill = v.get("drill").and_then(|s| s.num(1)).unwrap_or(d * 0.5);
+                let drill = via_drill(v, d);
                 vias.push(([x, y], d, drill));
             }
         }
@@ -657,40 +666,39 @@ impl PcbData {
             };
             let mut lo = [f64::INFINITY; 2];
             let mut hi = [f64::NEG_INFINITY; 2];
-            let mut grow = |q: P2| {
-                lo = [lo[0].min(q[0]), lo[1].min(q[1])];
-                hi = [hi[0].max(q[0]), hi[1].max(q[1])];
+            let grow = |lo: &mut P2, hi: &mut P2, q: P2| {
+                *lo = [lo[0].min(q[0]), lo[1].min(q[1])];
+                *hi = [hi[0].max(q[0]), hi[1].max(q[1])];
             };
             let to_world = |q: P2| {
                 let r = rot(q[0], q[1], frot);
                 [fx + r[0], fy + r[1]]
             };
             // body extent: courtyard, else fabrication outline, else pads
-            let mut found = false;
+            let (mut pad_lo, mut pad_hi) = (lo, hi);
             for want in [["F.CrtYd", "B.CrtYd"], ["F.Fab", "B.Fab"]] {
                 for g in fp.items() {
                     if let Some(l) = g.str_of("layer")
                         && want.contains(&l)
                             && let Some(pts) = graphic(g) {
                                 for q in pts {
-                                    grow(to_world(q));
-                                    found = true;
+                                    grow(&mut lo, &mut hi, to_world(q));
                                 }
                             }
                 }
-                if found {
+                if lo[0].is_finite() {
                     break;
                 }
             }
             for pad in fp.all("pad") {
                 let ls = pad.layers();
                 if let Some(geo) = pad_geometry(fx, fy, frot, pad) {
-                    if !found {
-                        match &geo {
-                            PadGeo::Poly(p) => p.iter().for_each(|q| grow(*q)),
-                            PadGeo::Capsule(a, b, w) => {
-                                grow([a[0] - w / 2.0, a[1] - w / 2.0]);
-                                grow([b[0] + w / 2.0, b[1] + w / 2.0]);
+                    match &geo {
+                        PadGeo::Poly(p) => p.iter().for_each(|q| grow(&mut pad_lo, &mut pad_hi, *q)),
+                        PadGeo::Capsule(a, b, w) => {
+                            for q in [a, b] {
+                                grow(&mut pad_lo, &mut pad_hi, [q[0] - w / 2.0, q[1] - w / 2.0]);
+                                grow(&mut pad_lo, &mut pad_hi, [q[0] + w / 2.0, q[1] + w / 2.0]);
                             }
                         }
                     }
@@ -698,6 +706,10 @@ impl PcbData {
                         pads.push((ls, geo));
                     }
                 }
+            }
+            // some libraries draw only a dot for the first pin there
+            if !(0..2).any(|k| hi[k] - lo[k] > 0.5 * (pad_hi[k] - pad_lo[k])) && pad_lo[0].is_finite() {
+                (lo, hi) = (pad_lo, pad_hi);
             }
             if lo[0].is_finite() {
                 footprints.push(Footprint {
@@ -996,4 +1008,30 @@ impl PcbData {
 /// z range of the board body: [z0, z0 + thickness].
 pub fn board_bounds(d: &PcbData, offset: V3) -> (V3, V3) {
     (offset, [offset[0] + d.size[0], offset[1] + d.size[1], offset[2] + d.thickness])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Some boards write a hole of next to nothing for a filled via, and some libraries draw only a dot as a part's outline.
+    #[test]
+    fn placeholders_are_seen_through() {
+        let drill = |t: &str| via_drill(parse(&format!("(kicad_pcb {t})")).unwrap().get("via").unwrap(), 0.45);
+        assert_eq!(drill("(via (at 1 1) (size 0.45) (drill 0.00001))"), 0.225);
+        assert_eq!(drill("(via (at 1 1) (size 0.45))"), 0.225);
+        assert_eq!(drill("(via (at 1 1) (size 0.45) (drill 0.2))"), 0.2);
+        let size = |r: f64| {
+            let text = format!(
+                r#"(kicad_pcb (general (thickness 1.6)) (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user)) (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (width 0.1))
+  (footprint "X" (layer "F.Cu") (at 20 15) (property "Reference" "U1") (fp_circle (center -4 -4) (end {} -4) (layer "F.Fab") (width 0.1))
+    (pad "1" smd rect (at -4 0) (size 2 8) (layers "F.Cu")) (pad "2" smd rect (at 4 0) (size 2 8) (layers "F.Cu"))))"#,
+                -4.0 + r
+            );
+            let f = PcbData::from_text(&text, "x").unwrap().footprints.remove(0);
+            [f.hi[0] - f.lo[0], f.hi[1] - f.lo[1]]
+        };
+        assert_eq!(size(0.1).map(|v| v.round()), [10.0, 8.0]);
+        assert_eq!(size(4.0).map(|v| v.round()), [8.0, 8.0]);
+    }
 }

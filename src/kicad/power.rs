@@ -126,7 +126,7 @@ pub(super) fn is_chip(r: &str) -> bool {
 
 impl BoardNets {
     /// Pads of "U3" or "U3.4" on a net.
-    fn pads_of(&self, spec: &str, net: &str) -> Vec<usize> {
+    pub(super) fn pads_of(&self, spec: &str, net: &str) -> Vec<usize> {
         let on = |p: &super::copper::Pad| p.net.as_deref() == Some(net);
         let whole: Vec<usize> = (0..self.pads.len()).filter(|&i| on(&self.pads[i]) && self.pads[i].reference.eq_ignore_ascii_case(spec)).collect();
         if !whole.is_empty() {
@@ -136,12 +136,12 @@ impl BoardNets {
         (0..self.pads.len()).filter(|&i| on(&self.pads[i]) && self.pads[i].reference.eq_ignore_ascii_case(r) && self.pads[i].number == n).collect()
     }
     /// The part of "U3" or "U3.4", as the board writes it.
-    fn part_of(&self, spec: &str) -> Option<String> {
+    pub(super) fn part_of(&self, spec: &str) -> Option<String> {
         let find = |r: &str| self.pads.iter().find(|p| p.reference.eq_ignore_ascii_case(r)).map(|p| p.reference.clone());
         find(spec).or_else(|| find(spec.rsplit_once('.')?.0))
     }
     /// Parts on a net, in the order of the file, each once.
-    fn parts_on(&self, net: &str) -> Vec<&str> {
+    pub(super) fn parts_on(&self, net: &str) -> Vec<&str> {
         let mut v: Vec<&str> = Vec::new();
         for p in self.pads.iter().filter(|p| p.net.as_deref() == Some(net)) {
             if !v.contains(&p.reference.as_str()) {
@@ -150,14 +150,14 @@ impl BoardNets {
         }
         v
     }
-    fn ground(&self) -> Option<String> {
+    pub(super) fn ground(&self) -> Option<String> {
         let mut count: BTreeMap<&str, usize> = BTreeMap::new();
         for n in self.pads.iter().filter_map(|p| p.net.as_deref()).filter(|n| is_ground(n)) {
             *count.entry(n).or_default() += 1;
         }
         count.into_iter().max_by_key(|x| x.1).map(|x| x.0.to_string())
     }
-    fn area(&self, pad: usize) -> f64 {
+    pub(super) fn area(&self, pad: usize) -> f64 {
         match &self.pads[pad].geo {
             PadGeo::Poly(p) => 0.5 * (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>().abs(),
             PadGeo::Capsule(a, b, w) => std::f64::consts::PI * w * w / 4.0 + w * (b[0] - a[0]).hypot(b[1] - a[1]),
@@ -184,19 +184,19 @@ fn supply_pin(net: &str) -> bool {
     net.strip_prefix("Net-(").and_then(|n| n.trim_end_matches(')').rsplit_once('-')).is_some_and(|(_, pin)| pin.to_uppercase().starts_with('V') || pin.to_uppercase().starts_with("AV"))
 }
 /// The one other net of a part with two.
-fn other_net<'a>(b: &'a BoardNets, part: &str, net: &str) -> Option<&'a str> {
+pub(super) fn other_net<'a>(b: &'a BoardNets, part: &str, net: &str) -> Option<&'a str> {
     let mut far = b.pads.iter().filter(|p| p.reference == part).filter_map(|p| p.net.as_deref()).filter(|n| *n != net && !n.is_empty());
     let first = far.next()?;
     (!is_ground(first) && far.all(|n| n == first)).then_some(first)
 }
 /// Fuse, ferrite, jumper, net tie, filter coil or a resistor of a few milliohms.
-fn passes_on(b: &BoardNets, part: &str) -> bool {
+pub(super) fn passes_on(b: &BoardNets, part: &str) -> bool {
     let l = letters(part);
     let value = || b.board.footprints.iter().find(|f| f.reference == part && f.fitted).map(|f| f.value.as_str());
     ["F", "FB", "JP", "NT", "L"].contains(&l.as_str()) && value().is_some() || l == "R" && value().and_then(super::draw::ohms).is_some_and(|r| r <= 0.1)
 }
 /// The chip that makes a rail: by its power output, or behind a coil (then with the chip as the second).
-fn driver(b: &BoardNets, net: &str) -> Option<(Option<String>, Option<String>)> {
+pub(super) fn driver(b: &BoardNets, net: &str) -> Option<(Option<String>, Option<String>)> {
     let on = || b.pads.iter().filter(|p| p.net.as_deref() == Some(net));
     if let Some(p) = on().find(|p| p.kind.starts_with("power_out")) {
         return Some((Some(p.reference.clone()), None));
@@ -229,6 +229,28 @@ pub(super) fn rail_names(b: &BoardNets) -> Vec<&str> {
     parts.into_iter().filter(|(n, (on, out))| on.len() > 1 && !switches(n) && !control(n) && (*out || named(n))).map(|x| x.0).collect()
 }
 
+/// The part that likely feeds a rail, and the one its current returns to when that is another. `names`: all rails.
+pub(super) fn feeder(b: &BoardNets, net: &str, names: &[&str]) -> (Option<String>, Option<String>) {
+    let parts = b.parts_on(net);
+    let pick = |f: &dyn Fn(&str) -> bool| parts.iter().find(|r| f(r)).map(|r| r.to_string());
+    let plug = |r: &str| is_connector(r) && !["TP", "SW", "K"].contains(&letters(r).as_str());
+    // parts that only pass the current on, and the net behind them
+    let links: Vec<(String, &str)> = parts.iter().filter(|r| passes_on(b, r)).filter_map(|r| Some((r.to_string(), other_net(b, r, net)?))).collect();
+    let behind = |f: &dyn Fn(&str) -> bool| links.iter().find(|l| f(l.1)).map(|l| l.0.clone());
+    match (driver(b, net), behind(&|far| driver(b, far).is_some())) {
+        (Some(d), _) => d,
+        (None, Some(link)) => (Some(link), None),
+        _ => match pick(&plug) {
+            Some(j) => (Some(j), None),
+            None => match links.iter().find_map(|l| Some((l, b.parts_on(l.1).into_iter().find(|r| plug(r))?))) {
+                // the current returns to the connector, unless the net behind is a rail that is checked itself
+                Some((l, j)) => (Some(l.0.clone()), (!names.contains(&l.1)).then(|| j.to_string())),
+                None => (behind(&|far| !names.contains(&far)), None),
+            },
+        },
+    }
+}
+
 /// Efficiency taken for a switching regulator until you give it.
 const SWITCHING: f64 = 0.85;
 
@@ -238,23 +260,7 @@ fn suggest_for(b: &BoardNets) -> Value {
     for &net in &names {
         let on = || b.pads.iter().filter(move |p| p.net.as_deref() == Some(net));
         let parts = b.parts_on(net);
-        let pick = |f: &dyn Fn(&str) -> bool| parts.iter().find(|r| f(r)).map(|r| r.to_string());
-        let plug = |r: &str| is_connector(r) && !["TP", "SW", "K"].contains(&letters(r).as_str());
-        // parts that only pass the current on, and the net behind them
-        let links: Vec<(String, &str)> = parts.iter().filter(|r| passes_on(b, r)).filter_map(|r| Some((r.to_string(), other_net(b, r, net)?))).collect();
-        let behind = |f: &dyn Fn(&str) -> bool| links.iter().find(|l| f(l.1)).map(|l| l.0.clone());
-        let (source, regulator) = match (driver(b, net), behind(&|far| driver(b, far).is_some())) {
-            (Some(d), _) => d,
-            (None, Some(link)) => (Some(link), None),
-            _ => match pick(&plug) {
-                Some(j) => (Some(j), None),
-                None => match links.iter().find_map(|l| Some((l, b.parts_on(l.1).into_iter().find(|r| plug(r))?))) {
-                    // the current returns to the connector, unless the net behind is a rail that is checked itself
-                    Some((l, j)) => (Some(l.0.clone()), (!names.contains(&l.1)).then(|| j.to_string())),
-                    None => (behind(&|far| !names.contains(&far)), None),
-                },
-            },
-        };
+        let (source, regulator) = feeder(b, net, &names);
         let draws = |r: &str| Some(r) != source.as_deref() && Some(r) != regulator.as_deref() && (is_chip(r) || is_connector(r) || ["F", "FB", "L"].contains(&letters(r).as_str()) || on().any(|p| p.reference == r && p.kind.starts_with("power_in")));
         let loads: Vec<&&str> = parts.iter().filter(|r| draws(r) && letters(r) != "TP").collect();
         // behind an inductor sits a switching regulator
@@ -1241,7 +1247,7 @@ fn dot(p: &mut Picture, x: f64, y: f64, c: [u8; 3]) {
         p.rgba[o..o + 3].copy_from_slice(&c);
     }
 }
-fn outline(p: &mut Picture, a: P2, b: P2, c: [u8; 3]) {
+pub(super) fn outline(p: &mut Picture, a: P2, b: P2, c: [u8; 3]) {
     for x in a[0] as i64..=b[0] as i64 {
         dot(p, x as f64, a[1], c);
         dot(p, x as f64, b[1], c);
