@@ -193,7 +193,6 @@ fn what_cannot_be_checked_is_said() {
     let p = tee("wrong");
     let rail = |loads: Value| json!({"path": p, "rails": [{"net": "+5V", "source": "J1", "loads": loads}]});
     assert!(fails(&c, rail(json!([{"part": "U9", "amps": 1}]))).contains("parts on it: J1, U1, U2"));
-    assert!(fails(&c, rail(json!([{"part": "U1"}]))).contains("amps"));
     assert!(fails(&c, rail(json!([{"part": "U1", "amps": 0}]))).contains("0 A"));
     assert!(fails(&c, rail(json!([{"part": "U1", "amps": -1}]))).contains("0 A or more"));
     assert!(fails(&c, rail(json!([{"part": "U1", "amps": 1}, {"part": "u1.1", "amps": 1}]))).contains("twice"));
@@ -220,9 +219,10 @@ fn rails_are_suggested() {
     assert_eq!(r["ground"], "GND");
     let rail = |r: &Value, n: &str| r["rails"].as_array().unwrap().iter().find(|x| x["net"] == n).unwrap().clone();
     assert_eq!(rail(&r, "+5V")["source"], "J1");
-    assert_eq!(rail(&r, "+5V")["loads"], json!([{"part": "U1", "feeds_another_rail": true}]));
+    let loads = |r: Value| r["loads"].as_array().unwrap().iter().map(|l| (l["part"].as_str().unwrap().to_string(), l["feeds_another_rail"] == true)).collect::<Vec<_>>();
+    assert_eq!(loads(rail(&r, "+5V")), [("U1".to_string(), true)]);
     assert_eq!(rail(&r, "+3V3")["source"], "U1");
-    assert_eq!(rail(&r, "+3V3")["loads"], json!([{"part": "U2", "feeds_another_rail": false}]));
+    assert_eq!(loads(rail(&r, "+3V3")), [("U2".to_string(), false)]);
     // a switching regulator feeds its rail through an inductor
     let p = board("buck", [40.0, 20.0], &[part("U1", [5.0, 10.0], &(pad("1", 0.0, 0.0, "F.Cu", "+12V", "power_in") + &pad("2", 2.0, 0.0, "F.Cu", "SW", "output"))), part("L1", [12.0, 10.0], &(pad("1", 0.0, 0.0, "F.Cu", "SW", "passive") + &pad("2", 3.0, 0.0, "F.Cu", "+5V", "passive"))), part("U2", [30.0, 10.0], &pad("1", 0.0, 0.0, "F.Cu", "+5V", "power_in"))]);
     let r = rail(&call(&c, "pcb_rails", json!({"path": p})), "+5V");
@@ -234,8 +234,6 @@ fn rails_are_suggested() {
 fn the_project_keeps_the_currents() {
     let c = new_core();
     let path = tee("kept");
-    let nothing = format!("{:#}", c.call("pcb_power", &json!({"path": path})).err().expect("no rails yet"));
-    assert!(nothing.contains("rails"), "{nothing}");
     call(&c, "import_kicad", json!({"path": path}));
     let first = call(&c, "pcb_power", json!({"rails": [{"net": "+5V", "source": "J1", "loads": [{"part": "U1", "amps": 1.0}, {"part": "U2", "amps": 0.5}]}]}));
     let file = std::env::temp_dir().join(format!("simcraft-power-{}.simcraft", std::process::id()));
@@ -246,4 +244,63 @@ fn the_project_keeps_the_currents() {
     std::fs::remove_file(&file).ok();
     assert_eq!(first["rails"][0]["loads"][0]["total_drop_mv"], again["rails"][0]["loads"][0]["total_drop_mv"]);
     assert_eq!((&first["ok"], &again["ok"]), (&json!(true), &json!(false)), "{again}");
+}
+
+/// Without any currents given, the check fills them in and says where each comes from.
+#[test]
+fn currents_are_estimated() {
+    let c = new_core();
+    let named = |name: &str, value: &str, at: [f64; 2], pads: &str| part(name, at, &format!(r#"(property "Value" "{value}" (at 0 0 0)) {pads}"#));
+    let two = |a: &str, b: &str| pad("1", 0.0, 0.0, "F.Cu", a, "passive") + &pad("2", 2.0, 0.0, "F.Cu", b, "passive");
+    let chip = |net: &str| pad("1", 0.0, 0.0, "F.Cu", net, "power_in") + &pad("2", 0.0, 0.0, "B.Cu", "GND", "power_in");
+    let mut v = vec![track([5.0, 10.0], [75.0, 10.0], 1.0, "F.Cu", "+5V"), track([5.0, 10.0], [75.0, 10.0], 1.0, "B.Cu", "GND")];
+    v.push(named("J1", "IN", [5.0, 10.0], &chip("+5V")));
+    v.push(named("U1", "SN65HVD230", [15.0, 10.0], &chip("+5V")));
+    // half of its supply pins are on another rail, and one signal pin is tied to this one
+    v.push(named("U2", "W5500", [25.0, 10.0], &(chip("+5V") + &pad("3", 0.0, 4.0, "F.Cu", "+3V3", "power_in") + &pad("4", 1.0, 0.0, "F.Cu", "+5V", "input"))));
+    v.push(named("U3", "WHATSIT", [35.0, 10.0], &chip("+5V")));
+    v.push(named("R1", "1k", [45.0, 10.0], &two("+5V", "LED1")));
+    v.push(named("D1", "LED", [47.0, 10.0], &(pad("1", 0.0, 0.0, "F.Cu", "LED1", "passive") + &pad("2", 0.0, 5.0, "F.Cu", "GND", "passive"))));
+    v.push(named("R2", "500", [55.0, 10.0], &two("+5V", "GND")));
+    v.push(named("R3", "10k", [60.0, 10.0], &two("+5V", "RESET")));
+    v.push(named("J2", "MOTOR", [75.0, 10.0], &chip("+5V")));
+    let path = board("estimated", [80.0, 20.0], &v);
+    let r = call(&c, "pcb_rails", json!({"path": path}));
+    let loads = r["rails"].as_array().unwrap().iter().find(|r| r["net"] == "+5V").unwrap()["loads"].as_array().unwrap().clone();
+    let one = |p: &str| loads.iter().find(|l| l["part"] == p).cloned().unwrap_or_default();
+    for (p, amps, from) in [("U1", 0.017, "datasheet"), ("U2", 0.066, "datasheet"), ("U3", 0.005, "guess"), ("R1", 0.003, "circuit"), ("R2", 0.01, "circuit")] {
+        near(p, f(&one(p)["amps"]), amps, 1e-6);
+        assert_eq!(one(p)["from"], from, "{p}");
+    }
+    assert_eq!((&one("J2")["from"], &one("J2")["amps"], &one("R3")), (&json!("unknown"), &Value::Null, &Value::Null));
+    // the whole check on its own
+    let r = call(&c, "pcb_power", json!({"path": path}));
+    near("all together", f(&r["rails"][0]["amps"]), 0.101, 1e-6);
+    assert!(load(&r, 0, "U3")["estimate"].as_str().unwrap().starts_with("guess"));
+    let w = r["warnings"].to_string();
+    assert!(w.contains("5 of 5 currents are estimates") && w.contains("U3") && w.contains("J2"), "{w}");
+    // a current that is left out is filled in, one that cannot be told is asked for
+    let rail = |loads: Value| json!({"path": path, "rails": [{"net": "+5V", "source": "J1", "loads": loads}]});
+    near("one filled in", f(&load(&call(&c, "pcb_power", rail(json!([{"part": "U1"}]))), 0, "U1")["amps"]), 0.017, 1e-6);
+    assert!(fails(&c, rail(json!([{"part": "J2"}]))).contains("amps"));
+}
+
+/// Connector, shunt, supply, chip: the shunt is found as what feeds the rail, turns no power into heat, and the ground is
+/// measured from the connector.
+#[test]
+fn a_shunt_joins_two_rails() {
+    let c = new_core();
+    let both = |net: &str| pad("1", 0.0, 0.0, "F.Cu", net, "passive") + &pad("2", 0.0, 0.0, "B.Cu", "GND", "passive");
+    let shunt = r#"(property "Value" "R_0R001_0805" (at 0 0 0))"#.to_string() + &pad("1", 0.0, 0.0, "F.Cu", "+5V_IN", "passive") + &pad("2", 3.0, 0.0, "F.Cu", "+5V", "passive");
+    let v = [track([5.0, 10.0], [20.0, 10.0], 1.0, "F.Cu", "+5V_IN"), track([23.0, 10.0], [45.0, 10.0], 1.0, "F.Cu", "+5V"), track([5.0, 10.0], [45.0, 10.0], 1.0, "B.Cu", "GND"), part("J1", [5.0, 10.0], &both("+5V_IN")), part("R9", [20.0, 10.0], &shunt), part("U1", [45.0, 10.0], &both("+5V"))];
+    let path = board("shunt", [50.0, 20.0], &v);
+    let r = call(&c, "pcb_rails", json!({"path": path}));
+    let rail = r["rails"].as_array().unwrap().iter().find(|x| x["net"] == "+5V").unwrap();
+    assert_eq!((rail["source"].as_str(), &rail["regulator"]), (Some("R9"), &Value::Null));
+    let r = call(&c, "pcb_power", json!({"path": path, "copper_c": 20, "rails": [{"net": "+5V", "source": "R9", "loads": [{"part": "U1", "amps": 1.0}]}, {"net": "+5V_IN", "source": "J1", "loads": [{"part": "R9"}]}]}));
+    near("through the shunt", f(&load(&r, 1, "R9")["amps"]), 1.0, 1e-9);
+    near("ground rise [mV]", f(&load(&r, 0, "U1")["ground_rise_mv"]), 1e3 * track_ohm(39.0, 1.0), 0.01);
+    let warm = r["temperature"]["parts"].as_array().unwrap();
+    assert_eq!((warm.len(), &warm[0]["part"]), (1, &json!("U1")), "{warm:?}");
+    assert!(!r["warnings"].to_string().contains("no pad on"), "{}", r["warnings"]);
 }

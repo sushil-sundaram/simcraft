@@ -97,7 +97,7 @@ loads from motion, whole-robot check, print warping, boards, more motors, drop t
 
 | # | Item | State |
 |---|---|---|
-| P5.1 | Power check of a whole board: every rail with all its loads and the shared ground, voltage, current and heat as maps on the copper, weak spots marked; `pcb_rails`, `pcb_power`, `pcb_power_map` (`tests/power.rs`) | done |
+| P5.1 | Power check of a whole board: every rail with all its loads and the shared ground, voltage, current and heat as maps on the copper, weak spots marked; currents and feeding parts estimated from the board, each with its origin; `pcb_rails`, `pcb_power`, `pcb_power_map` (`tests/power.rs`) | done |
 | P5.2 | Track impedance and crosstalk with a fast cross-section solver | next |
 | P5.3 | Supply impedance over frequency with the decoupling capacitors | planned |
 | P5.4 | Emissions from the board's real signals and its cables | planned |

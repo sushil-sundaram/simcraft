@@ -309,14 +309,26 @@ Copper and laminate change size by different amounts, so a board with more coppe
 its voltage, and does the copper stand the current?" for all rails of the board at once, with the ground
 that brings the current back.
 
-1. Choose a **rail**. SimCraft finds the rails by their names and suggests what feeds each one; check that
-   and change it if needed. A dot marks the rails that carry current.
-2. Enter what each part on it draws. The currents are not in a board file: take them from the datasheets.
-   A regulator's own input current can be worked out *from the rail it feeds*: a linear one takes in what it
-   gives out, a switching one less, by its **efficiency** and the two voltages.
-3. **Check power**. The map then shows, layer by layer, the **voltage lost** on the way (on the ground: how
-   far it has risen), the **current** density or the **heat**. Point at the copper to read values, drag and
-   scroll to look closer.
+1. **Check power**. SimCraft has found the rails, what feeds each one (also through a coil, fuse, jumper or
+   shunt) and what each part probably draws.
+2. Look over the currents. A board file does not hold them, so each is marked with where it comes from:
+   - *worked out*: resistors to ground and lit LEDs, from the circuit;
+   - *datasheet*: a part SimCraft knows, at heavy use (such as an ESP32 sending Wi-Fi). A part on several
+     rails is shared out by its supply pins;
+   - *guess*: a usual value for that kind of part, or only from its number of pins. **Can be far off**: type
+     over the large ones first;
+   - *not known*: what is plugged into a connector, a motor, what a transistor switches. Left out until you
+     enter it.
+
+   Point at the mark to see the reason. A regulator's own input current is worked out *from the rail it
+   feeds*: a linear one takes in what it gives out, a switching one less, by its **efficiency** (85 % until
+   you change it) and the two voltages.
+3. Choose another **rail** to see or change its parts and what feeds it. A dot marks the rails that carry
+   current.
+
+The map shows, layer by layer, the **voltage lost** on the way (on the ground: how
+far it has risen), the **current** density or the **heat**. Point at the copper to read values, drag and
+scroll to look closer.
 
 The numbered **weak spots** are parts that lose more than the limit (5 % of the voltage, there and back),
 tracks and vias that would warm by 10 °C (orange) or 20 °C (red) after IPC-2221, and parts that the rail's
@@ -326,6 +338,7 @@ copper does not reach. Click one to see it on the map. The project keeps the cur
 connector behind a fuse.
 
 What it rests on:
+- The result is only as good as the currents. The answer says how many are estimates and which are guesses.
 - Every rail and the ground are resistor networks made from the board's own copper (tracks, zones, pads,
   vias with 25 µm of plating). One ground carries the return current of all rails. A part's current is
   shared between its pins by pad area.
@@ -340,8 +353,8 @@ What it rests on:
 Against hand calculations (`tests/power.rs`): drops within 0.5 % and the ground's rise within 1.5 % for two
 loads on a shared trunk, the warming along a heated track within 4 %, and heat in equal to heat out.
 
-MCP: `pcb_rails` (what SimCraft suggests), `pcb_power` (the check; without `rails` it uses those that the
-project keeps) and `pcb_power_map` (a picture of voltage, current or heat on one layer).
+MCP: `pcb_rails` (rails, parts and estimated currents), `pcb_power` (the check; without `rails` it uses those
+that the project keeps, or else the estimates) and `pcb_power_map` (a picture of voltage, current or heat on one layer).
 
 #### DC current in a net (IR drop, current density, IPC-2221)
 

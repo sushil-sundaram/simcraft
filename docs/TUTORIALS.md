@@ -102,7 +102,7 @@ press **B** (fill all zones) and save first.
    corners), and the tracks carrying the most current with their **IPC-2221 temperature rise** —
    orange above 10 °C, red above 20 °C. *Width for 10 °C* is the width IPC-2221 recommends.
 
-8. For all chips at once, open **SOLVE ▸ PCB ▸ Power**: enter what each part on the rail draws, press
+8. For all chips at once, open **SOLVE ▸ PCB ▸ Power**: look over the currents SimCraft filled in, press
    **Check power** and click the numbered weak spots.
 
 **Try next:** widen a hot track in KiCad, save, re-import and compare. For the board's real

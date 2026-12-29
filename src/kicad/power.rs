@@ -9,6 +9,7 @@
 
 use super::copper::{BoardNets, Flow, NetCopper};
 use super::dc::{SHORT_MM, ipc2221_rise, ipc2221_width};
+use super::draw::{How, Parts};
 use super::*;
 use crate::fem::Progress;
 use crate::render::{band_color, draw_legend, draw_text, png_bytes};
@@ -30,6 +31,9 @@ const NONE: u8 = u8::MAX;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ask {
+    /// Said again among the warnings: what an automatic check left out.
+    #[serde(default)]
+    pub notes: Vec<String>,
     pub rails: Vec<Rail>,
     /// Net that the current returns through; found by its name when left out.
     #[serde(default)]
@@ -70,9 +74,12 @@ pub struct Rail {
 #[serde(deny_unknown_fields)]
 pub struct Load {
     pub part: String,
-    /// Left out for a regulator that feeds another rail: worked out from that rail.
+    /// Left out: worked out from the rail that the part feeds, or else estimated.
     #[serde(default)]
     pub amps: Option<f64>,
+    /// `amps` is an estimate, with this reason.
+    #[serde(default)]
+    pub estimate: Option<String>,
 }
 fn room() -> f64 {
     25.0
@@ -101,19 +108,19 @@ pub fn volts_in_name(net: &str) -> Option<f64> {
     (s.iter().collect::<String>() == "VBUS").then_some(5.0)
 }
 
-fn is_ground(net: &str) -> bool {
+pub(super) fn is_ground(net: &str) -> bool {
     let n = net.rsplit('/').next().unwrap_or(net).to_uppercase();
     n.contains("GND") || ["VSS", "0V", "GROUND", "EARTH"].contains(&n.as_str())
 }
 
 /// Letters that a reference starts with: "U12" → "U".
-fn letters(reference: &str) -> String {
+pub(super) fn letters(reference: &str) -> String {
     reference.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_uppercase()
 }
-fn is_connector(r: &str) -> bool {
-    ["J", "P", "CN", "CON", "X", "BT", "USB", "TP", "K", "SW"].contains(&letters(r).as_str())
+pub(super) fn is_connector(r: &str) -> bool {
+    ["J", "P", "CN", "CON", "X", "BT", "USB", "TP", "K", "SW", "BUS"].contains(&letters(r).as_str())
 }
-fn is_chip(r: &str) -> bool {
+pub(super) fn is_chip(r: &str) -> bool {
     ["U", "IC", "Q", "M", "A", "MOD", "VR", "REG"].contains(&letters(r).as_str())
 }
 
@@ -163,48 +170,194 @@ pub fn suggest(path: &str) -> Result<Value> {
     Ok(suggest_for(&BoardNets::load(path)?))
 }
 
-fn suggest_for(b: &BoardNets) -> Value {
-    let mut nets: Vec<&str> = b.pads.iter().filter_map(|p| p.net.as_deref()).filter(|n| !n.is_empty() && !is_ground(n)).collect();
-    nets.sort_unstable();
-    nets.dedup();
-    let named = |net: &str| {
-        let last = net.rsplit('/').next().unwrap_or(net).to_uppercase();
-        last.starts_with('+') || volts_in_name(net).is_some() || ["VCC", "VDD", "VIN", "VBAT", "VBUS", "VSYS", "PWR"].iter().any(|k| last.starts_with(k))
-    };
-    let mut rails: Vec<Value> = Vec::new();
-    for net in nets {
-        let on = || b.pads.iter().filter(move |p| p.net.as_deref() == Some(net));
-        let known = named(net);
-        let parts = b.parts_on(net);
-        if parts.len() < 2 || !known && !on().any(|p| p.kind.starts_with("power_out")) {
-            continue;
+/// The switching side of a regulator, as "5V_SW" or "Net-(U1-LX)".
+fn switches(net: &str) -> bool {
+    net.to_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|t| ["SW", "LX", "PH", "PHASE", "SW1", "SW2"].contains(&t))
+}
+/// A control signal named after a supply, as "5V_EN" or "3V3_FB".
+fn control(net: &str) -> bool {
+    let last = net.rsplit('/').next().unwrap_or(net).to_uppercase();
+    last.split(|c: char| !c.is_ascii_alphanumeric()).skip(1).any(|t| ["FB", "EN", "MODE", "ISET", "ILIM", "SENSE", "PG", "PGOOD", "SS", "BST", "BOOT", "COMP", "SEL", "DET", "INT", "RST", "FAULT", "FLT"].contains(&t.trim_end_matches(|c: char| c.is_ascii_digit())))
+}
+/// "Net-(U20-VCC)": a net named after a supply pin.
+fn supply_pin(net: &str) -> bool {
+    net.strip_prefix("Net-(").and_then(|n| n.trim_end_matches(')').rsplit_once('-')).is_some_and(|(_, pin)| pin.to_uppercase().starts_with('V') || pin.to_uppercase().starts_with("AV"))
+}
+/// The one other net of a part with two.
+fn other_net<'a>(b: &'a BoardNets, part: &str, net: &str) -> Option<&'a str> {
+    let mut far = b.pads.iter().filter(|p| p.reference == part).filter_map(|p| p.net.as_deref()).filter(|n| *n != net && !n.is_empty());
+    let first = far.next()?;
+    (!is_ground(first) && far.all(|n| n == first)).then_some(first)
+}
+/// Fuse, ferrite, jumper, net tie, filter coil or a resistor of a few milliohms.
+fn passes_on(b: &BoardNets, part: &str) -> bool {
+    let l = letters(part);
+    let value = || b.board.footprints.iter().find(|f| f.reference == part && f.fitted).map(|f| f.value.as_str());
+    ["F", "FB", "JP", "NT", "L"].contains(&l.as_str()) && value().is_some() || l == "R" && value().and_then(super::draw::ohms).is_some_and(|r| r <= 0.1)
+}
+/// The chip that makes a rail: by its power output, or behind a coil (then with the chip as the second).
+fn driver(b: &BoardNets, net: &str) -> Option<(Option<String>, Option<String>)> {
+    let on = || b.pads.iter().filter(|p| p.net.as_deref() == Some(net));
+    if let Some(p) = on().find(|p| p.kind.starts_with("power_out")) {
+        return Some((Some(p.reference.clone()), None));
+    }
+    // between two rails, or at a supply pin, a coil is only a filter
+    on().filter(|p| letters(&p.reference) == "L").find_map(|l| {
+        let far = other_net(b, &l.reference, net).filter(|n| switches(n) || !named(n) && !supply_pin(n))?;
+        let chip = b.parts_on(far).into_iter().find(|r| is_chip(r))?;
+        let takes = b.pads.iter().any(|p| p.reference == chip && p.net.as_deref() == Some(far) && (p.kind.starts_with("power_in") || p.kind == "input"));
+        (!takes).then(|| (Some(l.reference.clone()), Some(chip.to_string())))
+    })
+}
+
+/// The net's name says that it is a supply.
+pub(super) fn named(net: &str) -> bool {
+    let last = net.rsplit('/').next().unwrap_or(net).to_uppercase();
+    last.starts_with('+') || volts_in_name(net).is_some() || ["VCC", "VDD", "VIN", "VBAT", "VBUS", "VSYS", "PWR"].iter().any(|k| last.starts_with(k))
+}
+
+/// Nets that look like supplies, by name or by a part's power output, and join two parts or more.
+fn rail_names(b: &BoardNets) -> Vec<&str> {
+    let mut parts: BTreeMap<&str, (std::collections::BTreeSet<&str>, bool)> = BTreeMap::new();
+    for p in &b.pads {
+        if let Some(n) = p.net.as_deref().filter(|n| !n.is_empty() && !is_ground(n)) {
+            let e = parts.entry(n).or_default();
+            e.0.insert(&p.reference);
+            e.1 |= p.kind.starts_with("power_out");
         }
+    }
+    parts.into_iter().filter(|(n, (on, out))| on.len() > 1 && !switches(n) && !control(n) && (*out || named(n))).map(|x| x.0).collect()
+}
+
+/// Efficiency taken for a switching regulator until you give it.
+const SWITCHING: f64 = 0.85;
+
+fn suggest_for(b: &BoardNets) -> Value {
+    let mut rails: Vec<Value> = Vec::new();
+    let names = rail_names(b);
+    for &net in &names {
+        let on = || b.pads.iter().filter(move |p| p.net.as_deref() == Some(net));
+        let parts = b.parts_on(net);
         let pick = |f: &dyn Fn(&str) -> bool| parts.iter().find(|r| f(r)).map(|r| r.to_string());
-        let feeds = |r: &str| on().any(|p| p.reference == r && p.kind.starts_with("power_out"));
-        let coil = pick(&|r| letters(r) == "L");
-        // the chip on the other side of the coil; between two rails a coil is only a filter
-        let behind = coil.as_deref().and_then(|l| {
-            let far = b.pads.iter().find(|p| p.reference == l && p.net.as_deref() != Some(net)).and_then(|p| p.net.as_deref()).filter(|n| !named(n))?;
-            b.parts_on(far).into_iter().find(|r| is_chip(r)).map(String::from)
-        });
-        let through = pick(&|r| ["F", "FB"].contains(&letters(r).as_str()));
-        let (source, regulator) = match (pick(&feeds), behind) {
-            (Some(s), _) => (Some(s), None),
-            (None, Some(u)) => (coil, Some(u)),
-            _ => (pick(&|r| is_connector(r) && !["TP", "SW", "K"].contains(&letters(r).as_str())).or(through).or(coil), None),
+        let plug = |r: &str| is_connector(r) && !["TP", "SW", "K"].contains(&letters(r).as_str());
+        // parts that only pass the current on, and the net behind them
+        let links: Vec<(String, &str)> = parts.iter().filter(|r| passes_on(b, r)).filter_map(|r| Some((r.to_string(), other_net(b, r, net)?))).collect();
+        let behind = |f: &dyn Fn(&str) -> bool| links.iter().find(|l| f(l.1)).map(|l| l.0.clone());
+        let (source, regulator) = match (driver(b, net), behind(&|far| driver(b, far).is_some())) {
+            (Some(d), _) => d,
+            (None, Some(link)) => (Some(link), None),
+            _ => match pick(&plug) {
+                Some(j) => (Some(j), None),
+                None => match links.iter().find_map(|l| Some((l, b.parts_on(l.1).into_iter().find(|r| plug(r))?))) {
+                    // the current returns to the connector, unless the net behind is a rail that is checked itself
+                    Some((l, j)) => (Some(l.0.clone()), (!names.contains(&l.1)).then(|| j.to_string())),
+                    None => (behind(&|far| !names.contains(&far)), None),
+                },
+            },
         };
-        let draws = |r: &str| Some(r) != source.as_deref() && (is_chip(r) || is_connector(r) || ["F", "FB", "L"].contains(&letters(r).as_str()) || on().any(|p| p.reference == r && p.kind.starts_with("power_in")));
+        let draws = |r: &str| Some(r) != source.as_deref() && Some(r) != regulator.as_deref() && (is_chip(r) || is_connector(r) || ["F", "FB", "L"].contains(&letters(r).as_str()) || on().any(|p| p.reference == r && p.kind.starts_with("power_in")));
         let loads: Vec<&&str> = parts.iter().filter(|r| draws(r) && letters(r) != "TP").collect();
-        rails.push(json!({"net": net, "volts": volts_in_name(net), "source": source, "regulator": regulator, "parts": parts, "loads": loads, "pads": on().count()}));
+        // behind an inductor sits a switching regulator
+        let efficiency = (regulator.is_some() && driver(b, net).is_some()).then_some(SWITCHING);
+        rails.push(json!({"net": net, "volts": volts_in_name(net), "source": source, "regulator": regulator, "efficiency": efficiency, "parts": parts, "loads": loads, "pads": on().count()}));
     }
     rails.sort_by_key(|r| std::cmp::Reverse(r["pads"].as_u64()));
     // a regulator that is a load here and feeds another rail needs no current of its own
     let feeders: Vec<String> = rails.iter().flat_map(|r| [r["source"].as_str(), r["regulator"].as_str()]).flatten().map(String::from).collect();
+    let known = Parts::new(b, rails.iter().map(|r| (r["net"].as_str().unwrap_or("").to_string(), r["volts"].as_f64())).collect());
     for r in &mut rails {
-        let loads: Vec<Value> = r["loads"].as_array().into_iter().flatten().map(|p| json!({"part": p, "feeds_another_rail": feeders.iter().any(|f| Some(f.as_str()) == p.as_str())})).collect();
+        let net = r["net"].as_str().unwrap_or("").to_string();
+        let mut names: Vec<String> = r["loads"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+        // links to other rails
+        names.extend(b.parts_on(&net).into_iter().filter(|p| feeders.iter().any(|f| f == p) && Some(*p) != r["source"].as_str() && Some(*p) != r["regulator"].as_str()).map(String::from));
+        // resistors and LEDs that take a current from the rail
+        names.extend(known.small(&net).into_iter().map(|e| e.0).filter(|p| Some(p.as_str()) != r["source"].as_str()));
+        let mut loads: Vec<Value> = Vec::new();
+        for p in names.iter().enumerate().filter(|(i, p)| !names[..*i].contains(p)).map(|x| x.1) {
+            let feeds = feeders.contains(p);
+            let f = b.board.footprints.iter().find(|f| f.reference == *p);
+            if f.is_some_and(|f| !f.fitted) {
+                continue;
+            }
+            let mut v = json!({"part": p, "feeds_another_rail": feeds});
+            for (k, t) in [("value", f.map(|f| &f.value)), ("datasheet", f.map(|f| &f.datasheet))] {
+                if let Some(t) = t.filter(|t| !t.is_empty()) {
+                    v[k] = json!(t);
+                }
+            }
+            if !feeds {
+                let e = known.of(p, &net);
+                (v["from"], v["why"]) = (json!(e.how.name()), json!(e.why));
+                if e.how != How::Unknown {
+                    if e.amps == 0.0 {
+                        continue;
+                    }
+                    v["amps"] = json!(float(e.amps));
+                }
+            }
+            loads.push(v);
+        }
+        // what draws most first, what nothing is known about last
+        loads.sort_by(|p, q| q["amps"].as_f64().unwrap_or(-1.0).total_cmp(&p["amps"].as_f64().unwrap_or(-1.0)));
         r["loads"] = json!(loads);
     }
     json!({"ground": b.ground(), "rails": rails})
+}
+
+/// A check with nothing given: the suggested rails and estimated currents, as `Ask` takes them, and what was left out.
+pub fn automatic(path: &str) -> Result<(Value, Vec<String>)> {
+    let found = suggest(path)?;
+    let mut left = Vec::new();
+    let rails: Vec<&Value> = found["rails"].as_array().into_iter().flatten().collect();
+    let feeds = |part: &Value, r: &Value| r["source"] == *part || r["regulator"] == *part;
+    let loads = |r: &Value| r["loads"].as_array().cloned().unwrap_or_default();
+    let mut on: Vec<bool> = rails.iter().map(|r| loads(r).iter().any(|l| l["amps"].as_f64().is_some_and(|a| a > 0.0))).collect();
+    for (r, on) in rails.iter().zip(&mut on).filter(|(r, on)| **on && r["source"].is_null()) {
+        left.push(format!("{} is left out: nothing on the board tells what feeds it (give it in 'rails')", r["net"].as_str().unwrap_or("")));
+        *on = false;
+    }
+    for _ in 0..rails.len() {
+        for i in 0..rails.len() {
+            on[i] |= !rails[i]["source"].is_null() && loads(rails[i]).iter().any(|l| (0..rails.len()).any(|q| q != i && on[q] && feeds(&l["part"], rails[q])));
+        }
+    }
+    let mut out = Vec::new();
+    for (i, r) in rails.iter().enumerate().filter(|(i, _)| on[*i]) {
+        let mut take = Vec::new();
+        let mut open = Vec::new();
+        for l in loads(r) {
+            if (0..rails.len()).any(|q| q != i && on[q] && feeds(&l["part"], rails[q])) {
+                take.push(json!({"part": l["part"]}));
+            } else if l["amps"].as_f64().is_some_and(|a| a > 0.0) {
+                take.push(json!({"part": l["part"], "amps": l["amps"], "estimate": format!("{}: {}", l["from"].as_str().unwrap_or(""), l["why"].as_str().unwrap_or(""))}));
+            } else if l["from"] == "unknown" && l["feeds_another_rail"] != json!(true) {
+                open.push(l["part"].as_str().unwrap_or("").to_string());
+            }
+        }
+        if !open.is_empty() {
+            left.push(format!("not counted on {}, as the board does not tell their current: {}", r["net"].as_str().unwrap_or(""), open.join(", ")));
+        }
+        let mut v = json!({"net": r["net"], "source": r["source"], "loads": take});
+        for k in ["volts", "regulator", "efficiency"] {
+            if !r[k].is_null() {
+                v[k] = r[k].clone();
+            }
+        }
+        out.push(v);
+    }
+    if out.is_empty() {
+        bail!("no rail can be checked without your help: give 'rails' with their sources and loads (see pcb_rails)");
+    }
+    // the current into a switching regulator needs the voltages on both sides
+    let unknown: Vec<bool> = out.iter().map(|r| r["volts"].is_null()).collect();
+    for i in 0..out.len() {
+        let fed_from = (0..out.len()).find(|&q| q != i && loads(&out[q]).iter().any(|l| feeds(&l["part"], &out[i])));
+        if out[i]["efficiency"].is_number() && fed_from.is_some_and(|q| unknown[q] || unknown[i]) {
+            left.push(format!("the regulator of {} is taken to draw the current it gives, as a voltage is not known (give 'volts')", out[i]["net"].as_str().unwrap_or("")));
+            out[i].as_object_mut().map(|r| r.remove("efficiency"));
+        }
+    }
+    Ok((json!(out), left))
 }
 
 struct Track {
@@ -429,6 +582,7 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
         bail!("temperatures must be numbers, and the copper's between -200 and 400 °C");
     }
     let mut warnings = board.warnings.clone();
+    warnings.extend(ask.notes.iter().cloned());
     // ---- who feeds and who draws
     struct R {
         net: String,
@@ -436,6 +590,8 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
         regulator: String,
         source: Vec<usize>,
         loads: Vec<(String, Vec<usize>, Option<f64>)>,
+        /// Where an estimated current comes from, for each load.
+        why: Vec<Option<String>>,
     }
     let mut rails: Vec<R> = Vec::new();
     for r in &ask.rails {
@@ -466,6 +622,7 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
             None => b.pads[source[0]].reference.clone(),
         };
         let mut loads: Vec<(String, Vec<usize>, Option<f64>)> = Vec::new();
+        let mut why = Vec::new();
         for l in &r.loads {
             let p = pads(&l.part)?;
             if p.iter().any(|i| source.contains(i)) {
@@ -478,8 +635,36 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
                 bail!("the current of {} on '{net}' must be 0 A or more", l.part);
             }
             loads.push((b.pads[p[0]].reference.clone(), p, l.amps));
+            why.push(l.estimate.clone());
         }
-        rails.push(R { volts: r.volts.map(f64::abs).or_else(|| volts_in_name(&net)), net, regulator, source, loads });
+        rails.push(R { volts: r.volts.map(f64::abs).or_else(|| volts_in_name(&net)), net, regulator, source, loads, why });
+    }
+    // loads without a current that feed no other rail: estimated
+    let mut known: Option<Parts> = None;
+    for i in 0..rails.len() {
+        for k in 0..rails[i].loads.len() {
+            let part = rails[i].loads[k].0.clone();
+            if rails[i].loads[k].2.is_some() || (0..rails.len()).any(|q| q != i && (rails[q].regulator == part || b.pads[rails[q].source[0]].reference == part)) {
+                continue;
+            }
+            let all = known.get_or_insert_with(|| {
+                let mut names: BTreeMap<String, Option<f64>> = rail_names(b).into_iter().map(|n| (n.to_string(), volts_in_name(n))).collect();
+                names.extend(rails.iter().map(|r| (r.net.clone(), r.volts)));
+                Parts::new(b, names)
+            });
+            let e = all.of(&part, &rails[i].net);
+            if e.how == How::Unknown {
+                bail!("give the current ('amps') of {part} on '{}': it cannot be estimated ({})", rails[i].net, e.why);
+            }
+            rails[i].loads[k].2 = Some(e.amps);
+            rails[i].why[k] = Some(format!("{}: {}", e.how.name(), e.why));
+        }
+    }
+    let guessed: Vec<&str> = rails.iter().flat_map(|r| r.loads.iter().zip(&r.why)).filter(|(_, w)| w.as_deref().is_some_and(|w| w.starts_with(How::Guess.name()))).map(|(l, _)| l.0.as_str()).collect();
+    let estimated = rails.iter().flat_map(|r| &r.why).flatten().count();
+    if estimated > 0 {
+        let more = if guessed.is_empty() { String::new() } else { format!("; only guessed, so check these first: {}{}", guessed[..guessed.len().min(12)].join(", "), if guessed.len() > 12 { " and more" } else { "" }) };
+        warnings.push(format!("{estimated} of {} currents are estimates{more}", rails.iter().map(|r| r.loads.len()).sum::<usize>()));
     }
     // current of regulators that are loads, from the rails they feed
     let mut amps: Vec<Vec<Option<f64>>> = rails.iter().map(|r| r.loads.iter().map(|l| l.2).collect()).collect();
@@ -492,9 +677,6 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
                 }
                 let part = &rails[i].loads[k].0;
                 let feeds: Vec<usize> = (0..rails.len()).filter(|&q| q != i && (rails[q].regulator == *part || b.pads[rails[q].source[0]].reference == *part)).collect();
-                if feeds.is_empty() {
-                    bail!("give the current ('amps') of {part} on '{}': it feeds no other rail that it could be worked out from", rails[i].net);
-                }
                 let mut sum = 0.0;
                 let mut all = true;
                 for q in feeds {
@@ -525,6 +707,13 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
     if amps.iter().flatten().all(|a| *a == 0.0) {
         bail!("all currents are 0 A: give the current of at least one load");
     }
+
+    // a fuse, shunt or filter between two rails: what enters it on one leaves on the other
+    let link: Vec<Option<usize>> = rails.iter().enumerate().map(|(i, r)| {
+        let part = &b.pads[r.source[0]].reference;
+        (0..rails.len()).find(|&q| q != i && rails[q].loads.iter().any(|l| l.0 == *part))
+    }).collect();
+    let giver = |i: usize| if link[i].is_some() { &b.pads[rails[i].source[0]].reference } else { &rails[i].regulator };
 
     // ---- the rails
     let steps = rails.len() as f64 + 2.0;
@@ -579,7 +768,7 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
             for (((part, ..), a), d) in r.loads.iter().zip(&amps[i]).zip(&drops[i]) {
                 if d.is_some() {
                     *into.entry(part.clone()).or_default() += a;
-                    *into.entry(r.regulator.clone()).or_default() -= a;
+                    *into.entry(giver(i).clone()).or_default() -= a;
                 }
             }
         }
@@ -645,14 +834,14 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
 
     // ---- heat of the parts: what goes in less what goes out
     let mut watts: BTreeMap<String, f64> = BTreeMap::new();
-    for (r, a) in rails.iter().zip(&amps) {
+    for (i, (r, a)) in rails.iter().zip(&amps).enumerate() {
         let Some(v) = r.volts else {
             warnings.push(format!("the voltage of '{}' is not known from its name: drops in % and the heat of its parts are left out (give 'volts')", r.net));
             continue;
         };
         for ((part, ..), a) in r.loads.iter().zip(a) {
             *watts.entry(part.clone()).or_default() += v * a;
-            *watts.entry(r.regulator.clone()).or_default() -= v * a;
+            *watts.entry(giver(i).clone()).or_default() -= v * a;
         }
     }
     // through a connector the power leaves the board, and a coil or fuse passes it on
@@ -697,12 +886,17 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
     let mut worst_mv = 0.0f64;
     let mut out_rails = Vec::new();
     for (i, r) in rails.iter().enumerate() {
-        let home = rise.get(&r.regulator).copied().unwrap_or(0.0);
+        // the ground that the rail's voltage is measured from: behind links, that of the part that makes it
+        let mut maker = i;
+        for _ in 0..rails.len() {
+            maker = link[maker].filter(|_| !rise.contains_key(&rails[maker].regulator)).unwrap_or(maker);
+        }
+        let home = rise.get(&rails[maker].regulator).copied().unwrap_or(0.0);
         let mut loads = Vec::new();
-        for (((part, pads, given), a), d) in r.loads.iter().zip(&amps[i]).zip(&drops[i]) {
+        for ((((part, pads, given), a), d), why) in r.loads.iter().zip(&amps[i]).zip(&drops[i]).zip(&r.why) {
             let Some(d) = d else {
                 ok = false;
-                loads.push(json!({"part": part, "amps": float(*a), "joined": false}));
+                loads.push(json!({"part": part, "amps": float(*a), "estimate": why, "joined": false}));
                 continue;
             };
             let back = rise.get(part).map(|v| v - home);
@@ -721,7 +915,7 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
                 spots.push(Spot { at: c, layer: None, text: format!("{part} gets {:.3} V of {} V on {}", r.volts.unwrap_or(0.0) - all, float(r.volts.unwrap_or(0.0)), r.net), hot: true });
             }
             loads.push(json!({
-                "part": part, "amps": float(*a), "amps_worked_out": given.is_none(), "joined": true, "pads": pads.len(),
+                "part": part, "amps": float(*a), "amps_worked_out": given.is_none(), "estimate": why, "joined": true, "pads": pads.len(),
                 "rail_drop_mv": float(d * 1e3), "ground_rise_mv": back.map(|v| float(v * 1e3)), "total_drop_mv": float(all * 1e3),
                 "drop_percent": percent.map(float), "volts_at_part": r.volts.map(|v| float(v - all)), "within_limit": fine,
             }));

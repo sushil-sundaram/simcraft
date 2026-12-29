@@ -16,6 +16,10 @@ struct LoadUi {
     /// Feeds another rail, so its current can be worked out from there.
     feeds: bool,
     auto: bool,
+    /// Where an estimate comes from ("guess: a sensor"); empty for a current that someone typed.
+    from: String,
+    /// What the part is.
+    value: String,
 }
 struct RailUi {
     net: String,
@@ -76,20 +80,26 @@ impl PowerUi {
                 let net = text(&r["net"]);
                 let was = asked(&net);
                 let pick = |k: &str| was.map_or(text(&r[k]), |w| text(&w[k]));
-                let mut loads: Vec<LoadUi> = r["loads"].as_array().into_iter().flatten().map(|l| { let f = l["feeds_another_rail"] == json!(true); LoadUi { part: text(&l["part"]), amps: 0.0, feeds: f, auto: f } }).collect();
+                let mut loads: Vec<LoadUi> = r["loads"].as_array().into_iter().flatten().map(|l| { 
+                        let f = l["feeds_another_rail"] == json!(true);
+                        let from = if f { String::new() } else { format!("{}: {}", text(&l["from"]), text(&l["why"])) };
+                        LoadUi { part: text(&l["part"]), amps: if was.is_some() { 0.0 } else { l["amps"].as_f64().unwrap_or(0.0) }, feeds: f, auto: f, from, value: text(&l["value"]) }
+                    })
+                    .collect();
                 for l in was.and_then(|w| w["loads"].as_array()).into_iter().flatten() {
                     let part = text(&l["part"]);
                     let k = loads.iter().position(|x| x.part.eq_ignore_ascii_case(&part)).unwrap_or_else(|| {
-                        loads.push(LoadUi { part, amps: 0.0, feeds: false, auto: false });
+                        loads.push(LoadUi { part, amps: 0.0, feeds: false, auto: false, from: String::new(), value: String::new() });
                         loads.len() - 1
                     });
                     (loads[k].auto, loads[k].amps) = (l["amps"].is_null(), l["amps"].as_f64().unwrap_or(0.0));
+                    loads[k].from = text(&l["estimate"]);
                 }
                 RailUi {
                     volts: was.and_then(|w| w["volts"].as_f64()).or(r["volts"].as_f64()).unwrap_or(0.0),
                     source: pick("source"),
                     regulator: pick("regulator"),
-                    efficiency: was.and_then(|w| w["efficiency"].as_f64()).unwrap_or(0.0),
+                    efficiency: was.map_or(&r["efficiency"], |w| &w["efficiency"]).as_f64().unwrap_or(0.0),
                     parts: r["parts"].as_array().into_iter().flatten().map(text).collect(),
                     net,
                     loads,
@@ -111,13 +121,14 @@ impl PowerUi {
     /// The rails that carry current: those with loads, and those that feed them. A feeding rail whose own source is not chosen
     /// yet stays out, and is named in the second value.
     fn carrying(&self) -> (Vec<bool>, Vec<usize>) {
-        let mut on: Vec<bool> = self.rails.iter().map(|r| r.loads.iter().any(|l| !l.auto && l.amps > 0.0)).collect();
+        let drawn: Vec<bool> = self.rails.iter().map(|r| r.loads.iter().any(|l| !l.auto && l.amps > 0.0)).collect();
+        let mut on: Vec<bool> = self.rails.iter().zip(&drawn).map(|(r, d)| *d && !r.source.is_empty()).collect();
         for _ in 0..self.rails.len() {
             for i in 0..on.len() {
                 on[i] |= !self.rails[i].source.is_empty() && self.passes_on(i, &on);
             }
         }
-        let left = (0..on.len()).filter(|&i| !on[i] && self.passes_on(i, &on)).collect();
+        let left = (0..on.len()).filter(|&i| !on[i] && (drawn[i] || self.passes_on(i, &on))).collect();
         (on, left)
     }
 
@@ -127,15 +138,12 @@ impl PowerUi {
 
     /// What to ask `pcb_power`, or what is missing.
     fn question(&self) -> Result<Value, String> {
-        let (on, _) = self.carrying();
+        let (on, left) = self.carrying();
         if !on.contains(&true) {
-            return Err("Enter the current of at least one part".into());
+            return Err(if left.is_empty() { "Enter the current of at least one part" } else { "Choose what feeds the rails" }.into());
         }
-        let mut rails = Vec::new();
+        let (mut rails, mut notes) = (Vec::new(), Vec::new());
         for (i, r) in self.rails.iter().enumerate().filter(|(i, _)| on[*i]) {
-            if r.source.is_empty() {
-                return Err(format!("Choose the part that feeds {}", r.net));
-            }
             let mut loads = Vec::new();
             for l in r.loads.iter().filter(|l| l.part != r.source) {
                 if l.auto {
@@ -143,11 +151,22 @@ impl PowerUi {
                         loads.push(json!({"part": l.part}));
                     }
                 } else if l.amps > 0.0 {
-                    loads.push(json!({"part": l.part, "amps": l.amps}));
+                    let mut v = json!({"part": l.part, "amps": l.amps});
+                    if !l.from.is_empty() {
+                        v["estimate"] = json!(l.from);
+                    }
+                    loads.push(v);
                 }
             }
+            // the current into a switching regulator depends on both voltages
+            let feeder = if r.regulator.is_empty() { &r.source } else { &r.regulator };
+            let fed_from = (0..on.len()).find(|&q| q != i && on[q] && self.rails[q].loads.iter().any(|l| l.auto && l.part == *feeder));
+            let blind = r.efficiency > 0.0 && fed_from.is_some_and(|q| r.volts == 0.0 || self.rails[q].volts == 0.0);
+            if blind {
+                notes.push(format!("the regulator of {} is taken to draw the current it gives: enter the voltages of both rails to use its efficiency", r.net));
+            }
             let mut v = json!({"net": r.net, "source": r.source, "loads": loads});
-            for (k, x) in [("volts", r.volts), ("efficiency", r.efficiency)] {
+            for (k, x) in [("volts", r.volts), ("efficiency", if blind { 0.0 } else { r.efficiency })] {
                 if x > 0.0 {
                     v[k] = json!(x);
                 }
@@ -157,7 +176,7 @@ impl PowerUi {
             }
             rails.push(v);
         }
-        Ok(json!({"path": self.path, "rails": rails, "ambient_c": self.ambient, "film": self.film, "max_drop_percent": self.limit}))
+        Ok(json!({"path": self.path, "rails": rails, "notes": notes, "ambient_c": self.ambient, "film": self.film, "max_drop_percent": self.limit}))
     }
 }
 
@@ -189,6 +208,7 @@ impl SimApp {
                 for l in &mut self.power.rails[i].loads {
                     if let Some(a) = loads[&l.part].as_f64() {
                         (l.amps, l.auto) = (a, false);
+                        l.from.clear();
                     }
                 }
             }
@@ -238,7 +258,7 @@ impl SimApp {
             let Some(r) = result else {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("No answer yet").color(p.weak));
-                    ui.label("Enter what each part draws and press Check. You then see on the copper where voltage is lost, where the current crowds and how warm the board gets.");
+                    ui.label("SimCraft has filled in what each part probably draws. Look over the guesses and press Check. You then see on the copper where voltage is lost, where the current crowds and how warm the board gets.");
                 });
                 return;
             };
@@ -305,10 +325,14 @@ impl SimApp {
             });
             ui.label(RichText::new(format!("{} of {} in use", on.iter().filter(|x| **x).count(), on.len())).small().color(p.weak));
         });
-        for i in left {
+        let more = left.len().saturating_sub(3);
+        for i in left.into_iter().take(3) {
             if ui.link(RichText::new(format!("{} is left out until you choose what feeds it", m.rails[i].net)).small()).clicked() {
                 m.rail = i;
             }
+        }
+        if more > 0 {
+            ui.label(RichText::new(format!("and {more} more rails")).small().color(p.weak));
         }
         let r = &mut m.rails[m.rail];
         egui::Grid::new("power-rail-numbers").num_columns(2).show(ui, |ui| {
@@ -331,16 +355,30 @@ impl SimApp {
         });
         ui.add_space(4.0);
         ui.label(RichText::new("What the parts on it draw").strong());
+        ui.label(RichText::new("Filled in for you. Type over what you know better, first the guesses.").small().color(p.weak));
         let source = r.source.clone();
         let mut drop = None;
         egui::Grid::new("power-loads").num_columns(3).striped(true).show(ui, |ui| {
             for (i, l) in r.loads.iter_mut().enumerate().filter(|(_, l)| l.part != source) {
-                ui.label(&l.part);
-                ui.add_enabled(!l.auto, egui::DragValue::new(&mut l.amps).speed(0.01).range(0.0..=1000.0).max_decimals(4).suffix(" A"));
+                ui.label(&l.part).on_hover_text(if l.value.is_empty() { "No value on the board" } else { &l.value });
+                if ui.add_enabled(!l.auto, egui::DragValue::new(&mut l.amps).speed(0.01).range(0.0..=1000.0).max_decimals(4).suffix(" A")).changed() {
+                    l.from.clear();
+                }
                 ui.horizontal(|ui| {
                     if l.feeds {
                         ui.checkbox(&mut l.auto, "from the rail it feeds");
-                    } else if ui.small_button("✕").on_hover_text("Take out of the list").clicked() {
+                    } else {
+                        let (kind, why) = l.from.split_once(": ").unwrap_or(("typed", "Your value"));
+                        let (word, colour) = match kind {
+                            "circuit" => ("worked out", p.ok),
+                            "datasheet" => ("datasheet", p.ok),
+                            "guess" => ("guess", p.warn),
+                            "unknown" => ("not known", p.err),
+                            _ => ("yours", p.weak),
+                        };
+                        ui.label(RichText::new(word).small().color(colour)).on_hover_text(why);
+                    }
+                    if !l.feeds && ui.small_button("✕").on_hover_text("Take out of the list").clicked() {
                         drop = Some(i);
                     }
                 });
@@ -355,7 +393,7 @@ impl SimApp {
             egui::ComboBox::from_id_salt("power-add").width(130.0).height(320.0).selected_text("Add a part").show_ui(ui, |ui| {
                 for x in rest {
                     if ui.selectable_label(false, &x).clicked() {
-                        r.loads.push(LoadUi { part: x, amps: 0.0, feeds: false, auto: false });
+                        r.loads.push(LoadUi { part: x, amps: 0.0, feeds: false, auto: false, from: String::new(), value: String::new() });
                     }
                 }
             });
@@ -510,7 +548,8 @@ impl SimApp {
             for rail in a["rails"].as_array().into_iter().flatten() {
                 for l in rail["loads"].as_array().into_iter().flatten() {
                     ui.label(l["part"].as_str().unwrap_or("")).on_hover_text(rail["net"].as_str().unwrap_or(""));
-                    ui.label(format!("{:.3} A", l["amps"].as_f64().unwrap_or(0.0)));
+                    let guess = l["estimate"].as_str();
+                    ui.label(format!("{}{:.3} A", if guess.is_some() { "≈ " } else { "" }, l["amps"].as_f64().unwrap_or(0.0))).on_hover_text(guess.unwrap_or("Your value, or worked out from the rail it feeds"));
                     if l["joined"] == json!(false) {
                         ui.colored_label(p.err, "not joined");
                         ui.end_row();

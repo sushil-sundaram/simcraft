@@ -101,6 +101,7 @@ impl Sx {
 
 pub mod bend;
 mod copper;
+mod draw;
 pub mod dc;
 pub mod power;
 
@@ -166,6 +167,12 @@ type P2 = [f64; 2];
 pub struct Footprint {
     pub reference: String,
     pub value: String,
+    /// Maker's part number, description and datasheet, if the board has them.
+    pub number: String,
+    pub description: String,
+    pub datasheet: String,
+    /// Not marked "do not populate".
+    pub fitted: bool,
     pub footprint: String,
     pub bottom: bool,
     /// axis-aligned body extent in board coordinates (mm): min, max
@@ -692,6 +699,10 @@ impl PcbData {
                 footprints.push(Footprint {
                     reference: prop("Reference").unwrap_or_else(|| "?".into()),
                     value: prop("Value").unwrap_or_default(),
+                    number: ["MPN", "Mpn", "Manufacturer Part Number", "Manufacturer_Part_Number", "Part Number"].iter().find_map(|k| prop(k)).unwrap_or_default(),
+                    description: prop("Description").or_else(|| fp.str_of("descr").map(String::from)).unwrap_or_default(),
+                    datasheet: prop("Datasheet").filter(|d| d.starts_with("http")).unwrap_or_default(),
+                    fitted: !fp.get("attr").is_some_and(|a| a.items().iter().any(|x| matches!(x, Sx::Atom(t) if t == "dnp"))) && !["DNP", "NOT POPULATED", "DNF"].contains(&prop("Value").unwrap_or_default().to_uppercase().as_str()),
                     footprint: fp.atom(1).unwrap_or("").to_string(),
                     bottom,
                     lo,

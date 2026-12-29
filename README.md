@@ -42,7 +42,8 @@ the local-AI Planner and MCP setup.
 tracks, pads, filled zones and vias become a board body with homogenised **orthotropic** copper
 conductivity per cell; footprints become component boxes named by reference with optional power in W.
 Solve it with thermal analyses (convection) or conjugate heat transfer (real airflow).
-`pcb_power` / **SOLVE ▸ PCB ▸ Power** checks the whole board: choose what feeds each rail, enter what each chip draws, and
+`pcb_power` / **SOLVE ▸ PCB ▸ Power** checks the whole board: SimCraft fills in what feeds each rail and what each part
+probably draws (marked as worked out, from a datasheet, or a guess; type over what you know), and you
 see voltage lost, current and heat on the copper, with the ground return and the weak spots (thin tracks, lone vias,
 parts that lose too much) marked. Direct current only.
 `pcb_dc` solves the DC current in one net between two pads: resistance, IR drop, Joule power, peak
