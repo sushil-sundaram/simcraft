@@ -1,5 +1,6 @@
 //! Top ribbon tabs (Geometry, Material, Setup, Mesh, Solve, Results, Optimize, Help) and opt forms.
 
+use super::power::BoardView;
 use super::theme::{card, group, primary, tool};
 use super::{DrawerTab, Form, LoadKind, SimApp, Tab};
 use crate::geometry::Role;
@@ -295,9 +296,12 @@ impl SimApp {
                 if let Some(path) = board {
                     group(ui, &p, "PCB", |ui| {
                         if tool(ui, &p, "⚡", "Power", Some(p.ok), true) {
-                            self.open_board_power();
+                            self.open_board(BoardView::Power);
                         }
-                        let on = self.pcb.open && self.power.one_net;
+                        if tool(ui, &p, "📶", "Signals", Some(p.ok), true) {
+                            self.open_board(BoardView::Signals);
+                        }
+                        let on = self.pcb.open && self.power.view == BoardView::OneNet;
                         if tool(ui, &p, "🔌", "DC drop", Some(if on { p.accent } else { p.ok }), true) {
                             self.open_pcb_dc(ui.ctx(), &path);
                         }

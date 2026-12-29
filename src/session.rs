@@ -53,6 +53,8 @@ pub struct Session {
     pub joint: Option<Value>,
     /// Last answer of `pcb_power`, for its maps.
     pub power: Option<Arc<crate::kicad::power::Power>>,
+    /// Last answer of `pcb_signals`, for its maps.
+    pub signals: Option<Arc<crate::kicad::signals::Signals>>,
 }
 
 impl Default for Session {
@@ -85,6 +87,7 @@ impl Default for Session {
             study: None,
             joint: None,
             power: None,
+            signals: None,
             surrogate: None,
         }
     }
@@ -1188,6 +1191,9 @@ impl Core {
         if tool == "pcb_power" {
             return self.run_job(tool, || self.board_power(a));
         }
+        if tool == "pcb_signals" {
+            return self.run_job(tool, || self.board_signals(a));
+        }
         if tool == "print_warp" {
             return self.run_job(tool, || self.print_warp(a));
         }
@@ -1379,6 +1385,27 @@ impl Core {
                     Show::Heat => "board temperature [°C]",
                 };
                 let mut text = format!("{} of {}: {what}. Solved nets: {}. Numbered: weak spots of the pcb_power answer.", r.layers[layer], r.path, r.nets.join(", "));
+                if s.pcb_path().is_some_and(|p| p != r.path) {
+                    text += " The board in the model is another one.";
+                }
+                Ok(Output { text, image_png: Some(r.draw(show, layer, w, h, true, s.display.dark).png()?) })
+            }
+            "pcb_signals_map" => {
+                use crate::kicad::signals::Show;
+                let r = s.signals.clone().ok_or_else(|| anyhow!("run pcb_signals first"))?;
+                let raw = opt_str(a, "show").unwrap_or("impedance");
+                let show = Show::parse(raw).ok_or_else(|| anyhow!("show must be impedance or crosstalk, got '{raw}'"))?;
+                let layer = match opt_str(a, "layer") {
+                    Some(l) => r.layers.iter().position(|x| x.eq_ignore_ascii_case(l)).ok_or_else(|| anyhow!("no layer '{l}'; the board has {}", r.layers.join(", ")))?,
+                    None => r.busiest_layer(),
+                };
+                let w = opt_num(a, "width").unwrap_or(1000.0).clamp(200.0, 2400.0) as usize;
+                let h = opt_num(a, "height").unwrap_or(700.0).clamp(150.0, 2400.0) as usize;
+                let what = match show {
+                    Show::Impedance => "impedance of each track alone [Ω]; violet: no ground or supply near, or in a fill",
+                    Show::Crosstalk => "largest noise from all neighbours on each net [% of its swing]",
+                };
+                let mut text = format!("{} of {}: {what}. Numbered: weak spots of the pcb_signals answer.", r.layers[layer], r.path);
                 if s.pcb_path().is_some_and(|p| p != r.path) {
                     text += " The board in the model is another one.";
                 }
@@ -3561,6 +3588,39 @@ impl Core {
         Ok(out)
     }
 
+    fn board_signals(&self, a: &Value) -> Result<Output> {
+        use crate::kicad::signals;
+        let mut args = a.as_object().cloned().unwrap_or_default();
+        args.remove("path");
+        let ws = self.workspace_dir();
+        let (path, ours, old) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = s.board_file(a, ws.as_deref())?;
+            let ours = s.pcb_path().as_deref() == Some(path.as_str());
+            (path, ours, s.model.signals.clone())
+        };
+        // what was given for this board before still holds; null takes it back
+        if let (true, Some(Value::Object(mut old))) = (ours, old) {
+            old.extend(args);
+            args = old;
+        }
+        args.retain(|_, v| !v.is_null());
+        let args = Value::Object(args);
+        let ask: signals::Ask = serde_json::from_value(args.clone()).map_err(|e| anyhow!("pcb_signals: {e}"))?;
+        let cb = |f: f64, m: &str| self.say(f, m);
+        let r = signals::check(&path, &ask, fem::Progress::new(&self.cancel, &cb))?;
+        let out = Output::json(r.answer.clone());
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.pcb_path().as_deref() == Some(path.as_str()) && s.model.signals.as_ref().unwrap_or(&json!({})) != &args {
+            s.model.signals = Some(args);
+            s.revision += 1;
+            s.bump_model_rev();
+        }
+        s.signals = Some(Arc::new(r));
+        s.log("Signal check of the board done".to_string());
+        Ok(out)
+    }
+
     fn print_warp(&self, a: &Value) -> Result<Output> {
         let d = crate::warp::Options::default();
         let held = match opt_str(a, "bed").unwrap_or("held") {
@@ -4175,6 +4235,18 @@ pub fn tool_defs() -> Vec<Value> {
         }), &[]),
         t("pcb_power_map", "Picture of the last pcb_power: the board seen from above with the copper of one layer coloured by voltage lost, current density or temperature, and the weak spots numbered.", json!({
             "show": {"type": "string", "enum": ["voltage", "current", "heat"], "description": "default voltage"}, "layer": {"type": "string", "description": "e.g. F.Cu (default: the one with most current)"},
+            "width": {"type": "number"}, "height": {"type": "number"}
+        }), &[]),
+        t("pcb_signals", "Signal check of a whole KiCad board, without ports or any input: the impedance of every signal track (of differential pairs between their tracks) and the crosstalk between neighbours, from cross-sections of the board's own copper and stack-up. What each net is (USB, HDMI, Ethernet, memory, ordinary logic …), the impedance it wants, its edge time and swing are estimated from names and chip supplies and marked ('estimated'); correct them in 'nets', from datasheets or by asking the user. Gives weak spots with what to change (track width, distance). Lists the 40 most telling nets, and always those named in 'nets'. No vias, connectors, losses or drivers. See pcb_signals_map for pictures.", json!({
+            "path": {"type": "string", "description": ".kicad_pcb (default: the imported board)"},
+            "nets": {"type": "object", "additionalProperties": {"type": "object", "properties": {"target_ohm": {"type": "number", "description": "wanted impedance; of a pair between its tracks"}, "rise_ns": {"type": "number", "description": "time of its edges"}, "volts": {"type": "number", "description": "swing of one track"}}}, "description": "what is known better than the estimates, by net name (one net of a pair is enough); {} just lists the net. Replaces the 'nets' given before"},
+            "rise_ns": {"type": "number", "description": "edge time of ordinary logic (default 1)"},
+            "max_noise_percent": {"type": "number", "description": "crosstalk that is still fine, of the swing (default 10)"},
+            "tolerance_percent": {"type": "number", "description": "how far an impedance may be off its target (default 10)"},
+            "outer_gap_mm": {"type": "number", "description": "insulation under the outer copper layers, in place of the file's: to try a maker's stack-up; null: the file's again"}
+        }), &[]),
+        t("pcb_signals_map", "Picture of the last pcb_signals: the tracks of one layer coloured by impedance or crosstalk, with the weak spots numbered.", json!({
+            "show": {"type": "string", "enum": ["impedance", "crosstalk"], "description": "default impedance"}, "layer": {"type": "string", "description": "e.g. F.Cu (default: the one with most signal tracks)"},
             "width": {"type": "number"}, "height": {"type": "number"}
         }), &[]),
         t("board_bending", "How a circuit board bends from uneven copper when its temperature changes. A layered plate on the imported board's outline: every cell has the real copper coverage of each layer at its real height. Gives bow and twist in % (IPC-TM-650 2.4.22; 0.75 % is the usual limit for boards with surface-mount parts) and how far the board is out of flat. The board lies free; parts ride along.", json!({

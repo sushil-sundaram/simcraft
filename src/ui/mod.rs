@@ -16,6 +16,7 @@ mod header;
 mod motor;
 mod overlays;
 mod power;
+mod signals;
 mod properties;
 mod ribbon;
 mod theme;
@@ -466,7 +467,7 @@ impl DrawerTab {
             DrawerTab::Charts => "📈 Charts & Path",
             DrawerTab::Study => "📊 Studies",
             DrawerTab::Motor => "🌀 Motor",
-            DrawerTab::Pcb => "🔌 PCB power",
+            DrawerTab::Pcb => "🔌 PCB",
             DrawerTab::Planner => "✨ Copilot",
             DrawerTab::Help => "📖 Guide",
         }
@@ -682,6 +683,7 @@ pub struct SimApp {
     pub(super) help: HelpUi,
     pub(super) pcb: PcbUi,
     pub(super) power: power::PowerUi,
+    pub(super) signals: signals::SignalsUi,
     pub(super) motor: motor::MotorUi,
     pub(super) probe_mode: bool,
     pub(super) probes: Vec<(u32, u64)>,
@@ -771,6 +773,7 @@ impl SimApp {
             show_chart: false,
             help: HelpUi::default(),
             power: Default::default(),
+            signals: Default::default(),
             pcb: PcbUi { current: 1.0, temp: 20.0, ..Default::default() },
             motor: motor::MotorUi::default(),
             probe_mode: false,
@@ -1359,8 +1362,12 @@ impl eframe::App for SimApp {
                 self.open_help(t);
             }
             if let Some(d) = q.get("pcb_power") {
-                self.open_board_power();
+                self.open_board(power::BoardView::Power);
                 self.power_request(d);
+            }
+            if let Some(d) = q.get("pcb_signals") {
+                self.open_board(power::BoardView::Signals);
+                self.signals_request(d);
             }
             if let Some(d) = q.get("pcb_dc") {
                 let path = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pcb_path();
