@@ -30,8 +30,8 @@ pub(super) struct Pad {
 pub(super) struct BoardNets {
     pub board: PcbData,
     pub pads: Vec<Pad>,
-    root: Sx,
-    table: BTreeMap<String, String>,
+    pub root: Sx,
+    pub table: BTreeMap<String, String>,
 }
 
 impl BoardNets {
@@ -76,7 +76,7 @@ impl BoardNets {
     }
 
     /// Copper layers that a layer name of the file stands for.
-    fn on(&self, name: &str) -> Vec<usize> {
+    pub fn on(&self, name: &str) -> Vec<usize> {
         let n = self.board.layers.len();
         match name {
             "*.Cu" => (0..n).collect(),

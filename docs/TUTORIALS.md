@@ -104,6 +104,8 @@ press **B** (fill all zones) and save first.
 
 8. For all chips at once, open **SOLVE ▸ PCB ▸ Power**: look over the currents SimCraft filled in, press
    **Check power** and click the numbered weak spots.
+9. **SOLVE ▸ PCB ▸ Signals** shows the impedance of every track and how much neighbours disturb each other. Pick a
+   net in the list to correct what SimCraft took for it, and enter your board maker's insulation thickness.
 
 **Try next:** widen a hot track in KiCad, save, re-import and compare. For the board's real
 temperature with that copper loss, add it as heat generation and solve the thermal model again.

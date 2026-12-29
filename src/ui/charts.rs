@@ -2,6 +2,7 @@
 //! Studies & Convergence, PCB DC Drop, AI Simulation Planner, and in-app User Guide.
 
 use super::theme::{card, line_chart, primary, render_md};
+use super::power::BoardView;
 use super::{DrawerTab, PcbUi, SimApp};
 use crate::model::AnalysisType;
 use crate::render;
@@ -174,7 +175,7 @@ impl SimApp {
             let motor = active == DrawerTab::Motor;
             // a table with a chart under it
             let outcomes = active == DrawerTab::Study && self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).study.as_ref().is_some_and(|s| s.terms.is_some());
-            let power = active == DrawerTab::Pcb && !self.power.one_net;
+            let power = active == DrawerTab::Pcb && self.power.view != BoardView::OneNet;
             let full = ctx.content_rect().height();
             egui::Panel::bottom(if motor { "workbench-motor" } else if power { "workbench-power" } else if outcomes { "workbench-outcomes" } else { "workbench" })
                 .frame(bar)
@@ -640,13 +641,13 @@ impl SimApp {
         }
     }
 
-    pub(super) fn open_board_power(&mut self) {
-        self.power.one_net = false;
+    pub(super) fn open_board(&mut self, view: BoardView) {
+        self.power.view = view;
         self.open_drawer(DrawerTab::Pcb);
     }
 
     pub(super) fn open_pcb_dc(&mut self, ctx: &egui::Context, path: &str) {
-        self.power.one_net = true;
+        self.power.view = BoardView::OneNet;
         if self.pcb.path == path && (!self.pcb.nets.is_empty() || self.pcb.nets_job.is_some()) {
             self.open_drawer(DrawerTab::Pcb);
             return;
@@ -693,19 +694,21 @@ impl SimApp {
 
     fn draw_pcb(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let p = self.p;
-        let was = self.power.one_net;
+        let was = self.power.view;
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.power.one_net, false, "Whole board");
-            ui.selectable_value(&mut self.power.one_net, true, "One net, pad to pad");
-            if !self.power.one_net && ui.small_button("ⓘ").on_hover_text("How the board is checked").clicked() {
-                self.open_help("Power check of a whole board");
+            for (v, name, topic) in [(BoardView::Power, "Power", "Power check of a whole board"), (BoardView::Signals, "Signals", "Signal check of a whole board"), (BoardView::OneNet, "One net, pad to pad", "")] {
+                ui.selectable_value(&mut self.power.view, v, name);
+                if self.power.view == v && !topic.is_empty() && ui.small_button("ⓘ").on_hover_text("How the board is checked").clicked() {
+                    self.open_help(topic);
+                }
             }
         });
-        if !self.power.one_net {
-            self.draw_power(ui);
-            return;
+        match self.power.view {
+            BoardView::Power => return self.draw_power(ui),
+            BoardView::Signals => return self.draw_signals(ui),
+            BoardView::OneNet => {}
         }
-        if !was {
+        if was != BoardView::OneNet {
             let path = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pcb_path();
             if let Some(path) = path {
                 self.open_pcb_dc(ctx, &path);

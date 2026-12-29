@@ -8,7 +8,7 @@ use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, vec2};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
 
-type Job = Arc<Mutex<Option<Result<Value, String>>>>;
+pub(super) type Job = Arc<Mutex<Option<Result<Value, String>>>>;
 
 struct LoadUi {
     part: String,
@@ -31,9 +31,64 @@ struct RailUi {
     parts: Vec<String>,
     loads: Vec<LoadUi>,
 }
+/// What the drawer shows of the imported board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoardView {
+    #[default]
+    Power,
+    Signals,
+    /// Direct current in one net between two pads.
+    OneNet,
+}
+
+/// The part of a board's map in sight: drag moves it, the wheel zooms.
+pub(super) struct MapView {
+    pub zoom: f32,
+    pub pan: egui::Vec2,
+    /// Bring this place to the middle.
+    pub look_at: Option<[f64; 2]>,
+}
+impl Default for MapView {
+    fn default() -> Self {
+        MapView { zoom: 1.0, pan: vec2(0.0, 0.0), look_at: None }
+    }
+}
+impl MapView {
+    pub fn whole(&self) -> bool {
+        self.zoom == 1.0 && self.pan == vec2(0.0, 0.0)
+    }
+    /// Show a weak spot.
+    pub fn go_to(&mut self, at: [f64; 2]) {
+        self.zoom = self.zoom.max(4.0);
+        self.look_at = Some(at);
+    }
+    /// Where the board lies on the screen, and its scale [points/mm].
+    pub fn place(&mut self, ui: &egui::Ui, resp: &egui::Response, board: [f64; 2]) -> (egui::Rect, f32) {
+        let area = resp.rect;
+        let fit = ((area.width() - 16.0) / board[0] as f32).min((area.height() - 16.0) / board[1] as f32).max(1e-3);
+        if resp.dragged() {
+            self.pan += resp.drag_delta();
+        }
+        if let Some(at) = resp.hover_pos() {
+            let turn = ui.input(|i| i.smooth_scroll_delta.y / 240.0 + i.zoom_delta().ln());
+            if turn != 0.0 {
+                let z = (self.zoom * turn.exp()).clamp(1.0, 30.0);
+                let c = at - area.center();
+                self.pan = c - (c - self.pan) * (z / self.zoom);
+                self.zoom = z;
+                ui.input_mut(|i| i.smooth_scroll_delta = vec2(0.0, 0.0));
+            }
+        }
+        let scale = fit * self.zoom;
+        if let Some(q) = self.look_at.take() {
+            self.pan = vec2((board[0] / 2.0 - q[0]) as f32, (q[1] - board[1] / 2.0) as f32) * scale;
+        }
+        (egui::Rect::from_center_size(area.center() + self.pan, vec2(board[0] as f32, board[1] as f32) * scale), scale)
+    }
+}
+
 pub struct PowerUi {
-    /// One net between two pads instead of the whole board.
-    pub one_net: bool,
+    pub view: BoardView,
     path: String,
     rails: Vec<RailUi>,
     rail: usize,
@@ -47,20 +102,17 @@ pub struct PowerUi {
     show: Show,
     layer: usize,
     seen: usize,
-    zoom: f32,
-    pan: egui::Vec2,
-    /// Bring this place to the middle.
-    look_at: Option<[f64; 2]>,
+    at: MapView,
     tex: Option<egui::TextureHandle>,
     key: String,
 }
 impl Default for PowerUi {
     fn default() -> Self {
-        PowerUi { one_net: false, path: String::new(), rails: vec![], rail: 0, ground: None, ambient: 25.0, film: 10.0, limit: 5.0, finding: None, job: None, error: None, show: Show::Drop, layer: 0, seen: 0, zoom: 1.0, pan: vec2(0.0, 0.0), look_at: None, tex: None, key: String::new() }
+        PowerUi { view: BoardView::Power, path: String::new(), rails: vec![], rail: 0, ground: None, ambient: 25.0, film: 10.0, limit: 5.0, finding: None, job: None, error: None, show: Show::Drop, layer: 0, seen: 0, at: MapView::default(), tex: None, key: String::new() }
     }
 }
 
-fn take(job: &mut Option<Job>) -> Option<Result<Value, String>> {
+pub(super) fn take(job: &mut Option<Job>) -> Option<Result<Value, String>> {
     let r = job.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner).take()?;
     *job = None;
     Some(r)
@@ -181,7 +233,7 @@ impl PowerUi {
 }
 
 impl SimApp {
-    fn power_job(&self, tool: &'static str, args: Value) -> Job {
+    pub(super) fn board_job(&self, tool: &'static str, args: Value) -> Job {
         let slot: Job = Arc::default();
         let (core, out) = (self.core.clone(), slot.clone());
         std::thread::spawn(move || {
@@ -215,7 +267,7 @@ impl SimApp {
         }
         if q["check"] == json!(true) {
             match self.power.question() {
-                Ok(q) => self.power.job = Some(self.power_job("pcb_power", q)),
+                Ok(q) => self.power.job = Some(self.board_job("pcb_power", q)),
                 Err(e) => self.power.error = Some(e),
             }
         }
@@ -232,9 +284,9 @@ impl SimApp {
             return;
         };
         if self.power.path != path {
-            let show = self.power.show;
-            self.power = PowerUi { path: path.clone(), show, ..Default::default() };
-            self.power.finding = Some(self.power_job("pcb_rails", json!({"path": path})));
+            let (show, view) = (self.power.show, self.power.view);
+            self.power = PowerUi { path: path.clone(), show, view, ..Default::default() };
+            self.power.finding = Some(self.board_job("pcb_rails", json!({"path": path})));
         }
         match take(&mut self.power.finding) {
             Some(Ok(v)) => self.power.fill(&v, old.as_ref()),
@@ -278,7 +330,7 @@ impl SimApp {
         });
         if let Some(q) = go {
             self.power.error = None;
-            self.power.job = Some(self.power_job("pcb_power", q));
+            self.power.job = Some(self.board_job("pcb_power", q));
         }
     }
 
@@ -435,34 +487,16 @@ impl SimApp {
             for (i, l) in r.layers.iter().enumerate() {
                 ui.selectable_value(&mut m.layer, i, l.trim_end_matches(".Cu"));
             }
-            if (m.zoom != 1.0 || m.pan != vec2(0.0, 0.0)) && ui.small_button("Whole board").clicked() {
-                (m.zoom, m.pan) = (1.0, vec2(0.0, 0.0));
+            if !m.at.whole() && ui.small_button("Whole board").clicked() {
+                m.at = MapView::default();
             }
         });
         let size = vec2(ui.available_width(), (h - 62.0).clamp(220.0, 1400.0));
         let (area, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let painter = ui.painter_at(area);
         let ppp = ui.ctx().pixels_per_point();
-        let fit = ((size.x - 16.0) / r.size[0] as f32).min((size.y - 16.0) / r.size[1] as f32).max(1e-3);
-        if resp.dragged() {
-            m.pan += resp.drag_delta();
-        }
-        if let Some(at) = resp.hover_pos() {
-            let turn = ui.input(|i| i.smooth_scroll_delta.y / 240.0 + i.zoom_delta().ln());
-            if turn != 0.0 {
-                let z = (m.zoom * turn.exp()).clamp(1.0, 30.0);
-                let c = at - area.center();
-                m.pan = c - (c - m.pan) * (z / m.zoom);
-                m.zoom = z;
-                ui.input_mut(|i| i.smooth_scroll_delta = vec2(0.0, 0.0));
-            }
-        }
-        let scale = fit * m.zoom;
-        if let Some(q) = m.look_at.take() {
-            m.pan = vec2((r.size[0] / 2.0 - q[0]) as f32, (q[1] - r.size[1] / 2.0) as f32) * scale;
-        }
-        let whole = vec2(r.size[0] as f32, r.size[1] as f32) * scale;
-        let board = egui::Rect::from_center_size(area.center() + m.pan, whole);
+        let (board, scale) = m.at.place(ui, &resp, r.size);
+        let whole = board.size();
         // sharp up to the size of the map; beyond that the picture is stretched
         let px = (whole * ppp).max_elem().min(2200.0) / whole.max_elem();
         let (w, hh) = (((whole.x * px) as usize).max(8), ((whole.y * px) as usize).max(8));
@@ -499,12 +533,7 @@ impl SimApp {
         let (lo, hi) = r.scale(m.show);
         ui.horizontal(|ui| {
             ui.label(format!("{lo:.*}", (lo != 0.0) as usize));
-            let (bar, _) = ui.allocate_exact_size(vec2((ui.available_width() - 130.0).clamp(90.0, 420.0), 12.0), egui::Sense::hover());
-            let step = bar.width() / 9.0;
-            for i in 0..9 {
-                let [a, b, c] = band_color((i as f64 + 0.5) / 9.0);
-                ui.painter().rect_filled(egui::Rect::from_min_size(bar.min + vec2(step * i as f32, 0.0), vec2(step, bar.height())), 0.0, Color32::from_rgb(a, b, c));
-            }
+            color_bar(ui);
             ui.label(format!("{}{} {}", if m.show == Show::Heat { format!("{hi:.1}") } else { crate::results::float(hi).to_string() }, if m.show == Show::Current { " and more" } else { "" }, m.show.unit()));
         });
     }
@@ -532,9 +561,7 @@ impl SimApp {
                     if let Some(l) = s.layer {
                         self.power.layer = l;
                     }
-                    let m = &mut self.power;
-                    m.zoom = m.zoom.max(4.0);
-                    m.look_at = Some(s.at);
+                    self.power.at.go_to(s.at);
                 }
             }
         }
@@ -587,8 +614,18 @@ impl SimApp {
     }
 }
 
+/// The nine colours of a scale side by side.
+pub(super) fn color_bar(ui: &mut egui::Ui) {
+    let (bar, _) = ui.allocate_exact_size(vec2((ui.available_width() - 130.0).clamp(90.0, 420.0), 12.0), egui::Sense::hover());
+    let step = bar.width() / 9.0;
+    for i in 0..9 {
+        let [a, b, c] = band_color((i as f64 + 0.5) / 9.0);
+        ui.painter().rect_filled(egui::Rect::from_min_size(bar.min + vec2(step * i as f32, 0.0), vec2(step, bar.height())), 0.0, Color32::from_rgb(a, b, c));
+    }
+}
+
 /// Text on a dark plate.
-fn tag(painter: &egui::Painter, at: egui::Pos2, text: &str, plate: Color32, size: f32) {
+pub(super) fn tag(painter: &egui::Painter, at: egui::Pos2, text: &str, plate: Color32, size: f32) {
     let g = painter.layout_no_wrap(text.to_string(), FontId::proportional(size), Color32::WHITE);
     let q = egui::Rect::from_center_size(at, g.size() + vec2(6.0, 2.0));
     painter.rect_filled(q, 3.0, plate);

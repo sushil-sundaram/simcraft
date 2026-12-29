@@ -101,9 +101,13 @@ impl Sx {
 
 pub mod bend;
 mod copper;
+mod cut;
 mod draw;
+mod kinds;
 pub mod dc;
 pub mod power;
+mod section;
+pub mod signals;
 
 pub fn parse(text: &str) -> Result<Sx> {
     let b = text.as_bytes();

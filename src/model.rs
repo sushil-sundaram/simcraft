@@ -961,6 +961,9 @@ pub struct Model {
     /// Rails and currents of the last power check of the imported board, as `pcb_power` takes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power: Option<serde_json::Value>,
+    /// What the user knows about the signals of the imported board, as `pcb_signals` takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signals: Option<serde_json::Value>,
 }
 
 impl Default for Model {
@@ -977,6 +980,7 @@ impl Default for Model {
             cad: None,
             motor: None,
             power: None,
+            signals: None,
         }
     }
 }

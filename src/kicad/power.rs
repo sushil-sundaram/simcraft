@@ -171,11 +171,11 @@ pub fn suggest(path: &str) -> Result<Value> {
 }
 
 /// The switching side of a regulator, as "5V_SW" or "Net-(U1-LX)".
-fn switches(net: &str) -> bool {
+pub(super) fn switches(net: &str) -> bool {
     net.to_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|t| ["SW", "LX", "PH", "PHASE", "SW1", "SW2"].contains(&t))
 }
 /// A control signal named after a supply, as "5V_EN" or "3V3_FB".
-fn control(net: &str) -> bool {
+pub(super) fn control(net: &str) -> bool {
     let last = net.rsplit('/').next().unwrap_or(net).to_uppercase();
     last.split(|c: char| !c.is_ascii_alphanumeric()).skip(1).any(|t| ["FB", "EN", "MODE", "ISET", "ILIM", "SENSE", "PG", "PGOOD", "SS", "BST", "BOOT", "COMP", "SEL", "DET", "INT", "RST", "FAULT", "FLT"].contains(&t.trim_end_matches(|c: char| c.is_ascii_digit())))
 }
@@ -217,7 +217,7 @@ pub(super) fn named(net: &str) -> bool {
 }
 
 /// Nets that look like supplies, by name or by a part's power output, and join two parts or more.
-fn rail_names(b: &BoardNets) -> Vec<&str> {
+pub(super) fn rail_names(b: &BoardNets) -> Vec<&str> {
     let mut parts: BTreeMap<&str, (std::collections::BTreeSet<&str>, bool)> = BTreeMap::new();
     for p in &b.pads {
         if let Some(n) = p.net.as_deref().filter(|n| !n.is_empty() && !is_ground(n)) {
@@ -554,7 +554,7 @@ impl Heat {
 }
 
 /// A smooth upper end for a colour scale.
-fn round_up(x: f64) -> f64 {
+pub(super) fn round_up(x: f64) -> f64 {
     if !(x > 0.0) {
         return 1.0;
     }
@@ -1251,7 +1251,7 @@ fn outline(p: &mut Picture, a: P2, b: P2, c: [u8; 3]) {
         dot(p, b[0], y as f64, c);
     }
 }
-fn disc(p: &mut Picture, at: P2, r: f64, c: [u8; 3]) {
+pub(super) fn disc(p: &mut Picture, at: P2, r: f64, c: [u8; 3]) {
     let n = r.ceil() as i64;
     for y in -n..=n {
         for x in -n..=n {

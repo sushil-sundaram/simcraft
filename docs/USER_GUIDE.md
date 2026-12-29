@@ -356,6 +356,52 @@ loads on a shared trunk, the warming along a heated track within 4 %, and heat i
 MCP: `pcb_rails` (rails, parts and estimated currents), `pcb_power` (the check; without `rails` it uses those
 that the project keeps, or else the estimates) and `pcb_power_map` (a picture of voltage, current or heat on one layer).
 
+#### Signal check of a whole board
+
+**SOLVE ▸ PCB ▸ Signals** answers "does every track have the right impedance, and do neighbours disturb each
+other?" for all signals of the board at once. It starts by itself: there are no ports to place and nothing
+to enter first.
+
+The map colours the tracks of one layer by **impedance** or by **crosstalk**. Point at a track to read its
+values, click it to pick the net. Violet tracks have no ground or supply copper near them. The numbered
+**weak spots** say what is wrong and, where it is that simple, what would mend it: a track width, or a
+distance to the neighbours.
+
+The list on the left has every net with its impedance and crosstalk. Pick one to see what SimCraft takes for it, and
+type over what you know better, then press **Check signals** again:
+
+- **Should have**: the impedance that the net wants. A KiCad net class that names it, such as `90Ohm_diff` or
+  `50R`, comes first. Otherwise it is the usual value for what the name says: USB 90 Ω, HDMI and Ethernet 100 Ω,
+  PCI Express 85 Ω and so on. Ordinary logic has no target.
+- **Edge**: how fast the signal switches. This decides how much crosstalk there is and whether an impedance matters
+  at all on a short track. It is in the chip's datasheet (rise time).
+- **Swing**: from the supply of the chips on the net.
+
+**Edges, limits and insulation** has the edge of ordinary logic (1 ns), the crosstalk that is still fine (10 % of the
+swing), how far an impedance may be off (10 %), and the **insulation under the outer layers**. That last one
+decides the impedance more than anything else. KiCad fills in even layers by itself, which no maker builds:
+SimCraft warns when a file looks like that. Take the number from your maker's stack-up.
+
+Two tracks are a differential pair when their names say so (`D+`/`D-`, `TX_P`/`TX_N`, `CANH`/`CANL`) and they run
+side by side. The impedance of a pair is the one between its tracks.
+
+What it rests on:
+- Every track is cut across every 0.5 mm (farther apart on very large boards). The copper in the cut, tracks and
+  filled zones on all layers in view, and the insulation with solder mask make a cross-section whose fields are solved.
+  Ground and supplies count as quiet copper that carries the way back.
+- Crosstalk is the peak at ends that match the track, with all neighbours switching at once in the worst way. An open
+  or badly matched end can double it. Above some 20 % the numbers only say "far too much".
+- **Not covered**: vias, pads, connectors, bends, crossing tracks, losses, the drivers themselves and eye diagrams.
+  For one short structure in full, with S-parameters and radiation, use **Broadband EM**.
+- "Fix" is said only for what a net class, a standard or you ask for, and for crosstalk far above the limit. The
+  rest is for you to look at.
+
+Against exact results (`tests/signals.rs` and `src/kicad/section.rs`): single tracks within 1.3 %, pairs within 2 % and
+crosstalk within 5 %. On KiCad's demo boards that were laid out for 90 and 100 Ω, it finds 88 and 98 Ω.
+
+MCP: `pcb_signals` (the check; `nets`, `rise_ns`, `outer_gap_mm` … replace estimates and are kept in the project) and
+`pcb_signals_map` (a picture of one layer).
+
 #### DC current in a net (IR drop, current density, IPC-2221)
 
 **SOLVE ▸ PCB ▸ DC drop** (MCP `pcb_dc`, with
@@ -1437,7 +1483,7 @@ Solves the current model at three mesh sizes ($h$, $h / 1.4$, $h / 2$), computes
 
 MCP tools: `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`,
 `fit_surrogate`, `predict_surrogate`, `mesh_convergence`, `topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`; for boards,
-`pcb_dc` (DC drop and current density in a net), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board).
+`pcb_dc` (DC drop and current density in a net), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board), `pcb_signals` and `pcb_signals_map` (impedance and crosstalk of all its tracks).
 
 ---
 
@@ -1874,7 +1920,8 @@ mesh too, and check its licence terms before publishing comparisons.
   conjugate heat transfer, radiation goes to the surroundings only (no surface-to-surface across the
   fluid). Thermal analyses without flow support both.
 - KiCad boards: copper is homogenised per cell for heat conduction; `pcb_power` solves the rails and
-  their ground, `pcb_dc` one net, for direct current only (no AC / skin effect). Warpage from copper/FR-4 expansion mismatch and component 3D
+  their ground, `pcb_dc` one net, for direct current only (no AC / skin effect); `pcb_signals` knows straight
+  cross-sections only (no vias, connectors, losses or drivers). Warpage from copper/FR-4 expansion mismatch and component 3D
   models are not imported (components are boxes).
 - Full-wave EM solves one frequency per run with free-space far fields; use Broadband EM for a whole
   band, S-parameters and a ground plane. Neither has sub-cell thin wires; only Broadband EM draws the copper of an
