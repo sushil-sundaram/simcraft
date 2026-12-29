@@ -37,11 +37,14 @@ the local-AI Planner and MCP setup.
   checks limits, and records the solver commit and the SHA-256 of every input; exit code 0 / 1 / 2.
 - **HTML reports** with rendered views, pass/fail checks, study tables and charts.
 
-## PCB thermal (KiCad)
+## PCB power and heat (KiCad)
 `import_kicad` / **GEOMETRY ▸ KiCad PCB** reads a `.kicad_pcb` (KiCad 5–10): outline and cut-outs, stack-up,
 tracks, pads, filled zones and vias become a board body with homogenised **orthotropic** copper
 conductivity per cell; footprints become component boxes named by reference with optional power in W.
 Solve it with thermal analyses (convection) or conjugate heat transfer (real airflow).
+`pcb_power` / **SOLVE ▸ PCB ▸ Power** checks the whole board: choose what feeds each rail, enter what each chip draws, and
+see voltage lost, current and heat on the copper, with the ground return and the weak spots (thin tracks, lone vias,
+parts that lose too much) marked. Direct current only.
 `pcb_dc` solves the DC current in one net between two pads: resistance, IR drop, Joule power, peak
 current density and the IPC-2221 temperature rise of each track, with vias between layers.
 
@@ -166,6 +169,7 @@ density, permanent magnet, velocity inlet, pressure outlet.
 | Bayesian optimisation, lightest beam with σ ≤ 150 MPa | 10 solves, σ = 149.1 MPa | direct search: 24 evaluations |
 | KiCad DC: 2 A in a 20 mm × 0.5 mm track (35 µm) | 18.80 mΩ | 18.67 mΩ (ρL/wt) |
 | KiCad DC: track → via → track | 19.83 mΩ | 19.84 mΩ (series) |
+| KiCad power check: 1 A and 0.5 A on a shared trunk, drop to the first part on the way there | 33.50 mV | 33.54 mV (Σ I·ρL/wt) |
 | Short dipole far field (FDTD + NTFF): directivity, radiated/input | 1.516, 96.1 % (41 cells/λ) → 99.8 % (82) | 1.5, 100 % |
 | KiCad board, copper plane in-plane conduction | 0.034817 W | 0.034861 W (Σkt) |
 | KiCad board, through-plane with 40 thermal vias | 3.0395 W | 3.0333 W (series ∥ via copper) |
@@ -230,7 +234,7 @@ Tools: `get_model`, `new_model`, `add_box`, `add_cylinder`, `add_sphere`, `impor
 `get_help`, `edit_body`, `edit_load`, `transform_body`, `undo`, `redo`, `cancel`, `import_kicad`, `add_port`, `clear_loads`, `set_mesh`, `solve`, `fatigue_life`, `make_report`, `get_results`, `probe`, `set_display` (incl. cut plane, dark mode),
 `render_image` (PNG), `screenshot_gui` (PNG of the window), `export_vtk`, `save_project`, `open_project`,
 `get_selection`, `get_status`, `launch_gui`, `plan_simulation`, `get_plan`, `set_plan_step`,
-`list_local_models`, `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`, `fit_surrogate`, `predict_surrogate`, `pcb_nets`, `pcb_dc`,
+`list_local_models`, `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`, `fit_surrogate`, `predict_surrogate`, `pcb_nets`, `pcb_dc`, `pcb_rails`, `pcb_power`, `pcb_power_map`,
 `topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`.
 
 Example prompt: *"In SimCraft, make a 150×30×8 mm aluminium bracket with two 6 mm holes, fix the left

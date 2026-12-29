@@ -129,7 +129,7 @@ temperature, heat flux, convection, internal heat generation (whole model or one
 fluid velocity inlet (with inflow temperature), pressure outlet, moving wall.\n\
 CFD: steady incompressible flow, laminar or LVEL turbulence (electronics enclosures, ducts, fans as velocity inlets); conjugate_heat_transfer \
 solves flow and temperature in fluid AND solids together (heat sinks, PCB/chip cooling, natural convection with add_gravity / buoyancy).\n\
-PCB: import_kicad reads a KiCad .kicad_pcb board (outline, copper layers, zones, vias → orthotropic board conductivity; footprints → component bodies named U1, Q1… with power in W). \
+PCB: import_kicad reads a KiCad .kicad_pcb board (outline, copper layers, zones, vias → orthotropic board conductivity; footprints → component bodies named U1, Q1… with power in W). pcb_power (SOLVE > PCB > Power) checks all supply rails for direct current: voltage at each part, current density, board heat, weak spots; the user gives each part's current. \
 Use it for board/component temperatures (steady_thermal with convection, or conjugate_heat_transfer with airflow).\n\
 RESULTS: deformation, von Mises / principal stress, safety factor, plastic strain, modal frequencies, buckling load factors, transient histories, frequency-response curves, spectrum peaks, random-vibration 1σ/3σ responses, \
 stress-life fatigue life / damage / fatigue safety factor (Basquin S-N with Goodman/Gerber/Soderberg, Steinberg for random) from any stress result, temperature, heat flux, \

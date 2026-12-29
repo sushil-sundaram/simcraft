@@ -303,9 +303,49 @@ Copper and laminate change size by different amounts, so a board with more coppe
 - Not covered: the parts' own stiffness and shrinkage, creep of the laminate and yielding of the copper, screws (the board
   lies free), sag by its own weight, and stress left from pressing.
 
+#### Power check of a whole board
+
+**SOLVE ▸ PCB ▸ Power** (the PCB group appears once a board is imported) answers "does every chip get
+its voltage, and does the copper stand the current?" for all rails of the board at once, with the ground
+that brings the current back.
+
+1. Choose a **rail**. SimCraft finds the rails by their names and suggests what feeds each one; check that
+   and change it if needed. A dot marks the rails that carry current.
+2. Enter what each part on it draws. The currents are not in a board file: take them from the datasheets.
+   A regulator's own input current can be worked out *from the rail it feeds*: a linear one takes in what it
+   gives out, a switching one less, by its **efficiency** and the two voltages.
+3. **Check power**. The map then shows, layer by layer, the **voltage lost** on the way (on the ground: how
+   far it has risen), the **current** density or the **heat**. Point at the copper to read values, drag and
+   scroll to look closer.
+
+The numbered **weak spots** are parts that lose more than the limit (5 % of the voltage, there and back),
+tracks and vias that would warm by 10 °C (orange) or 20 °C (red) after IPC-2221, and parts that the rail's
+copper does not reach. Click one to see it on the map. The project keeps the currents you entered.
+
+*Returns to* is needed when the feeding part has no ground pad: the chip behind an inductor, or the
+connector behind a fuse.
+
+What it rests on:
+- Every rail and the ground are resistor networks made from the board's own copper (tracks, zones, pads,
+  vias with 25 µm of plating). One ground carries the return current of all rails. A part's current is
+  shared between its pins by pad area.
+- The board temperature is an **estimate**: copper loss, what the chips turn into heat (all they draw, or
+  `heat_w`) and a regulator's loss spread through copper and laminate and leave through both faces by the
+  cooling you give (10 W/m²K is still air). It is the board under a part, not the chip inside it. Connectors
+  are taken to pass their power on. For an enclosure or a fan, use conjugate heat transfer.
+- Copper resistivity is taken at one temperature for the whole board (`copper_c`).
+- Large boards are drawn on a coarser grid, and a warning says when tracks get only a few cells.
+- Direct current only: decoupling capacitors, ripple and fast load steps are not covered.
+
+Against hand calculations (`tests/power.rs`): drops within 0.5 % and the ground's rise within 1.5 % for two
+loads on a shared trunk, the warming along a heated track within 4 %, and heat in equal to heat out.
+
+MCP: `pcb_rails` (what SimCraft suggests), `pcb_power` (the check; without `rails` it uses those that the
+project keeps) and `pcb_power_map` (a picture of voltage, current or heat on one layer).
+
 #### DC current in a net (IR drop, current density, IPC-2221)
 
-**SOLVE ▸ PCB ▸ DC drop** (the PCB group appears once a board is imported; MCP `pcb_dc`, with
+**SOLVE ▸ PCB ▸ DC drop** (MCP `pcb_dc`, with
 `pcb_nets` to list nets and pads) answers "is this trace wide enough?" for one net of the board: pick
 the net, the source and sink pads (`REFERENCE.PAD`, e.g. from `J1.1` to `U3.4`; supply rails are
 offered first) and the current (A), then **Calculate**. It runs in the background and shows the
@@ -1384,7 +1424,7 @@ Solves the current model at three mesh sizes ($h$, $h / 1.4$, $h / 2$), computes
 
 MCP tools: `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`,
 `fit_surrogate`, `predict_surrogate`, `mesh_convergence`, `topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`; for boards,
-`pcb_dc` (DC drop and current density in a net).
+`pcb_dc` (DC drop and current density in a net), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board).
 
 ---
 
@@ -1820,8 +1860,8 @@ mesh too, and check its licence terms before publishing comparisons.
   reattaches too early); in
   conjugate heat transfer, radiation goes to the surroundings only (no surface-to-surface across the
   fluid). Thermal analyses without flow support both.
-- KiCad boards: copper is homogenised per cell for heat conduction; `pcb_dc` solves DC current per
-  net separately (no AC / skin effect). Warpage from copper/FR-4 expansion mismatch and component 3D
+- KiCad boards: copper is homogenised per cell for heat conduction; `pcb_power` solves the rails and
+  their ground, `pcb_dc` one net, for direct current only (no AC / skin effect). Warpage from copper/FR-4 expansion mismatch and component 3D
   models are not imported (components are boxes).
 - Full-wave EM solves one frequency per run with free-space far fields; use Broadband EM for a whole
   band, S-parameters and a ground plane. Neither has sub-cell thin wires; only Broadband EM draws the copper of an

@@ -958,6 +958,9 @@ pub struct Model {
     /// Motor section, solved by the analysis `motor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motor: Option<crate::motor::MotorSpec>,
+    /// Rails and currents of the last power check of the imported board, as `pcb_power` takes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<serde_json::Value>,
 }
 
 impl Default for Model {
@@ -973,6 +976,7 @@ impl Default for Model {
             next_id: 1,
             cad: None,
             motor: None,
+            power: None,
         }
     }
 }

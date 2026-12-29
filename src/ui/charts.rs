@@ -174,13 +174,14 @@ impl SimApp {
             let motor = active == DrawerTab::Motor;
             // a table with a chart under it
             let outcomes = active == DrawerTab::Study && self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).study.as_ref().is_some_and(|s| s.terms.is_some());
+            let power = active == DrawerTab::Pcb && !self.power.one_net;
             let full = ctx.content_rect().height();
-            egui::Panel::bottom(if motor { "workbench-motor" } else if outcomes { "workbench-outcomes" } else { "workbench" })
+            egui::Panel::bottom(if motor { "workbench-motor" } else if power { "workbench-power" } else if outcomes { "workbench-outcomes" } else { "workbench" })
                 .frame(bar)
                 .resizable(true)
-                .default_size(if motor { full * 0.6 } else if outcomes { full * 0.55 } else { 270.0 })
+                .default_size(if motor || power { full * 0.6 } else if outcomes { full * 0.55 } else { 270.0 })
                 .min_size(160.0)
-                .max_size((full * if motor { 0.72 } else { 0.62 }).max(240.0))
+                .max_size((full * if motor || power { 0.72 } else { 0.62 }).max(240.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for &t in &docked {
@@ -224,7 +225,7 @@ impl SimApp {
             let default_sz = match tab {
                 DrawerTab::Help => vec2(880.0, 600.0),
                 DrawerTab::Study => vec2(720.0, 420.0),
-                DrawerTab::Motor => vec2(1100.0, 620.0),
+                DrawerTab::Motor | DrawerTab::Pcb => vec2(1100.0, 620.0),
                 _ => vec2(620.0, 440.0),
             };
             egui::Window::new(RichText::new(tab.label()).strong())
@@ -639,7 +640,13 @@ impl SimApp {
         }
     }
 
+    pub(super) fn open_board_power(&mut self) {
+        self.power.one_net = false;
+        self.open_drawer(DrawerTab::Pcb);
+    }
+
     pub(super) fn open_pcb_dc(&mut self, ctx: &egui::Context, path: &str) {
+        self.power.one_net = true;
         if self.pcb.path == path && (!self.pcb.nets.is_empty() || self.pcb.nets_job.is_some()) {
             self.open_drawer(DrawerTab::Pcb);
             return;
@@ -686,6 +693,24 @@ impl SimApp {
 
     fn draw_pcb(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let p = self.p;
+        let was = self.power.one_net;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.power.one_net, false, "Whole board");
+            ui.selectable_value(&mut self.power.one_net, true, "One net, pad to pad");
+            if !self.power.one_net && ui.small_button("ⓘ").on_hover_text("How the board is checked").clicked() {
+                self.open_help("Power check of a whole board");
+            }
+        });
+        if !self.power.one_net {
+            self.draw_power(ui);
+            return;
+        }
+        if !was {
+            let path = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pcb_path();
+            if let Some(path) = path {
+                self.open_pcb_dc(ctx, &path);
+            }
+        }
         let mut go = false;
         let mut help = false;
         let mut cancel_nets = false;
