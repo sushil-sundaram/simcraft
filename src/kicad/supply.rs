@@ -91,12 +91,12 @@ impl Default for Ask {
 // ------------------------------------------------------------------ circuit
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct C(f64, f64);
+pub(super) struct C(pub f64, pub f64);
 impl C {
-    fn abs(self) -> f64 {
+    pub fn abs(self) -> f64 {
         self.0.hypot(self.1)
     }
-    fn inv(self) -> C {
+    pub fn inv(self) -> C {
         let d = self.0 * self.0 + self.1 * self.1;
         C(self.0 / d, -self.1 / d)
     }

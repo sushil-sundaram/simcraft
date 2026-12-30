@@ -37,6 +37,8 @@ pub struct Section {
 pub struct Lines {
     pub c: Vec<Vec<f64>>,
     pub l: Vec<Vec<f64>>,
+    /// How much of the outside each line sees [mm]: the width of bare plane that catches as many field lines from afar.
+    pub open: Vec<f64>,
 }
 
 impl Lines {
@@ -242,7 +244,10 @@ impl Section {
             }
         }
         // ---- charge on each line for 1 V on each in turn
-        let charges = |er: &dyn Fn(usize, usize) -> f64| -> Vec<Vec<f64>> {
+        // and, without insulation, what field from outside ends on it: one line of it for each mm of width
+        let above = self.coat.iter().any(|c| c.1);
+        let below = self.coat.iter().any(|c| !c.1);
+        let charges = |er: &dyn Fn(usize, usize) -> f64| -> (Vec<Vec<f64>>, Vec<f64>) {
             let mut a = ROOM.take();
             a.clear();
             a.resize(nx * nz * (nz + 1), 0.0);
@@ -291,13 +296,24 @@ impl Section {
                     q[i][j] = EPS0 * (q[i][j] - rhs[i].iter().zip(&scaled[j]).map(|(a, b)| a * b).sum::<f64>());
                 }
             }
+            let mut sky = vec![0.0; nx * nz];
+            for i in 0..nx {
+                let wide = 0.5 * ((gx[(i + 1).min(nx - 1)] - gx[i]) + (gx[i] - gx[i.saturating_sub(1)]));
+                for (k, open) in [(nz - 1, above), (0, below)] {
+                    if open && own[i * nz + k] == FREE {
+                        sky[i * nz + k] = wide;
+                    }
+                }
+            }
+            m.halfway(&mut sky);
+            let open = scaled.iter().map(|v| v.iter().zip(&sky).map(|(a, b)| a * b).sum()).collect();
             ROOM.set(m.a);
-            q
+            (q, open)
         };
-        let c = charges(&|i, k| er[i * (nz - 1) + k]);
-        let empty = charges(&|_, _| 1.0);
+        let (c, _) = charges(&|i, k| er[i * (nz - 1) + k]);
+        let (empty, open) = charges(&|_, _| 1.0);
         let l = inverse(empty).into_iter().map(|r| r.into_iter().map(|v| v * MU0 * EPS0).collect()).collect();
-        Lines { c, l }
+        Lines { c, l, open }
     }
 }
 
@@ -362,6 +378,7 @@ mod tests {
             let l = make(vec![plane(0), plane(4), strip(-w / 2.0, w, 1)]).solve(FINE);
             near(&format!("stripline {w} mm [Ω]"), l.z0(0), ETA / (4.0 * er.sqrt() * k_ratio(k)), 0.012);
             near("its delay", l.delay(0), er.sqrt() / C_LIGHT, 1e-6);
+            assert!(l.open[0].abs() < 1e-9, "{:?}", l.open);
         }
         for (w, s) in [(0.2, 0.1), (0.2, 0.3), (0.12, 0.6)] {
             let (p, q) = ((pi * w / (2.0 * b)).tanh(), (pi * (w + s) / (2.0 * b)).tanh());
@@ -390,6 +407,10 @@ mod tests {
             let l = s.solve(FINE);
             near(&format!("microstrip {w} mm on εr {er} [Ω]"), l.z0(0), z1 / ee.sqrt(), 0.015);
             near("its slowing", (l.delay(0) * C_LIGHT).powi(2), ee, 0.01);
+            // a field from above over the plane is the same everywhere: between it and the track there is as much of it as
+            // the height, and the track's own field per ampere is its inductance
+            let s = Section { coat: vec![(2, true)], mask: (0.0, 1.0), ..s };
+            near("what it sees of the outside [mm]", s.solve(FINE).open[0], MU0 * h / l.l[0][0], 0.02);
         }
     }
 }

@@ -57,6 +57,8 @@ pub struct Session {
     pub signals: Option<Arc<crate::kicad::signals::Signals>>,
     /// Last answer of `pcb_supply`, for its maps.
     pub supply: Option<Arc<crate::kicad::supply::Supply>>,
+    /// Last answer of `pcb_emissions`, for its maps.
+    pub emissions: Option<Arc<crate::kicad::emissions::Emissions>>,
 }
 
 impl Default for Session {
@@ -91,6 +93,7 @@ impl Default for Session {
             power: None,
             signals: None,
             supply: None,
+            emissions: None,
             surrogate: None,
         }
     }
@@ -1200,6 +1203,9 @@ impl Core {
         if tool == "pcb_supply" {
             return self.run_job(tool, || self.board_supply(a));
         }
+        if tool == "pcb_emissions" {
+            return self.run_job(tool, || self.board_emissions(a));
+        }
         if tool == "print_warp" {
             return self.run_job(tool, || self.print_warp(a));
         }
@@ -1436,6 +1442,24 @@ impl Core {
                 };
                 let text = format!("{} of {}: supply copper (orange), chips coloured by the noise on their supply [% of it], grey: not judged; capacitors white. Numbered: weak spots of the pcb_supply answer.{other}", r.layers[layer], r.path);
                 Ok(Output { text, image_png: Some(r.draw(layer, net.map(|n| n.as_str()), w, h, true, s.display.dark).png()?) })
+            }
+            "pcb_emissions_map" => {
+                let r = s.emissions.clone().ok_or_else(|| anyhow!("run pcb_emissions first"))?;
+                let w = opt_num(a, "width").unwrap_or(1000.0).clamp(200.0, 2400.0) as usize;
+                let h = opt_num(a, "height").unwrap_or(700.0).clamp(150.0, 2400.0) as usize;
+                let other = if s.pcb_path().is_some_and(|p| p != r.path) { " The board in the model is another one." } else { "" };
+                let net = opt_str(a, "net").map(|n| r.row(n).ok_or_else(|| anyhow!("no switching signal '{n}' in the last pcb_emissions"))).transpose()?;
+                if net.is_some() || opt_str(a, "show") == Some("spectrum") {
+                    let blue = net.map_or(String::new(), |i| format!(", of {} (blue)", r.rows[i].name));
+                    let text = format!("Field at 3 m [dBµV/m] from 30 MHz to 1 GHz of all signals together (grey){blue}, and the limit (red).{other}");
+                    return Ok(Output { text, image_png: Some(r.spectrum(net, w, h, s.display.dark).png()?) });
+                }
+                let layer = match opt_str(a, "layer") {
+                    Some(l) => r.layers.iter().position(|x| x.eq_ignore_ascii_case(l)).ok_or_else(|| anyhow!("no layer '{l}'; the board has {}", r.layers.join(", ")))?,
+                    None => r.busiest_layer(),
+                };
+                let text = format!("{} of {}: tracks coloured by how far their signal is over the limit [dB, less than 0: below it], grey: does not switch; connectors with a cable outlined. Numbered: weak spots of the pcb_emissions answer.{other}", r.layers[layer], r.path);
+                Ok(Output { text, image_png: Some(r.draw(layer, w, h, true, s.display.dark).png()?) })
             }
             "import_kicad" => {
                 let raw = opt_str(a, "path").ok_or_else(|| anyhow!("missing 'path' (.kicad_pcb file)"))?;
@@ -3691,6 +3715,55 @@ impl Core {
         Ok(out)
     }
 
+    fn board_emissions(&self, a: &Value) -> Result<Output> {
+        use crate::kicad::emissions;
+        let mut args = a.as_object().cloned().unwrap_or_default();
+        args.remove("path");
+        let ws = self.workspace_dir();
+        let (path, ours, old, signals) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = s.board_file(a, ws.as_deref())?;
+            let ours = s.pcb_path().as_deref() == Some(path.as_str());
+            (path, ours, s.model.emissions.clone(), s.model.signals.clone())
+        };
+        // what was given for this board before still holds; null takes it back
+        if let (true, Some(Value::Object(mut old))) = (ours, old) {
+            old.extend(args);
+            args = old;
+        }
+        args.retain(|_, v| !v.is_null());
+        let args = Value::Object(args);
+        let mut full = args.clone();
+        // edges, swings and the insulation that were typed for the signal check are as good here
+        for q in signals.iter().filter(|_| ours) {
+            for k in ["rise_ns", "outer_gap_mm"] {
+                if full[k].is_null() && !q[k].is_null() {
+                    full[k] = q[k].clone();
+                }
+            }
+            for (net, v) in q["nets"].as_object().into_iter().flatten() {
+                for k in ["rise_ns", "volts"] {
+                    if !v[k].is_null() && full["nets"][net][k].is_null() {
+                        full["nets"][net][k] = v[k].clone();
+                    }
+                }
+            }
+        }
+        let ask: emissions::Ask = serde_json::from_value(full).map_err(|e| anyhow!("pcb_emissions: {e}"))?;
+        let cb = |f: f64, m: &str| self.say(f, m);
+        let r = emissions::check(&path, &ask, fem::Progress::new(&self.cancel, &cb))?;
+        let out = Output::json(r.answer.clone());
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.pcb_path().as_deref() == Some(path.as_str()) && s.model.emissions.as_ref().unwrap_or(&json!({})) != &args {
+            s.model.emissions = Some(args);
+            s.revision += 1;
+            s.bump_model_rev();
+        }
+        s.emissions = Some(Arc::new(r));
+        s.log("Emissions check of the board done".to_string());
+        Ok(out)
+    }
+
     fn print_warp(&self, a: &Value) -> Result<Output> {
         let d = crate::warp::Options::default();
         let held = match opt_str(a, "bed").unwrap_or("held") {
@@ -4331,6 +4404,18 @@ pub fn tool_defs() -> Vec<Value> {
         }), &[]),
         t("pcb_supply_map", "Picture of the last pcb_supply: the board with the chips coloured by their supply noise and the weak spots numbered; or, with 'part', the impedance over frequency that this chip sees.", json!({
             "part": {"type": "string", "description": "a chip, for its curve"}, "net": {"type": "string", "description": "one supply only"}, "layer": {"type": "string", "description": "e.g. F.Cu (default: the one with most supply copper)"},
+            "width": {"type": "number"}, "height": {"type": "number"}
+        }), &[]),
+        t("pcb_emissions", "Radiated emissions check (EMI) of a whole KiCad board, without any input: what its signals radiate by themselves and through the cables on it, from 30 MHz to 1 GHz at 3 m, against the stricter of FCC part 15 and CISPR 32. For each signal its spectrum, from how often it switches, its edges and its swing, how much of its track sees the outside, and by which way it gets out: its track, the board, a cable that the board drives, or because it or a neighbour leaves on a cable without a shield. Rates, edges, swings and cables are estimated and marked; correct them in 'nets' and 'cables', from datasheets or by asking the user. Edges and swings typed for pcb_signals are used too. An estimate for finding weak spots, not a test. See pcb_emissions_map for pictures.", json!({
+            "path": {"type": "string", "description": ".kicad_pcb (default: the imported board)"},
+            "nets": {"type": "object", "additionalProperties": {"type": "object", "properties": {"mhz": {"type": "number", "description": "frequency of a clock in MHz, or Mbit/s of data; 0: it does not switch"}, "clock": {"type": "boolean", "description": "regular like a clock, or data"}, "rise_ns": {"type": "number", "description": "time of an edge"}, "volts": {"type": "number", "description": "swing of one track"}}}, "description": "what is known better, by net; one half of a pair stands for both. Replaces the 'nets' given before"},
+            "cables": {"type": "object", "additionalProperties": {"type": "object", "properties": {"attached": {"type": "boolean"}, "length_m": {"type": "number"}, "shielded": {"type": "boolean", "description": "all its wires lie in a shield joined to the board's ground"}, "ferrite_ohm": {"type": "number", "description": "impedance of a ferrite core around it"}}}, "description": "by connector, {\"J1\": {\"attached\": true, \"length_m\": 1}}. Replaces the 'cables' given before"},
+            "rise_ns": {"type": "number", "description": "edge of ordinary logic (default 1)"},
+            "class": {"type": "string", "enum": ["A", "B"], "description": "limits: B for homes (default), A for industry"},
+            "outer_gap_mm": {"type": "number", "description": "insulation under the outer copper layers, in place of the file's; null: the file's again"}
+        }), &[]),
+        t("pcb_emissions_map", "Picture of the last pcb_emissions: a layer with the tracks coloured by how near their signals are to the limit, connectors with a cable outlined and the weak spots numbered; or, with 'net' or show 'spectrum', the field over frequency with the limit.", json!({
+            "show": {"type": "string", "enum": ["board", "spectrum"], "description": "default board"}, "net": {"type": "string", "description": "a signal, for its spectrum"}, "layer": {"type": "string", "description": "e.g. F.Cu (default: the one with most signal tracks)"},
             "width": {"type": "number"}, "height": {"type": "number"}
         }), &[]),
         t("board_bending", "How a circuit board bends from uneven copper when its temperature changes. A layered plate on the imported board's outline: every cell has the real copper coverage of each layer at its real height. Gives bow and twist in % (IPC-TM-650 2.4.22; 0.75 % is the usual limit for boards with surface-mount parts) and how far the board is out of flat. The board lies free; parts ride along.", json!({

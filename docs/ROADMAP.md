@@ -100,7 +100,7 @@ loads from motion, whole-robot check, print warping, boards, more motors, drop t
 | P5.1 | Power check of a whole board: every rail with all its loads and the shared ground, voltage, current and heat as maps on the copper, weak spots marked; currents and feeding parts estimated from the board, each with its origin; `pcb_rails`, `pcb_power`, `pcb_power_map` (`tests/power.rs`) | done |
 | P5.2 | Signal check of a whole board: impedance of every track and pair and crosstalk between neighbours from a fast cross-section solver, no ports; targets from net classes and names, edges and swings estimated; `pcb_signals`, `pcb_signals_map` (`tests/signals.rs`) | done |
 | P5.3 | Supply noise check of a whole board: impedance over frequency at every chip from its capacitors, the copper over its ground and what feeds it; capacitor losses, currents and feeds estimated, each with its origin; weak spots with the capacitor that mends them; `pcb_supply`, `pcb_supply_map` (`tests/supply.rs`) | done |
-| P5.4 | Emissions from the board's real signals and its cables | next |
+| P5.4 | Emissions check of a whole board: field at 3 m of every signal from 30 MHz to 1 GHz against FCC and CISPR 32, by its track, the board, cables that the board drives and signals that leave on them; rates, edges and cables estimated, each with its origin; `pcb_emissions`, `pcb_emissions_map` (`tests/emissions.rs`) | done |
 
 Later: high-permeability magnetostatics, component 3D models, benchmark results published with each release.
 

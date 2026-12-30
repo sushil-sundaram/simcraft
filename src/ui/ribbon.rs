@@ -304,6 +304,9 @@ impl SimApp {
                         if tool(ui, &p, "🔋", "Supply noise", Some(p.ok), true) {
                             self.open_board(BoardView::Supply);
                         }
+                        if tool(ui, &p, "📡", "EMI", Some(p.ok), true) {
+                            self.open_board(BoardView::Emissions);
+                        }
                         let on = self.pcb.open && self.power.view == BoardView::OneNet;
                         if tool(ui, &p, "🔌", "DC drop", Some(if on { p.accent } else { p.ok }), true) {
                             self.open_pcb_dc(ui.ctx(), &path);

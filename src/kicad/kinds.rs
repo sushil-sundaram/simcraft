@@ -54,7 +54,7 @@ const SINGLES: [(&[&str], Kind); 6] = [
 ];
 
 /// Words of a net's name without their numbers: "/USB_C.D1_N" → USB, C, D, N.
-fn words(net: &str) -> Vec<String> {
+pub(super) fn words(net: &str) -> Vec<String> {
     let up = net.to_uppercase();
     let mut out: Vec<String> = Vec::new();
     for w in up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {

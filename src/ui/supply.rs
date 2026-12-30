@@ -93,11 +93,11 @@ impl SupplyUi {
     }
 }
 
-fn rgb([a, b, c]: [u8; 3]) -> Color32 {
+pub(super) fn rgb([a, b, c]: [u8; 3]) -> Color32 {
     Color32::from_rgb(a, b, c)
 }
 /// Name of a net without its sheet.
-fn short(net: &str) -> &str {
+pub(super) fn short(net: &str) -> &str {
     net.rsplit('/').next().unwrap_or(net)
 }
 fn three(v: f64) -> String {
@@ -459,7 +459,7 @@ fn draw_curve(ui: &mut egui::Ui, r: &Supply, i: usize, h: f32, p: &Pal) -> egui:
 }
 
 /// A number that can be typed over (looking into the field and leaving it as it is does not count): where it comes from, and the way back to the estimate. True when it was changed.
-fn number(ui: &mut egui::Ui, own: &mut Option<f64>, taken: Option<f64>, unit: &'static str, from: (&str, &str, Color32), p: &Pal) -> bool {
+pub(super) fn number(ui: &mut egui::Ui, own: &mut Option<f64>, taken: Option<f64>, unit: &'static str, from: (&str, &str, Color32), p: &Pal) -> bool {
     let mut hit = false;
     let was = own.or(taken).unwrap_or(f64::NAN);
     let mut v = was;

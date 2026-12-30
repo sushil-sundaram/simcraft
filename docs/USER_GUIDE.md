@@ -450,6 +450,58 @@ other within 5 %. It has not been compared with a measured board yet.
 MCP: `pcb_supply` (the check; `amps`, `caps`, `rails`, `ripple_percent` … replace estimates and are kept in the
 project) and `pcb_supply_map` (a picture of one layer, or with `part` the curve of one chip).
 
+#### Emissions check of a whole board
+
+**SOLVE ▸ PCB ▸ EMI** answers "will this board be too loud in a radio test?". Every signal that switches also makes
+radio noise. The tracks themselves are small and radiate little below some 300 MHz. What fails most boards is a **cable**: a track drives a
+tiny voltage between the board and the cable, and the two together are a large antenna. The check estimates that for every
+signal, from 30 MHz to 1 GHz at 3 m, against the stricter of FCC part 15 and CISPR 32. It starts by itself, and there is
+nothing to enter first.
+
+The map colours each track by how near its signal comes to the limit: blue is far below, red is over it. Connectors
+with a cable are outlined. The curve below shows the field over frequency with the limit in red: grey bars are all signals
+together, blue ones the signal you picked. The numbered **weak spots** say how far a signal is over the limit, at which
+frequency, by which way it gets out, and what would help.
+
+On the left you see what SimCraft takes for the board. Orange values are guesses. Type over what you know better, then
+press **Check emissions** again:
+
+- **Cables**: which connectors have one, its length, whether it has a shield and a ferrite core. It is guessed from the
+  kind of connector: USB and HDMI cables have a shield, a terminal block has bare wires, a pin header has nothing on it. This
+  matters more than anything else, so look at it first.
+- **Switches**: the frequency of a clock, or the bits per second of data. Crystals and oscillators tell it by their value, also
+  through a resistor. For other signals it is guessed from the name (10 MHz for `SCK`, 1 Mbit/s for a plain signal).
+- **Steady clock**: a clock puts its noise on a few frequencies, which is louder than data of the same speed.
+- **Edge** and **Swing**: time to switch and voltage. Slower edges are often the cheapest cure. What you typed in the signal
+  check is used here too.
+
+To say that a net does not switch, enter 0. To say that a grey one does, click its track and enter a number.
+
+How a signal gets out:
+- **Its track drives the board against a cable**, or one cable against another. It depends on how much of the track's field
+  reaches past the ground under it. Between two ground layers that is almost nothing.
+- **It leaves on a cable** without a shield, or it couples onto a neighbour that does.
+- **Straight from the track**, or **with the board as the antenna**, which counts at high frequencies.
+
+What it rests on:
+- The cable lies, and is as long, as is worst at each frequency, and the test site's floor reflects. A real test is mostly
+  below the estimate. The antenna formulas are those of the emission calculators of Clemson University (Hubing).
+- A source of 30 Ω, 5 pF for each input, and tracks without losses. The two halves of a pair differ by 5 %.
+- All connectors' shields are taken as well joined to the board's ground. A bad joint makes them far worse.
+- Data is taken as random and as an average reading; a test receiver can read a few dB more.
+- **Not covered**: noise from the supplies and from the chips themselves, slits in the ground under a track, housings and
+  filters, and everything above 1 GHz.
+- "Fix" is said only for a rate that is known and more than 6 dB over the limit, and never because of a cable
+  that is only guessed from an unknown connector. The rest is for you to look at.
+
+Against SimCraft's own broadband field solver (`src/kicad/emissions.rs`), for a track on a board with and without a
+cable: within 3.5 dB where the cable resonates, and above it in between. A published case (Shim and Hubing 2005) comes
+out 1.7 dB higher. It has not been compared with a measured board yet, so take it as a guide to what matters and
+not as a test result.
+
+MCP: `pcb_emissions` (the check; `nets`, `cables`, `class` … replace estimates and are kept in the project) and
+`pcb_emissions_map` (a picture of one layer, or with `net` the spectrum of one signal).
+
 #### DC current in a net (IR drop, current density, IPC-2221)
 
 **SOLVE ▸ PCB ▸ DC drop** (MCP `pcb_dc`, with
@@ -1531,7 +1583,7 @@ Solves the current model at three mesh sizes ($h$, $h / 1.4$, $h / 2$), computes
 
 MCP tools: `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`,
 `fit_surrogate`, `predict_surrogate`, `mesh_convergence`, `topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`; for boards,
-`pcb_dc` (DC drop and current density in a net), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board), `pcb_signals` and `pcb_signals_map` (impedance and crosstalk of all its tracks), `pcb_supply` and `pcb_supply_map` (supply noise at all its chips).
+`pcb_dc` (DC drop and current density in a net), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board), `pcb_signals` and `pcb_signals_map` (impedance and crosstalk of all its tracks), `pcb_supply` and `pcb_supply_map` (supply noise at all its chips), `pcb_emissions` and `pcb_emissions_map` (what its signals and cables radiate).
 
 ---
 
@@ -1970,7 +2022,7 @@ mesh too, and check its licence terms before publishing comparisons.
 - KiCad boards: copper is homogenised per cell for heat conduction; `pcb_power` solves the rails and
   their ground, `pcb_dc` one net, for direct current only (no AC / skin effect); `pcb_signals` knows straight
   cross-sections only (no vias, connectors, losses or drivers); `pcb_supply` takes the ground as whole and leaves out
-  the chips' packages. Warpage from copper/FR-4 expansion mismatch and component 3D
+  the chips' packages; `pcb_emissions` is an estimate from 30 MHz to 1 GHz without supply noise, housing or slits in the ground. Warpage from copper/FR-4 expansion mismatch and component 3D
   models are not imported (components are boxes).
 - Full-wave EM solves one frequency per run with free-space far fields; use Broadband EM for a whole
   band, S-parameters and a ground plane. Neither has sub-cell thin wires; only Broadband EM draws the copper of an

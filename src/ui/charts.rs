@@ -696,7 +696,7 @@ impl SimApp {
         let p = self.p;
         let was = self.power.view;
         ui.horizontal(|ui| {
-            for (v, name, topic) in [(BoardView::Power, "Power", "Power check of a whole board"), (BoardView::Signals, "Signals", "Signal check of a whole board"), (BoardView::Supply, "Supply noise", "Supply noise check of a whole board"), (BoardView::OneNet, "One net, pad to pad", "")] {
+            for (v, name, topic) in [(BoardView::Power, "Power", "Power check of a whole board"), (BoardView::Signals, "Signals", "Signal check of a whole board"), (BoardView::Supply, "Supply noise", "Supply noise check of a whole board"), (BoardView::Emissions, "EMI", "Emissions check of a whole board"), (BoardView::OneNet, "One net, pad to pad", "")] {
                 ui.selectable_value(&mut self.power.view, v, name);
                 if self.power.view == v && !topic.is_empty() && ui.small_button("ⓘ").on_hover_text("How the board is checked").clicked() {
                     self.open_help(topic);
@@ -707,6 +707,7 @@ impl SimApp {
             BoardView::Power => return self.draw_power(ui),
             BoardView::Signals => return self.draw_signals(ui),
             BoardView::Supply => return self.draw_supply(ui),
+            BoardView::Emissions => return self.draw_emissions(ui),
             BoardView::OneNet => {}
         }
         if was != BoardView::OneNet {
