@@ -348,7 +348,7 @@ What it rests on:
   are taken to pass their power on. For an enclosure or a fan, use conjugate heat transfer.
 - Copper resistivity is taken at one temperature for the whole board (`copper_c`).
 - Large boards are drawn on a coarser grid, and a warning says when tracks get only a few cells.
-- Direct current only: decoupling capacitors, ripple and fast load steps are not covered.
+- Direct current only: for decoupling capacitors and fast load steps see the supply noise check below.
 
 Against hand calculations (`tests/power.rs`): drops within 0.5 % and the ground's rise within 1.5 % for two
 loads on a shared trunk, the warming along a heated track within 4 %, and heat in equal to heat out.
@@ -401,6 +401,54 @@ crosstalk within 5 %. On KiCad's demo boards that were laid out for 90 and 100 �
 
 MCP: `pcb_signals` (the check; `nets`, `rise_ns`, `outer_gap_mm` … replace estimates and are kept in the project) and
 `pcb_signals_map` (a picture of one layer).
+
+#### Supply noise check of a whole board
+
+**SOLVE ▸ PCB ▸ Supply noise** answers "do the capacitors keep each chip's supply steady?". When a chip suddenly draws
+more current, its regulator is too slow and too far away: the capacitors next to the chip must deliver it. What
+counts is the **impedance** that the chip sees at its pins. The noise is that impedance times the jump of the current. The
+check starts by itself, and there is nothing to enter first.
+
+The map colours every chip by its noise in percent of the supply. The curve below it shows the impedance over
+frequency, with a red line for what it may be at most. In the grey part on the right the board no longer matters,
+because the chip's own package and the capacitors inside it take over. The numbered **weak spots** say how much
+noise there is, which capacitor is nearest and, where one more helps, which one at the pins would do.
+
+Click a chip in the list or on the map (click again for its next supply). Its capacitors are then coloured by the
+**loop** to them, the inductance of the way there and back: blue is 1 nH, red is 10 nH and more. A capacitor with a long loop
+is of no use at high frequencies, whatever its value. On the left you see what SimCraft takes for this chip. Type
+over what you know better, then press **Check supply noise** again:
+
+- **Draws**: the chip's current, estimated as in the power check. Currents that you typed there are used here too.
+- **Supply**: the voltage, from the net's name. Where the name does not tell, it comes from the regulator's name
+  (`AMS1117-3.3`), or is taken as 3.3 V, or 5 V with 5 V logic, and the answer says so.
+- **Fed through**: resistance and inductance of what feeds the supply: a regulator (0.1 Ω at 100 kHz), a cable, a
+  ferrite or a filter coil.
+- **Nearest capacitors**: the capacitance that is *left* under the supply's voltage, the series resistance and the
+  inductance. Ceramic capacitors lose much of their value under voltage, small ones most: of 10 µF in 0603, some 3 µF are
+  left at 5 V. The real numbers are in the maker's data for the part.
+
+**Limits and insulation** has the noise that is still fine (5 % of the supply), the share of its current that a chip
+switches at once (50 %), the frequency up to which the board counts (50 MHz, or less where the chip's leads take over
+earlier) and the insulation under the outer layers.
+
+What it rests on:
+- The supply's own copper over the nearest ground copper gives the inductance and the resistance between chips,
+  capacitors and the feeding part, and the capacitance of the planes. Vias and the way from each capacitor's ground pad to the ground count too.
+- The noise is the worst case: a chip that keeps switching at just the frequency where the impedance is highest. Real
+  chips mostly stay below.
+- Inductance of ceramic capacitors by size: 0.6 nH for 0402 to 1.2 nH for 1206.
+- **Not covered**: slits in the ground under a supply, the noise that switching regulators make themselves, the chip's
+  package and die, and one supply disturbing another through the shared ground.
+- "Fix" is said only when the current is known and the impedance is more than 1.5 times over the limit. The rest is
+  for you to look at.
+
+Against theory (`tests/supply.rs`): the loop along a wide supply within 2 % and between two pads on a plane within 4 %,
+the resonance of a capacitor and the capacitance of the copper within 1 %, and the peak of two capacitors against each
+other within 5 %. It has not been compared with a measured board yet.
+
+MCP: `pcb_supply` (the check; `amps`, `caps`, `rails`, `ripple_percent` … replace estimates and are kept in the
+project) and `pcb_supply_map` (a picture of one layer, or with `part` the curve of one chip).
 
 #### DC current in a net (IR drop, current density, IPC-2221)
 
@@ -1483,7 +1531,7 @@ Solves the current model at three mesh sizes ($h$, $h / 1.4$, $h / 2$), computes
 
 MCP tools: `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`,
 `fit_surrogate`, `predict_surrogate`, `mesh_convergence`, `topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`; for boards,
-`pcb_dc` (DC drop and current density in a net), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board), `pcb_signals` and `pcb_signals_map` (impedance and crosstalk of all its tracks).
+`pcb_dc` (DC drop and current density in a net), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board), `pcb_signals` and `pcb_signals_map` (impedance and crosstalk of all its tracks), `pcb_supply` and `pcb_supply_map` (supply noise at all its chips).
 
 ---
 
@@ -1921,7 +1969,8 @@ mesh too, and check its licence terms before publishing comparisons.
   fluid). Thermal analyses without flow support both.
 - KiCad boards: copper is homogenised per cell for heat conduction; `pcb_power` solves the rails and
   their ground, `pcb_dc` one net, for direct current only (no AC / skin effect); `pcb_signals` knows straight
-  cross-sections only (no vias, connectors, losses or drivers). Warpage from copper/FR-4 expansion mismatch and component 3D
+  cross-sections only (no vias, connectors, losses or drivers); `pcb_supply` takes the ground as whole and leaves out
+  the chips' packages. Warpage from copper/FR-4 expansion mismatch and component 3D
   models are not imported (components are boxes).
 - Full-wave EM solves one frequency per run with free-space far fields; use Broadband EM for a whole
   band, S-parameters and a ground plane. Neither has sub-cell thin wires; only Broadband EM draws the copper of an

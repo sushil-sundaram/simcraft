@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::sparse::NodeSparse;
+use rayon::prelude::*;
 
 /// Copper resistivity at 20 °C [Ω·m] and its temperature coefficient [1/K].
 const RHO20: f64 = 1.72e-8;
@@ -136,10 +137,85 @@ pub(super) struct Flow {
     pub iterations: usize,
 }
 
-fn paint(r: &mut Raster, geo: &PadGeo) {
+pub(super) fn paint(r: &mut Raster, geo: &PadGeo) {
     match geo {
         PadGeo::Poly(p) => r.polygon(p),
         PadGeo::Capsule(a, b, w) => r.capsule(*a, *b, *w),
+    }
+}
+
+/// Who is joined to each node: start of its list, and node and conductance.
+fn neighbours(nodes: usize, edges: &[(u32, u32, f64)]) -> (Vec<usize>, Vec<(u32, f64)>) {
+    let mut ptr = vec![0usize; nodes + 1];
+    for &(a, b, _) in edges {
+        ptr[a as usize + 1] += 1;
+        ptr[b as usize + 1] += 1;
+    }
+    for i in 0..nodes {
+        ptr[i + 1] += ptr[i];
+    }
+    let mut next = ptr.clone();
+    let mut nbr = vec![(0u32, 0.0); edges.len() * 2];
+    for &(a, b, g) in edges {
+        for (p, q) in [(a, b), (b, a)] {
+            nbr[next[p as usize]] = (q, g);
+            next[p as usize] += 1;
+        }
+    }
+    (ptr, nbr)
+}
+
+/// A net with some pads as conductors, ready for any currents into them.
+pub(super) struct Wired {
+    group: Vec<u32>,
+    /// A node of each pad; one that lies under another pad shares that one's.
+    first: Vec<Option<u32>>,
+    pub live: Vec<bool>,
+    row_of: Vec<u32>,
+    lead: Vec<u32>,
+    pad_row: Vec<u32>,
+    /// Equations, and column, row and layer of each unknown.
+    a: NodeSparse,
+    at: Vec<[u32; 3]>,
+}
+impl Wired {
+    fn right(&self, amps: &[f64]) -> Vec<f64> {
+        let mut rhs = vec![0.0; self.lead.len()];
+        for (r, amps) in self.pad_row[1..].iter().zip(amps) {
+            if *r != NONE {
+                rhs[*r as usize] += *amps;
+            }
+        }
+        rhs
+    }
+    fn spread(&self, x: &[f64]) -> Vec<f64> {
+        self.row_of.iter().map(|r| if *r == NONE { 0.0 } else { x[*r as usize] }).collect()
+    }
+    /// Voltage of each node, and the steps it took, with `amps` into each pad.
+    fn volts(&self, amps: &[f64]) -> Result<(Vec<f64>, usize)> {
+        let rhs = self.right(amps);
+        let mut x = vec![0.0; rhs.len()];
+        let mut steps = 0;
+        if rhs.iter().any(|v| *v != 0.0) {
+            steps = crate::multigrid::Multigrid::new(&self.a, &self.at)?.solve(&rhs, &mut x, 1e-9, 3000)?;
+        }
+        Ok((self.spread(&x), steps))
+    }
+    /// What `take` makes of the voltages for each of many sets of currents: factored once.
+    pub fn each<T: Send>(&self, sets: &[Vec<f64>], take: impl Fn(Vec<f64>) -> T + Sync) -> Result<Vec<T>> {
+        let a = &self.a;
+        let entries = || (0..self.lead.len()).flat_map(|r| (a.ptr[r]..a.ptr[r + 1]).map(move |k| (r as u32, a.adj[k], a.vals[k]))).filter(|e| e.0 >= e.1);
+        let places: Vec<P2> = self.at.iter().map(|c| [c[0] as f64, c[1] as f64]).collect();
+        let shape = crate::motor::sparse2d::Pattern::new(places.len(), &entries().map(|e| (e.0, e.1)).collect::<Vec<_>>(), &places);
+        let mut vals = shape.zeros();
+        entries().for_each(|(r, c, v)| vals[shape.place(r, c)] += v);
+        let f = shape.factor(&vals)?;
+        Ok(sets.par_iter().map(|s| take(self.spread(&f.solve(&self.right(s))))).collect())
+    }
+    /// Voltage of pad `i` in an answer of `volts`; None when no copper joins it to the reference.
+    pub fn at_pad(&self, v: &[f64], i: usize) -> Option<f64> {
+        let k = self.first[i + 1]? as usize;
+        self.live[k].then(|| v[k])
     }
 }
 
@@ -161,7 +237,7 @@ impl NetCopper {
         let mut vias: Vec<(P2, f64, f64, usize, usize)> = Vec::new();
         for v in b.root.all("via").filter(|v| ours(v)) {
             if let (Some((x, y, _)), Some(d)) = (v.xy("at"), v.get("size").and_then(|s| s.num(1))) {
-                let drill = v.get("drill").and_then(|s| s.num(1)).unwrap_or(d * 0.5);
+                let drill = via_drill(v, d);
                 let span: Vec<usize> = v.layers().iter().flat_map(|l| b.on(l)).collect();
                 let (l0, l1) = (span.iter().copied().min().unwrap_or(0), span.iter().copied().max().unwrap_or(nl - 1));
                 vias.push(([x, y], d, drill, l0, l1));
@@ -304,29 +380,20 @@ impl NetCopper {
             }
             barrels.push(Barrel { at: c, drill, pairs });
         }
-        // neighbours of each node
-        let mut ptr = vec![0usize; nodes.len() + 1];
-        for &(a, b, _) in &edges {
-            ptr[a as usize + 1] += 1;
-            ptr[b as usize + 1] += 1;
-        }
-        for i in 0..nodes.len() {
-            ptr[i + 1] += ptr[i];
-        }
-        let mut next = ptr.clone();
-        let mut nbr = vec![(0u32, 0.0); edges.len() * 2];
-        for &(a, b, g) in &edges {
-            for (p, q) in [(a, b), (b, a)] {
-                nbr[next[p as usize]] = (q, g);
-                next[p as usize] += 1;
-            }
-        }
+        let (ptr, nbr) = neighbours(nodes.len(), &edges);
         let thick = b.board.layers.iter().map(|l| l.1).collect();
         Ok(NetCopper { nx, ny, res, x0, y0, narrowest: wmin, tracks, barrels, cover, id, nodes, edges, ptr, nbr, sheet, thick })
     }
 
-    fn share(&self, l: usize, k: usize) -> f64 {
+    /// Copper share of a pixel of a layer.
+    pub fn share(&self, l: usize, k: usize) -> f64 {
         self.cover[l].bits[k].count_ones() as f64 / 4.0
+    }
+
+    /// Node of a pixel of a layer, if there is copper.
+    pub fn node(&self, l: usize, k: usize) -> Option<usize> {
+        let n = self.id[l * self.nx * self.ny + k];
+        (n != NONE).then_some(n as usize)
     }
 
     /// Node at a point of a layer, if there is copper.
@@ -373,14 +440,16 @@ impl NetCopper {
         seen
     }
 
-    /// Hold the `reference` pads at 0 V and let `enter` amps in at each of the other pads (negative: out).
-    pub fn solve(&self, b: &BoardNets, reference: &[usize], enter: &[(usize, f64)]) -> Result<Flow> {
+    /// The net with the `reference` pads held at 0 V and each of `pads` as one conductor.
+    pub fn wire(&self, b: &BoardNets, reference: &[usize], pads: &[usize]) -> Result<Wired> {
         let n = self.nodes.len();
         // group 0 is the reference
         let mut group = vec![NONE; n];
-        let mut members: Vec<Vec<u32>> = vec![vec![]; enter.len() + 1];
-        for (g, pad) in reference.iter().map(|p| (0, *p)).chain(enter.iter().enumerate().map(|(i, p)| (i + 1, p.0))) {
+        let mut members: Vec<Vec<u32>> = vec![vec![]; pads.len() + 1];
+        let mut first = vec![None; pads.len() + 1];
+        for (g, pad) in reference.iter().map(|p| (0, *p)).chain(pads.iter().enumerate().map(|(i, p)| (i + 1, *p))) {
             for k in self.pad_nodes(b, pad) {
+                first[g] = first[g].or(Some(k));
                 if group[k as usize] == NONE {
                     group[k as usize] = g as u32;
                     members[g].push(k);
@@ -407,58 +476,79 @@ impl NetCopper {
             }
             lead.push(i as u32);
         }
-        let m = lead.len();
-        let mut rhs = vec![0.0; m];
-        for (r, (_, amps)) in pad_row[1..].iter().zip(enter) {
-            if *r != NONE {
-                rhs[*r as usize] = *amps;
-            }
+        for (r, k) in pad_row.iter_mut().zip(&first).skip(1).filter(|p| *p.0 == NONE) {
+            *r = k.map_or(NONE, |k| row_of[k as usize]);
         }
-        let mut x = vec![0.0; m];
-        let mut iterations = 0;
-        if rhs.iter().any(|v| *v != 0.0) {
-            let mut ptr = vec![0usize];
-            let (mut adj, mut vals) = (Vec::with_capacity(5 * m), Vec::with_capacity(5 * m));
-            let mut row: Vec<(u32, f64)> = Vec::new();
-            for (r, i) in lead.iter().enumerate() {
-                let one = [*i];
-                let g = group[*i as usize];
-                let from: &[u32] = if g == NONE { &one } else { &members[g as usize] };
-                row.clear();
-                row.push((r as u32, 0.0));
-                for i in from {
-                    for &(j, g) in &self.nbr[self.ptr[*i as usize]..self.ptr[*i as usize + 1]] {
-                        let q = row_of[j as usize];
-                        if q == r as u32 {
-                            continue;
-                        }
-                        row[0].1 += g;
-                        if q != NONE {
-                            row.push((q, -g));
-                        }
+        let mut ptr = vec![0usize];
+        let (mut adj, mut vals) = (Vec::with_capacity(5 * lead.len()), Vec::with_capacity(5 * lead.len()));
+        let mut row: Vec<(u32, f64)> = Vec::new();
+        for (r, i) in lead.iter().enumerate() {
+            let one = [*i];
+            let g = group[*i as usize];
+            let from: &[u32] = if g == NONE { &one } else { &members[g as usize] };
+            row.clear();
+            row.push((r as u32, 0.0));
+            for i in from {
+                for &(j, g) in &self.nbr[self.ptr[*i as usize]..self.ptr[*i as usize + 1]] {
+                    let q = row_of[j as usize];
+                    if q == r as u32 {
+                        continue;
+                    }
+                    row[0].1 += g;
+                    if q != NONE {
+                        row.push((q, -g));
                     }
                 }
-                row.sort_unstable_by_key(|e| e.0);
-                let start = adj.len();
-                for &(c, v) in &row {
-                    if adj.len() > start && adj.last() == Some(&c) {
-                        *vals.last_mut().unwrap() += v;
-                    } else {
-                        adj.push(c);
-                        vals.push(v);
-                    }
-                }
-                ptr.push(adj.len());
             }
-            let a = NodeSparse { bs: 1, ptr, adj, vals, hang: None, condensed: false };
-            // layers are coupled only through via barrels: keep them apart in the aggregation (the layer
-            // coordinate is spread so 2×2×2 blocks never merge two layers)
-            let at: Vec<[u32; 3]> = lead.iter().map(|&i| self.nodes[i as usize]).map(|c| [c[0], c[1], c[2] << 16]).collect();
-            iterations = crate::multigrid::Multigrid::new(&a, &at)?.solve(&rhs, &mut x, 1e-9, 3000)?;
+            row.sort_unstable_by_key(|e| e.0);
+            let start = adj.len();
+            for &(c, v) in &row {
+                if adj.len() > start && adj.last() == Some(&c) {
+                    *vals.last_mut().unwrap() += v;
+                } else {
+                    adj.push(c);
+                    vals.push(v);
+                }
+            }
+            ptr.push(adj.len());
         }
-        let v = row_of.iter().map(|r| if *r == NONE { 0.0 } else { x[*r as usize] }).collect();
-        let pad_volts = pad_row[1..].iter().zip(&members[1..]).map(|(r, k)| if *r != NONE { Some(x[*r as usize]) } else { k.first().filter(|k| live[**k as usize]).map(|_| 0.0) }).collect();
-        Ok(Flow { v, live, pad_volts, at_pad: group.iter().map(|g| *g != NONE).collect(), unknowns: m, iterations })
+        // layers are coupled only through via barrels: keep them apart in the aggregation (the layer
+        // coordinate is spread so 2×2×2 blocks never merge two layers)
+        let at: Vec<[u32; 3]> = lead.iter().map(|&i| self.nodes[i as usize]).map(|c| [c[0], c[1], c[2] << 16]).collect();
+        let a = NodeSparse { bs: 1, ptr, adj, vals, hang: None, condensed: false };
+        Ok(Wired { group, first, live, row_of, lead, pad_row, a, at })
+    }
+
+    /// Hold the `reference` pads at 0 V and let `enter` amps in at each of the other pads (negative: out).
+    pub fn solve(&self, b: &BoardNets, reference: &[usize], enter: &[(usize, f64)]) -> Result<Flow> {
+        let pads: Vec<usize> = enter.iter().map(|p| p.0).collect();
+        let w = self.wire(b, reference, &pads)?;
+        let (v, iterations) = w.volts(&enter.iter().map(|p| p.1).collect::<Vec<_>>())?;
+        let pad_volts = (0..pads.len()).map(|i| w.at_pad(&v, i)).collect();
+        Ok(Flow { v, live: w.live, pad_volts, at_pad: w.group.iter().map(|g| *g != NONE).collect(), unknowns: w.lead.len(), iterations })
+    }
+
+    /// Give the copper other conductances: per square at each node, and of a barrel (its drill) between two layers [mm apart].
+    pub fn reweigh(&mut self, b: &BoardNets, sheet: &[f64], barrel: impl Fn(f64, f64) -> f64) {
+        let flat = self.barrels.iter().flat_map(|b| &b.pairs).map(|p| p.0).min().unwrap_or(self.edges.len());
+        for k in 0..flat {
+            let (p, q, _) = self.edges[k];
+            let f = |n: u32| {
+                let c = self.nodes[n as usize];
+                self.share(c[2] as usize, c[0] as usize + c[1] as usize * self.nx) * sheet[n as usize]
+            };
+            let (f, g) = (f(p), f(q));
+            self.edges[k].2 = 2.0 * f * g / (f + g);
+        }
+        for r in &self.barrels {
+            for &(s, e) in &r.pairs {
+                let (p, q, _) = self.edges[s];
+                let at = |n: u32| b.board.heights[self.nodes[n as usize][2] as usize];
+                let g = barrel(r.drill, (at(p) - at(q)).abs().max(1e-3)) / (e - s) as f64;
+                self.edges[s..e].iter_mut().for_each(|x| x.2 = g);
+            }
+        }
+        (self.ptr, self.nbr) = neighbours(self.nodes.len(), &self.edges);
     }
 
     /// Which of `pads` copper joins to the `reference` pads.

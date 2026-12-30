@@ -55,6 +55,8 @@ pub struct Session {
     pub power: Option<Arc<crate::kicad::power::Power>>,
     /// Last answer of `pcb_signals`, for its maps.
     pub signals: Option<Arc<crate::kicad::signals::Signals>>,
+    /// Last answer of `pcb_supply`, for its maps.
+    pub supply: Option<Arc<crate::kicad::supply::Supply>>,
 }
 
 impl Default for Session {
@@ -88,6 +90,7 @@ impl Default for Session {
             joint: None,
             power: None,
             signals: None,
+            supply: None,
             surrogate: None,
         }
     }
@@ -1194,6 +1197,9 @@ impl Core {
         if tool == "pcb_signals" {
             return self.run_job(tool, || self.board_signals(a));
         }
+        if tool == "pcb_supply" {
+            return self.run_job(tool, || self.board_supply(a));
+        }
         if tool == "print_warp" {
             return self.run_job(tool, || self.print_warp(a));
         }
@@ -1410,6 +1416,26 @@ impl Core {
                     text += " The board in the model is another one.";
                 }
                 Ok(Output { text, image_png: Some(r.draw(show, layer, w, h, true, s.display.dark).png()?) })
+            }
+            "pcb_supply_map" => {
+                let r = s.supply.clone().ok_or_else(|| anyhow!("run pcb_supply first"))?;
+                let w = opt_num(a, "width").unwrap_or(1000.0).clamp(200.0, 2400.0) as usize;
+                let h = opt_num(a, "height").unwrap_or(700.0).clamp(150.0, 2400.0) as usize;
+                let other = if s.pcb_path().is_some_and(|p| p != r.path) { " The board in the model is another one." } else { "" };
+                let net = opt_str(a, "net");
+                if let Some(part) = opt_str(a, "part") {
+                    let i = r.row(part, net).ok_or_else(|| anyhow!("no chip '{part}'{} in the last pcb_supply", net.map_or(String::new(), |n| format!(" on '{n}'"))))?;
+                    let q = &r.rows[i];
+                    let text = format!("Impedance that {} sees on {} over frequency (blue), and what it may have at most up to where the board counts (red).{other}", q.part, q.net);
+                    return Ok(Output { text, image_png: Some(r.curve(i, w, h, s.display.dark).png()?) });
+                }
+                let net = net.map(|n| r.rows.iter().map(|q| &q.net).find(|x| x.eq_ignore_ascii_case(n)).ok_or_else(|| anyhow!("no supply '{n}' with chips in the last pcb_supply"))).transpose()?;
+                let layer = match opt_str(a, "layer") {
+                    Some(l) => r.layers.iter().position(|x| x.eq_ignore_ascii_case(l)).ok_or_else(|| anyhow!("no layer '{l}'; the board has {}", r.layers.join(", ")))?,
+                    None => r.busiest_layer(),
+                };
+                let text = format!("{} of {}: supply copper (orange), chips coloured by the noise on their supply [% of it], grey: not judged; capacitors white. Numbered: weak spots of the pcb_supply answer.{other}", r.layers[layer], r.path);
+                Ok(Output { text, image_png: Some(r.draw(layer, net.map(|n| n.as_str()), w, h, true, s.display.dark).png()?) })
             }
             "import_kicad" => {
                 let raw = opt_str(a, "path").ok_or_else(|| anyhow!("missing 'path' (.kicad_pcb file)"))?;
@@ -3621,6 +3647,50 @@ impl Core {
         Ok(out)
     }
 
+    fn board_supply(&self, a: &Value) -> Result<Output> {
+        use crate::kicad::supply;
+        let mut args = a.as_object().cloned().unwrap_or_default();
+        args.remove("path");
+        let ws = self.workspace_dir();
+        let (path, ours, old, power) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = s.board_file(a, ws.as_deref())?;
+            let ours = s.pcb_path().as_deref() == Some(path.as_str());
+            (path, ours, s.model.supply.clone(), s.model.power.clone())
+        };
+        // what was given for this board before still holds; null takes it back
+        if let (true, Some(Value::Object(mut old))) = (ours, old) {
+            old.extend(args);
+            args = old;
+        }
+        args.retain(|_, v| !v.is_null());
+        let args = Value::Object(args);
+        let mut full = args.clone();
+        // a current that was typed for the power check is as good here
+        for r in power.iter().filter(|_| ours).flat_map(|p| p["rails"].as_array()).flatten() {
+            for l in r["loads"].as_array().into_iter().flatten().filter(|l| l["estimate"].is_null()) {
+                if let (Some(net), Some(part), Some(amps)) = (r["net"].as_str(), l["part"].as_str().filter(|p| supply::draws(p)), l["amps"].as_f64())
+                    && full["amps"][net][part].is_null()
+                {
+                    full["amps"][net][part] = json!(amps);
+                }
+            }
+        }
+        let ask: supply::Ask = serde_json::from_value(full).map_err(|e| anyhow!("pcb_supply: {e}"))?;
+        let cb = |f: f64, m: &str| self.say(f, m);
+        let r = supply::check(&path, &ask, fem::Progress::new(&self.cancel, &cb))?;
+        let out = Output::json(r.answer.clone());
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.pcb_path().as_deref() == Some(path.as_str()) && s.model.supply.as_ref().unwrap_or(&json!({})) != &args {
+            s.model.supply = Some(args);
+            s.revision += 1;
+            s.bump_model_rev();
+        }
+        s.supply = Some(Arc::new(r));
+        s.log("Supply noise check of the board done".to_string());
+        Ok(out)
+    }
+
     fn print_warp(&self, a: &Value) -> Result<Output> {
         let d = crate::warp::Options::default();
         let held = match opt_str(a, "bed").unwrap_or("held") {
@@ -4247,6 +4317,20 @@ pub fn tool_defs() -> Vec<Value> {
         }), &[]),
         t("pcb_signals_map", "Picture of the last pcb_signals: the tracks of one layer coloured by impedance or crosstalk, with the weak spots numbered.", json!({
             "show": {"type": "string", "enum": ["impedance", "crosstalk"], "description": "default impedance"}, "layer": {"type": "string", "description": "e.g. F.Cu (default: the one with most signal tracks)"},
+            "width": {"type": "number"}, "height": {"type": "number"}
+        }), &[]),
+        t("pcb_supply", "Supply noise check of a whole KiCad board, without any input: how steady the capacitors keep the voltage at every chip when its current jumps. For each chip and supply the impedance over frequency at its pins, from the capacitors (value, resistance, inductance, loss under voltage), the board's own copper over its ground, and what feeds the supply. Capacitor parasitics, each chip's current and the regulators are estimated and marked; correct them in 'caps', 'amps' and 'rails', from datasheets or by asking the user. Currents typed for pcb_power are used too. Gives weak spots with the capacitor that would mend them. See pcb_supply_map for pictures.", json!({
+            "path": {"type": "string", "description": ".kicad_pcb (default: the imported board)"},
+            "amps": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": {"type": "number"}}, "description": "known currents, {\"+3V3\": {\"U1\": 0.2}}; 0 leaves a chip out. Replaces the 'amps' given before"},
+            "caps": {"type": "object", "additionalProperties": {"type": "object", "properties": {"uf": {"type": "number", "description": "µF that are left under its voltage"}, "mohm": {"type": "number", "description": "series resistance"}, "nh": {"type": "number", "description": "series inductance of the part itself"}}}, "description": "what is known better about capacitors, by reference. Replaces the 'caps' given before"},
+            "rails": {"type": "object", "additionalProperties": {"type": "object", "properties": {"volts": {"type": "number"}, "feed_mohm": {"type": "number"}, "feed_nh": {"type": "number", "description": "resistance and inductance of the regulator, cable or filter that feeds the supply"}}}, "description": "by net name. Replaces the 'rails' given before"},
+            "ripple_percent": {"type": "number", "description": "noise that is still fine, of the supply (default 5)"},
+            "step_percent": {"type": "number", "description": "share of a chip's current that jumps at once (default 50)"},
+            "top_mhz": {"type": "number", "description": "up to where the board must hold the supply; above, the chips do it themselves (default 50)"},
+            "outer_gap_mm": {"type": "number", "description": "insulation under the outer copper layers, in place of the file's; null: the file's again"}
+        }), &[]),
+        t("pcb_supply_map", "Picture of the last pcb_supply: the board with the chips coloured by their supply noise and the weak spots numbered; or, with 'part', the impedance over frequency that this chip sees.", json!({
+            "part": {"type": "string", "description": "a chip, for its curve"}, "net": {"type": "string", "description": "one supply only"}, "layer": {"type": "string", "description": "e.g. F.Cu (default: the one with most supply copper)"},
             "width": {"type": "number"}, "height": {"type": "number"}
         }), &[]),
         t("board_bending", "How a circuit board bends from uneven copper when its temperature changes. A layered plate on the imported board's outline: every cell has the real copper coverage of each layer at its real height. Gives bow and twist in % (IPC-TM-650 2.4.22; 0.75 % is the usual limit for boards with surface-mount parts) and how far the board is out of flat. The board lies free; parts ride along.", json!({

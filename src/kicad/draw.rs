@@ -16,6 +16,9 @@ pub enum How {
     /// Nothing on the board tells it.
     Unknown,
 }
+/// How the reason of an estimate starts that rests on the number of pins alone.
+pub(super) const UNFAMILIAR: &str = "not a part SimCraft knows";
+
 impl How {
     pub fn name(self) -> &'static str {
         match self {
@@ -317,7 +320,7 @@ impl<'a> Parts<'a> {
         }
         let pins = self.pads[part].iter().map(|i| &self.b.pads[*i].number).collect::<BTreeSet<_>>().len();
         let ma = [(8, 5.0), (24, 20.0), (64, 50.0), (150, 150.0)].iter().find(|k| pins <= k.0).map_or(500.0, |k| k.1);
-        split(ma, How::Guess, &format!("not a part SimCraft knows: only from its {pins} pins"))
+        split(ma, How::Guess, &format!("{UNFAMILIAR}: only from its {pins} pins"))
     }
 }
 
