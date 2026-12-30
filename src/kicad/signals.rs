@@ -154,12 +154,160 @@ pub fn check(path: &str, ask: &Ask, prog: Progress) -> Result<Signals> {
     check_on(&BoardNets::load(path)?, ask, prog)
 }
 
+/// Inductance that no line with a way back in reach has [H/m].
+const NO_GROUND: f64 = 1e-5;
+
 /// A cut that stands for a length of track.
-struct Sample {
-    piece: usize,
-    from: f64,
-    to: f64,
-    cut: Cut,
+pub(super) struct Sample {
+    pub piece: usize,
+    pub from: f64,
+    pub to: f64,
+    pub cut: Cut,
+}
+
+/// Every signal track of a board, cut across, with the fields in the cuts.
+pub(super) struct Cuts {
+    pub stack: Stack,
+    pub wiring: Wiring,
+    pub samples: Vec<Sample>,
+    /// Samples of each net.
+    pub of_net: Vec<Vec<usize>>,
+    solved: HashMap<Key, Lines>,
+    /// Length of all signal tracks, and the distance between cuts [mm].
+    total: f64,
+    step: f64,
+}
+/// What a net is taken for: kind, swing and where that comes from, and which of impedance, edge and swing were given.
+pub(super) type Taken = (Kind, f64, String, [bool; 3]);
+
+impl Cuts {
+    /// Nothing cut yet.
+    pub fn lay(b: &BoardNets, outer_gap: Option<f64>) -> Result<Cuts> {
+        if outer_gap.is_some_and(|g| !(g.is_finite() && g > 0.0)) {
+            bail!("outer_gap_mm must be more than 0");
+        }
+        if outer_gap.is_some_and(|g| g * if b.board.layers.len() > 2 { 2.0 } else { 1.0 } >= b.board.thickness) {
+            bail!("outer_gap_mm does not fit into a board of {} mm", b.board.thickness);
+        }
+        // ground and supplies: a way back for every signal
+        let supply = supplies(b);
+        let wiring = Wiring::new(b, |n| is_ground(n) || supply(n));
+        Ok(Cuts { stack: Stack::read(b, outer_gap), of_net: vec![vec![]; wiring.names.len()], wiring, samples: vec![], solved: HashMap::new(), total: 0.0, step: STEP })
+    }
+    /// The number of a net that the user names.
+    pub fn net(&self, n: &str) -> Result<usize> {
+        let names = &self.wiring.names;
+        let i = names.iter().position(|x| x == n).or_else(|| names.iter().position(|x| x.eq_ignore_ascii_case(n))).ok_or_else(|| anyhow!("no net '{n}' with tracks on this board (see pcb_nets)"))?;
+        if self.wiring.quiet[i] {
+            bail!("'{n}' is a ground or supply, not a signal");
+        }
+        Ok(i)
+    }
+    /// Cut all signal tracks and solve the fields, once for each different cut.
+    pub fn solve(&mut self, prog: Progress) -> Result<()> {
+        let Cuts { stack, wiring, .. } = &*self;
+        let signal: Vec<usize> = (0..wiring.pieces.len()).filter(|&i| !wiring.quiet[wiring.pieces[i].net]).collect();
+        if signal.is_empty() {
+            bail!("this board has no signal tracks");
+        }
+        prog.report(0.05, "cutting through the tracks")?;
+        let total: f64 = signal.iter().map(|i| wiring.pieces[*i].length()).sum();
+        let step = STEP.max(total / MOST);
+        let mut samples: Vec<Sample> = Vec::new();
+        for part in signal.chunks(2048) {
+            prog.report(0.05 + 0.25 * samples.len() as f64 / (total / step + signal.len() as f64), "cutting through the tracks")?;
+            samples.extend(part.par_iter().flat_map_iter(|&i| {
+                let p: &Piece = &wiring.pieces[i];
+                let n = (p.length() / step).ceil().max(1.0) as usize;
+                (0..n).map(move |k| Sample { piece: i, from: k as f64 / n as f64, to: (k + 1) as f64 / n as f64, cut: wiring.cut(p, (k as f64 + 0.5) / n as f64, stack) })
+            }).collect::<Vec<_>>());
+        }
+        let mut keys: Vec<&Key> = samples.iter().filter(|s| s.cut.state == State::Line).map(|s| &s.cut.key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut solved: HashMap<Key, Lines> = HashMap::with_capacity(keys.len());
+        for part in keys.chunks(256) {
+            prog.report(0.3 + 0.6 * solved.len() as f64 / keys.len() as f64, &format!("fields in {} of {} cross-sections", solved.len(), keys.len()))?;
+            solved.extend(part.par_iter().map(|k| ((*k).clone(), k.section(stack).solve(FINE))).collect::<Vec<_>>());
+        }
+        // ground that is thinner than the grid is no way back
+        for s in &mut samples {
+            if s.cut.state == State::Line && !solved.get(&s.cut.key).is_some_and(|l| l.l[0][0] < NO_GROUND) {
+                s.cut.state = State::Alone;
+            }
+        }
+        let mut of_net: Vec<Vec<usize>> = vec![vec![]; wiring.names.len()];
+        for (i, s) in samples.iter().enumerate() {
+            of_net[wiring.pieces[s.piece].net].push(i);
+        }
+        (self.samples, self.of_net, self.solved, self.total, self.step) = (samples, of_net, solved, total, step);
+        Ok(())
+    }
+    pub fn field(&self, s: &Sample) -> Option<&Lines> {
+        if s.cut.state == State::Line { self.solved.get(&s.cut.key) } else { None }
+    }
+    /// Length that a sample stands for [mm].
+    pub fn long(&self, s: &Sample) -> f64 {
+        (s.to - s.from) * self.wiring.pieces[s.piece].length()
+    }
+    /// The other half of each net: named as such and side by side over a good part of the length.
+    pub fn partners(&self) -> Vec<Option<usize>> {
+        let (names, of_net) = (&self.wiring.names, &self.of_net);
+        let index: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        let mut partner: Vec<Option<usize>> = vec![None; names.len()];
+        for i in (0..names.len()).filter(|i| !of_net[*i].is_empty()) {
+            for q in kinds::partners(&names[i]).iter().filter_map(|n| index.get(n.as_str()).copied()) {
+                let own = || of_net[i].iter().map(|s| &self.samples[*s]);
+                let beside: f64 = own().filter(|s| s.cut.nets.contains(&q)).map(|s| self.long(s)).sum();
+                if partner[q].is_none() && beside > 0.3 * own().map(|s| self.long(s)).sum::<f64>() {
+                    (partner[i], partner[q]) = (Some(q), Some(i));
+                    break;
+                }
+            }
+        }
+        partner
+    }
+    /// The half that a pair is named after: the positive one. A net alone is its own.
+    pub fn first(&self, partner: &[Option<usize>], i: usize) -> usize {
+        match partner[i] {
+            Some(q) if !kinds::partners(&self.wiring.names[i]).contains(&self.wiring.names[q]) => q,
+            _ => i,
+        }
+    }
+    /// What each net is taken for, and the net class that asks for its impedance. `rise`: edge of ordinary logic [ns].
+    pub fn kinds(&self, b: &BoardNets, partner: &[Option<usize>], own: &HashMap<usize, Own>, rise: f64) -> Vec<Option<(Taken, Option<String>)>> {
+        let names = &self.wiring.names;
+        let swings = kinds::swings(b);
+        let classes = Classes::beside(&b.board.path);
+        (0..names.len())
+            .map(|i| {
+                if self.of_net[i].is_empty() {
+                    return None;
+                }
+                let mut class = None;
+                let mut k = if partner[i].is_some() { kinds::pair(&names[self.first(partner, i)]) } else { kinds::single(&names[i]) };
+                if k.rise == kinds::LOGIC {
+                    k.rise = rise;
+                }
+                if let Some((c, z)) = classes.target(&names[i], partner[i].is_some()) {
+                    (k.target, k.sure, class) = (Some(z), true, Some(c));
+                }
+                let known = own.get(&i).or_else(|| own.get(&partner[i]?));
+                let given = known.map_or([false; 3], |o| [o.target_ohm.is_some(), o.rise_ns.is_some(), o.volts.is_some()]);
+                let (volts, from) = match (known.and_then(|o| o.volts), k.volts, swings.get(&names[i])) {
+                    (Some(v), ..) => (v, "given".to_string()),
+                    (_, Some(v), _) => (v, format!("usual for {}", k.what)),
+                    (_, _, Some((v, chip))) => (*v, format!("supply of {chip}")),
+                    _ => (3.3, "taken as 3.3 V logic".to_string()),
+                };
+                if let Some(o) = known {
+                    k.target = o.target_ohm.or(k.target);
+                    k.rise = o.rise_ns.unwrap_or(k.rise);
+                }
+                Some(((k, volts, from, given), class))
+            })
+            .collect()
+    }
 }
 
 /// Coupling of one track to another over the board.
@@ -242,116 +390,32 @@ fn quantile(sorted: &[(f64, f64)], share: f64) -> f64 {
 
 fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Signals> {
     let board = &b.board;
-    for (v, what) in [(ask.rise_ns, "rise_ns"), (ask.max_noise_percent, "max_noise_percent"), (ask.tolerance_percent, "tolerance_percent")].into_iter().chain(ask.outer_gap_mm.map(|v| (v, "outer_gap_mm"))) {
+    for (v, what) in [(ask.rise_ns, "rise_ns"), (ask.max_noise_percent, "max_noise_percent"), (ask.tolerance_percent, "tolerance_percent")] {
         if !(v.is_finite() && v > 0.0) {
             bail!("{what} must be more than 0");
         }
     }
-    if ask.outer_gap_mm.is_some_and(|g| g * if board.layers.len() > 2 { 2.0 } else { 1.0 } >= board.thickness) {
-        bail!("outer_gap_mm does not fit into a board of {} mm", board.thickness);
-    }
-    let stack = Stack::read(b, ask.outer_gap_mm);
-    let mut warnings: Vec<String> = board.warnings.iter().cloned().chain(stack.notes.iter().cloned()).collect();
-    // ---- ground and supplies: a way back for every signal
-    let supply = supplies(b);
-    let wiring = Wiring::new(b, |n| is_ground(n) || supply(n));
-    let names = &wiring.names;
-    let mut own: HashMap<usize, &Own> = HashMap::new();
+    let mut all = Cuts::lay(b, ask.outer_gap_mm)?;
+    let mut warnings: Vec<String> = board.warnings.iter().cloned().chain(all.stack.notes.iter().cloned()).collect();
+    let mut own: HashMap<usize, Own> = HashMap::new();
     for (n, o) in &ask.nets {
-        let i = names.iter().position(|x| x == n).or_else(|| names.iter().position(|x| x.eq_ignore_ascii_case(n))).ok_or_else(|| anyhow!("no net '{n}' with tracks on this board (see pcb_nets)"))?;
-        if wiring.quiet[i] {
-            bail!("'{n}' is a ground or supply, not a signal");
-        }
+        let i = all.net(n)?;
         if [o.target_ohm, o.rise_ns, o.volts].into_iter().flatten().any(|v| !(v.is_finite() && v > 0.0)) {
             bail!("target_ohm, rise_ns and volts of '{n}' must be more than 0");
         }
-        own.insert(i, o);
+        own.insert(i, o.clone());
     }
-    let signal: Vec<usize> = (0..wiring.pieces.len()).filter(|&i| !wiring.quiet[wiring.pieces[i].net]).collect();
-    if signal.is_empty() {
-        bail!("this board has no signal tracks");
-    }
-
-    // ---- cuts
-    prog.report(0.05, "cutting through the tracks")?;
-    let total: f64 = signal.iter().map(|i| wiring.pieces[*i].length()).sum();
-    let step = STEP.max(total / MOST);
-    let mut samples: Vec<Sample> = Vec::new();
-    for part in signal.chunks(2048) {
-        prog.report(0.05 + 0.25 * samples.len() as f64 / (total / step + signal.len() as f64), "cutting through the tracks")?;
-        samples.extend(part.par_iter().flat_map_iter(|&i| {
-            let p: &Piece = &wiring.pieces[i];
-            let n = (p.length() / step).ceil().max(1.0) as usize;
-            let (wiring, stack) = (&wiring, &stack);
-            (0..n).map(move |k| Sample { piece: i, from: k as f64 / n as f64, to: (k + 1) as f64 / n as f64, cut: wiring.cut(p, (k as f64 + 0.5) / n as f64, stack) })
-        }).collect::<Vec<_>>());
-    }
-
-    // ---- fields, once for each different cut
-    let mut keys: Vec<&Key> = samples.iter().filter(|s| s.cut.state == State::Line).map(|s| &s.cut.key).collect();
-    let cuts = keys.len();
-    keys.sort_unstable();
-    keys.dedup();
-    let mut solved: HashMap<&Key, Lines> = HashMap::with_capacity(keys.len());
-    for part in keys.chunks(256) {
-        prog.report(0.3 + 0.6 * solved.len() as f64 / keys.len() as f64, &format!("fields in {} of {} cross-sections", solved.len(), keys.len()))?;
-        solved.extend(part.par_iter().map(|k| (*k, k.section(&stack).solve(FINE))).collect::<Vec<_>>());
-    }
+    all.solve(prog)?;
     prog.report(0.9, "impedance and crosstalk")?;
-    let field = |s: &Sample| if s.cut.state == State::Line { solved.get(&s.cut.key) } else { None };
-    let long = |s: &Sample| (s.to - s.from) * wiring.pieces[s.piece].length();
+    let Cuts { stack, wiring, samples, of_net, solved, total, step } = &all;
+    let (total, step, names, nn) = (*total, *step, &wiring.names, wiring.names.len());
+    let cuts = samples.iter().filter(|s| s.cut.state == State::Line).count();
+    let field = |s: &Sample| all.field(s);
+    let long = |s: &Sample| all.long(s);
     let ps = |s: &Sample, l: &Lines| l.delay(0) * long(s) * 1e-3 * 1e12;
-
-    // ---- pairs: named as such and side by side over a good part of their length
-    let nn = names.len();
-    let mut of_net: Vec<Vec<usize>> = vec![vec![]; nn];
-    for (i, s) in samples.iter().enumerate() {
-        of_net[wiring.pieces[s.piece].net].push(i);
-    }
-    let index: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-    let mut partner: Vec<Option<usize>> = vec![None; nn];
-    for i in (0..nn).filter(|i| !of_net[*i].is_empty()) {
-        for q in kinds::partners(&names[i]).iter().filter_map(|n| index.get(n.as_str()).copied()) {
-            let beside: f64 = of_net[i].iter().map(|s| &samples[*s]).filter(|s| s.cut.nets.contains(&q)).map(long).sum();
-            if partner[q].is_none() && beside > 0.3 * of_net[i].iter().map(|s| long(&samples[*s])).sum::<f64>() {
-                (partner[i], partner[q]) = (Some(q), Some(i));
-                break;
-            }
-        }
-    }
-    // the half that a row is named after: the positive one
-    let first = |i: usize| match partner[i] {
-        Some(q) if !kinds::partners(&names[i]).contains(&names[q]) => q,
-        _ => i,
-    };
-
-    // ---- what each net is
-    let swings = kinds::swings(b);
-    let classes = Classes::beside(&board.path);
-    let mut class: Vec<Option<String>> = vec![None; nn];
-    let mut kind: Vec<Option<(Kind, f64, String, [bool; 3])>> = vec![None; nn];
-    for i in (0..nn).filter(|i| !of_net[*i].is_empty()) {
-        let mut k = if partner[i].is_some() { kinds::pair(&names[first(i)]) } else { kinds::single(&names[i]) };
-        if k.rise == kinds::LOGIC {
-            k.rise = ask.rise_ns;
-        }
-        if let Some((c, z)) = classes.target(&names[i], partner[i].is_some()) {
-            (k.target, k.sure, class[i]) = (Some(z), true, Some(c));
-        }
-        let known = own.get(&i).or_else(|| own.get(&partner[i]?));
-        let given = known.map_or([false; 3], |o| [o.target_ohm.is_some(), o.rise_ns.is_some(), o.volts.is_some()]);
-        let (volts, from) = match (known.and_then(|o| o.volts), k.volts, swings.get(&names[i])) {
-            (Some(v), ..) => (v, "given".to_string()),
-            (_, Some(v), _) => (v, format!("usual for {}", k.what)),
-            (_, _, Some((v, chip))) => (*v, format!("supply of {chip}")),
-            _ => (3.3, "taken as 3.3 V logic".to_string()),
-        };
-        if let Some(o) = known {
-            k.target = o.target_ohm.or(k.target);
-            k.rise = o.rise_ns.unwrap_or(k.rise);
-        }
-        kind[i] = Some((k, volts, from, given));
-    }
+    let partner = all.partners();
+    let first = |i: usize| all.first(&partner, i);
+    let (kind, class): (Vec<Option<Taken>>, Vec<Option<String>>) = all.kinds(b, &partner, &own, ask.rise_ns).into_iter().map(|k| k.map_or((None, None), |k| (Some(k.0), k.1))).unzip();
 
     // ---- coupling, net by net
     let mut runs: HashMap<(usize, usize), Run> = HashMap::new();
@@ -534,7 +598,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Signals> {
     let spots: Vec<Spot> = spots
         .into_par_iter()
         .map(|(_, mut s, remedy)| {
-            if let Some(t) = remedy.and_then(|r| r.text(&stack)) {
+            if let Some(t) = remedy.and_then(|r| r.text(stack)) {
                 s.text.push_str("; ");
                 s.text.push_str(&t);
             }
@@ -545,7 +609,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Signals> {
     // ---- the map's pieces: neighbours with nearly the same value are one
     let mut stretches: Vec<Stretch> = Vec::new();
     let mut last = usize::MAX;
-    for s in &samples {
+    for s in samples {
         let p = &wiring.pieces[s.piece];
         let l = field(s);
         let z = l.map_or(f64::NAN, |l| l.z0(0));
@@ -612,7 +676,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Signals> {
         "nets_left_out": rows.len().saturating_sub(LISTED.max(own.len())),
         "weak_spots": spots.iter().enumerate().map(|(i, s)| json!({"nr": i + 1, "at_mm": two(s.at), "layer": s.layer.map(|l| &board.layers[l].0), "what": s.text, "severity": if s.hot { "fix" } else { "look" }})).collect::<Vec<_>>(),
         "stack_up": {"from_file": stack.from_file && ask.outer_gap_mm.is_none(), "insulation": stack.gaps.iter().enumerate().map(|(i, g)| json!({"below": board.layers[i].0, "mm": float(g.0), "permittivity": float(g.1)})).collect::<Vec<_>>()},
-        "cross_sections": {"cuts": cuts, "solved": keys.len()},
+        "cross_sections": {"cuts": cuts, "solved": solved.len()},
         "quantities": [
             {"name": "Nets off their target impedance", "value": off, "unit": ""},
             {"name": "Nets with a target impedance", "value": judged, "unit": ""},
@@ -651,7 +715,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Signals> {
         metal,
         scales: [ends, (0.0, round_up(loudest.clamp(1.0, 2.0 * ask.max_noise_percent)))],
         rows,
-        names: wiring.names,
+        names: names.clone(),
     })
 }
 
@@ -833,7 +897,7 @@ impl Signals {
 }
 
 /// A line with round ends and soft edges.
-fn stroke(p: &mut Picture, a: P2, b: P2, r: f64, c: [u8; 3]) {
+pub(super) fn stroke(p: &mut Picture, a: P2, b: P2, r: f64, c: [u8; 3]) {
     let range = |lo: f64, hi: f64, n: usize| (lo.floor().max(0.0) as usize)..((hi.ceil().max(0.0) as usize + 1).min(n));
     let d = [b[0] - a[0], b[1] - a[1]];
     let l2 = (d[0] * d[0] + d[1] * d[1]).max(1e-18);

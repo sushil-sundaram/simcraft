@@ -108,6 +108,8 @@ press **B** (fill all zones) and save first.
    net in the list to correct what SimCraft took for it, and enter your board maker's insulation thickness.
 10. **SOLVE ▸ PCB ▸ Supply noise** shows how steady each chip's supply stays when its current jumps. Pick a chip to see its
     curve and its capacitors: blue ones reach it quickly, red ones are too far away to help.
+11. **SOLVE ▸ PCB ▸ EMI** estimates how much radio noise the board makes. First correct the list of cables, then
+    click the numbered weak spots to see which signal is loud and why.
 
 **Try next:** widen a hot track in KiCad, save, re-import and compare. For the board's real
 temperature with that copper loss, add it as heat generation and solve the thermal model again.

@@ -967,6 +967,9 @@ pub struct Model {
     /// What the user knows about the supplies of the imported board, as `pcb_supply` takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supply: Option<serde_json::Value>,
+    /// What the user knows about switching signals and cables of the imported board, as `pcb_emissions` takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissions: Option<serde_json::Value>,
 }
 
 impl Default for Model {
@@ -985,6 +988,7 @@ impl Default for Model {
             power: None,
             signals: None,
             supply: None,
+            emissions: None,
         }
     }
 }

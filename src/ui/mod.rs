@@ -11,6 +11,7 @@ mod real_tests;
 mod browser;
 mod charts;
 mod dialogs;
+mod emissions;
 mod gl_viewport;
 mod header;
 mod motor;
@@ -686,6 +687,7 @@ pub struct SimApp {
     pub(super) power: power::PowerUi,
     pub(super) signals: signals::SignalsUi,
     pub(super) supply: supply::SupplyUi,
+    pub(super) emissions: emissions::EmissionsUi,
     pub(super) motor: motor::MotorUi,
     pub(super) probe_mode: bool,
     pub(super) probes: Vec<(u32, u64)>,
@@ -777,6 +779,7 @@ impl SimApp {
             power: Default::default(),
             signals: Default::default(),
             supply: Default::default(),
+            emissions: Default::default(),
             pcb: PcbUi { current: 1.0, temp: 20.0, ..Default::default() },
             motor: motor::MotorUi::default(),
             probe_mode: false,
@@ -1375,6 +1378,10 @@ impl eframe::App for SimApp {
             if let Some(d) = q.get("pcb_supply") {
                 self.open_board(power::BoardView::Supply);
                 self.supply_request(d);
+            }
+            if let Some(d) = q.get("pcb_emissions") {
+                self.open_board(power::BoardView::Emissions);
+                self.emissions_request(d);
             }
             if let Some(d) = q.get("pcb_dc") {
                 let path = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pcb_path();

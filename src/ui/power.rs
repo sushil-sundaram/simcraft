@@ -38,6 +38,7 @@ pub enum BoardView {
     Power,
     Signals,
     Supply,
+    Emissions,
     /// Direct current in one net between two pads.
     OneNet,
 }
