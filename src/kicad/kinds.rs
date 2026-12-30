@@ -79,6 +79,10 @@ pub fn pair(a: &str) -> Kind {
     if w.iter().any(|x| x == "DP") && w.iter().any(|x| ["TX", "AUX", "LANE", "ML"].contains(&x.as_str())) {
         return kind("DisplayPort", Some(100.0), 0.05, Some(0.4));
     }
+    // of USB's pairs, those with a direction are the fast ones: USBC_TX1_P, USBSS_RX_N, USB3_TXP
+    if w.iter().any(|x| x.starts_with("USB")) && w.iter().any(|x| ["TX", "RX", "TXP", "TXN", "RXP", "RXN", "TXDP", "RXDP", "USBSS"].contains(&x.as_str())) {
+        return standard("USB 3", 90.0, 0.05, 0.5);
+    }
     PAIRS
         .iter()
         .find(|k| k.0.iter().any(|n| w.iter().any(|w| w == n)) || k.1.what == "USB 2" && (last.contains("USB") || last.ends_with("D+") || last.ends_with("D-") || last.ends_with("DP") || last.ends_with("DM")))

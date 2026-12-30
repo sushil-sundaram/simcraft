@@ -15,6 +15,8 @@ const ALONG: f64 = 0.94;
 /// Permittivity of laminate and solder mask when the file does not give them, as KiCad has them.
 const FR4: f64 = 4.5;
 const MASK: (f64, f64) = (0.01, 3.3);
+/// Loss tangent of ordinary laminate, as KiCad has it.
+const TAN: f64 = 0.02;
 /// Insulation under the outer layers of a board with four layers or more when the file has no stack-up [mm].
 const PREPREG: f64 = 0.2;
 const TILE: f64 = 1.0;
@@ -26,6 +28,9 @@ pub struct Stack {
     pub gaps: Vec<(f64, f64)>,
     pub copper: Vec<f64>,
     pub mask: (f64, f64),
+    /// Loss tangent of each sheet of insulation, and whether the file has it.
+    pub tan: Vec<f64>,
+    pub tan_known: bool,
     pub from_file: bool,
     pub notes: Vec<String>,
 }
@@ -37,6 +42,8 @@ impl Stack {
         let nl = copper.len();
         let mut gaps = vec![(0.0, 0.0); nl.saturating_sub(1)]; // thickness, thickness over permittivity
         let mut mask = MASK;
+        let mut lost = vec![0.0; nl.saturating_sub(1)]; // loss tangent times thickness
+        let mut tan_known = nl > 1;
         let mut above = None;
         for l in b.root.get("setup").and_then(|s| s.get("stackup")).iter().flat_map(|s| s.all("layer")) {
             let name = l.atom(1).unwrap_or("");
@@ -47,15 +54,19 @@ impl Stack {
             } else if name == "F.Mask" {
                 mask = (t.first().copied().unwrap_or(MASK.0), e.first().copied().unwrap_or(MASK.1));
             } else if let Some(g) = above.and_then(|i| gaps.get_mut(i)) {
+                let tan = all("loss_tangent");
+                tan_known &= !tan.is_empty();
                 // pressed sheets lie in series
                 for (k, t) in t.iter().enumerate() {
                     g.0 += t;
                     g.1 += t / e.get(k).or(e.last()).copied().unwrap_or(FR4).max(1.0);
+                    lost[above.unwrap_or(0)] += t * tan.get(k).or(tan.last()).copied().unwrap_or(TAN).min(0.5);
                 }
             }
         }
         let room = (b.board.thickness - copper.iter().sum::<f64>()).max(0.1);
         let from_file = !gaps.is_empty() && gaps.iter().all(|g| g.0 > 0.0);
+        let tan = gaps.iter().zip(&lost).map(|(g, l)| if g.0 > 0.0 { l / g.0 } else { TAN }).collect();
         let mut notes = Vec::new();
         let mut gaps: Vec<(f64, f64)> = if from_file {
             gaps.into_iter().map(|(t, s)| (t, t / s)).collect()
@@ -79,7 +90,7 @@ impl Stack {
                 g.0 = (g.0 * left / inner).max(0.05);
             }
         }
-        Stack { gaps, copper, mask, from_file, notes }
+        Stack { gaps, copper, mask, tan, tan_known: tan_known && from_file, from_file, notes }
     }
 
     /// Insulation and copper between the faces of two layers [mm].
@@ -174,7 +185,7 @@ pub struct Wiring {
 }
 
 /// Copper on the cut: from, to, net.
-type Span = (f64, f64, usize);
+pub type Span = (f64, f64, usize);
 
 impl Wiring {
     pub fn new(b: &BoardNets, quiet: impl Fn(&str) -> bool) -> Wiring {
@@ -241,7 +252,7 @@ impl Wiring {
     }
 
     /// Copper of a layer along the cut through `p`, across the direction `t`, out to `half` on both sides.
-    fn spans(&self, layer: usize, p: P2, t: P2, half: f64) -> Vec<Span> {
+    pub fn spans(&self, layer: usize, p: P2, t: P2, half: f64) -> Vec<Span> {
         let n = [-t[1], t[0]];
         let end = |s: f64| [p[0] + s * n[0], p[1] + s * n[1]];
         let (mut found, mut cut) = (Vec::<u32>::new(), Vec::<(u32, u32)>::new());

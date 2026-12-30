@@ -59,6 +59,8 @@ pub struct Session {
     pub supply: Option<Arc<crate::kicad::supply::Supply>>,
     /// Last answer of `pcb_emissions`, for its maps.
     pub emissions: Option<Arc<crate::kicad::emissions::Emissions>>,
+    /// Last answer of `pcb_eyes`, for its maps.
+    pub eyes: Option<Arc<crate::kicad::eyes::Eyes>>,
 }
 
 impl Default for Session {
@@ -94,6 +96,7 @@ impl Default for Session {
             signals: None,
             supply: None,
             emissions: None,
+            eyes: None,
             surrogate: None,
         }
     }
@@ -1206,6 +1209,9 @@ impl Core {
         if tool == "pcb_emissions" {
             return self.run_job(tool, || self.board_emissions(a));
         }
+        if tool == "pcb_eyes" {
+            return self.run_job(tool, || self.board_eyes(a));
+        }
         if tool == "print_warp" {
             return self.run_job(tool, || self.print_warp(a));
         }
@@ -1459,6 +1465,24 @@ impl Core {
                     None => r.busiest_layer(),
                 };
                 let text = format!("{} of {}: tracks coloured by how far their signal is over the limit [dB, less than 0: below it], grey: does not switch; connectors with a cable outlined. Numbered: weak spots of the pcb_emissions answer.{other}", r.layers[layer], r.path);
+                Ok(Output { text, image_png: Some(r.draw(layer, w, h, true, s.display.dark).png()?) })
+            }
+            "pcb_eyes_map" => {
+                let r = s.eyes.clone().ok_or_else(|| anyhow!("run pcb_eyes first"))?;
+                let w = opt_num(a, "width").unwrap_or(1000.0).clamp(200.0, 2400.0) as usize;
+                let h = opt_num(a, "height").unwrap_or(700.0).clamp(150.0, 2400.0) as usize;
+                let other = if s.pcb_path().is_some_and(|p| p != r.path) { " The board in the model is another one." } else { "" };
+                if let Some(n) = opt_str(a, "net") {
+                    let i = r.row(n).ok_or_else(|| anyhow!("no fast signal '{n}' in the last pcb_eyes"))?;
+                    let q = &r.rows[i];
+                    let text = format!("Eye of {} at {}, voltage [mV] over two bits: all bits of a pattern of 127 (blue), the edge of the worst pattern with noise and jitter (orange), what the receiver needs free (red: {:.0} mV, {:.0} % of a bit).{other}", q.name, q.to, q.need.0, 100.0 * q.need.1);
+                    return Ok(Output { text, image_png: Some(r.diagram(i, w, h, s.display.dark).png()?) });
+                }
+                let layer = match opt_str(a, "layer") {
+                    Some(l) => r.layers.iter().position(|x| x.eq_ignore_ascii_case(l)).ok_or_else(|| anyhow!("no layer '{l}'; the board has {}", r.layers.join(", ")))?,
+                    None => r.busiest_layer(),
+                };
+                let text = format!("{} of {}: tracks coloured by how open their eye is [% of what the receiver needs, less than 100: too small], grey: not looked at. Numbered: weak spots of the pcb_eyes answer.{other}", r.layers[layer], r.path);
                 Ok(Output { text, image_png: Some(r.draw(layer, w, h, true, s.display.dark).png()?) })
             }
             "import_kicad" => {
@@ -3764,6 +3788,55 @@ impl Core {
         Ok(out)
     }
 
+    fn board_eyes(&self, a: &Value) -> Result<Output> {
+        use crate::kicad::eyes;
+        let mut args = a.as_object().cloned().unwrap_or_default();
+        args.remove("path");
+        let ws = self.workspace_dir();
+        let (path, ours, old, signals) = {
+            let s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = s.board_file(a, ws.as_deref())?;
+            let ours = s.pcb_path().as_deref() == Some(path.as_str());
+            (path, ours, s.model.eyes.clone(), s.model.signals.clone())
+        };
+        // what was given for this board before still holds; null takes it back
+        if let (true, Some(Value::Object(mut old))) = (ours, old) {
+            old.extend(args);
+            args = old;
+        }
+        args.retain(|_, v| !v.is_null());
+        let args = Value::Object(args);
+        let mut full = args.clone();
+        // edges, swings and the insulation that were typed for the signal check are as good here
+        for q in signals.iter().filter(|_| ours) {
+            for k in ["rise_ns", "outer_gap_mm"] {
+                if full[k].is_null() && !q[k].is_null() {
+                    full[k] = q[k].clone();
+                }
+            }
+            for (net, v) in q["nets"].as_object().into_iter().flatten() {
+                for k in ["rise_ns", "volts"] {
+                    if !v[k].is_null() && full["nets"][net][k].is_null() {
+                        full["nets"][net][k] = v[k].clone();
+                    }
+                }
+            }
+        }
+        let ask: eyes::Ask = serde_json::from_value(full).map_err(|e| anyhow!("pcb_eyes: {e}"))?;
+        let cb = |f: f64, m: &str| self.say(f, m);
+        let r = eyes::check(&path, &ask, fem::Progress::new(&self.cancel, &cb))?;
+        let out = Output::json(r.answer.clone());
+        let mut s = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.pcb_path().as_deref() == Some(path.as_str()) && s.model.eyes.as_ref().unwrap_or(&json!({})) != &args {
+            s.model.eyes = Some(args);
+            s.revision += 1;
+            s.bump_model_rev();
+        }
+        s.eyes = Some(Arc::new(r));
+        s.log("Eye diagrams of the board done".to_string());
+        Ok(out)
+    }
+
     fn print_warp(&self, a: &Value) -> Result<Output> {
         let d = crate::warp::Options::default();
         let held = match opt_str(a, "bed").unwrap_or("held") {
@@ -4416,6 +4489,17 @@ pub fn tool_defs() -> Vec<Value> {
         }), &[]),
         t("pcb_emissions_map", "Picture of the last pcb_emissions: a layer with the tracks coloured by how near their signals are to the limit, connectors with a cable outlined and the weak spots numbered; or, with 'net' or show 'spectrum', the field over frequency with the limit.", json!({
             "show": {"type": "string", "enum": ["board", "spectrum"], "description": "default board"}, "net": {"type": "string", "description": "a signal, for its spectrum"}, "layer": {"type": "string", "description": "e.g. F.Cu (default: the one with most signal tracks)"},
+            "width": {"type": "number"}, "height": {"type": "number"}
+        }), &[]),
+        t("pcb_eyes", "Eye diagrams of the fast signals of a whole KiCad board (USB, HDMI, PCI Express, MIPI, memory, fast logic), without any input: does each one arrive open at the far end of its tracks? Every fast net or pair is followed from the chip that drives it to the chip or connector at its other end, through capacitors, small resistors and chokes in series, with track impedance and losses, vias with their open ends, pads, protection parts, branches, unequal lengths, crosstalk and jitter. For each: height and width of the eye of the worst pattern, what the receiver needs, and what closes the eye most. Rates, edges, swings, drivers, receivers and needs are estimated and marked; correct them in 'nets', from datasheets or by asking the user. Edges and swings typed for pcb_signals are used too. No cables, chip packages or equalisers. See pcb_eyes_map for pictures.", json!({
+            "path": {"type": "string", "description": ".kicad_pcb (default: the imported board)"},
+            "nets": {"type": "object", "additionalProperties": {"type": "object", "properties": {"mbps": {"type": "number", "description": "bits per second in Mbit/s (a clock: twice its MHz); 0: leave it out. Also makes a slower net be looked at"}, "rise_ns": {"type": "number", "description": "edge, 10 to 90 %"}, "volts": {"type": "number", "description": "swing of one track"}, "driver_ohm": {"type": "number", "description": "source resistance of each track"}, "receiver_ohm": {"type": "number", "description": "termination of each track (half of that between a pair); 0: none"}, "receiver_pf": {"type": "number"}, "need_mv": {"type": "number", "description": "eye height that the receiver needs, top to bottom"}, "need_ui": {"type": "number", "description": "eye width that it needs, as a share of the bit"}, "jitter_ui": {"type": "number", "description": "of the driver, peak to peak, as a share of the bit (default 0.1)"}, "from": {"type": "string", "description": "part that drives"}, "to": {"type": "string", "description": "part that receives"}}}, "description": "what is known better, by net; one half of a pair stands for both. Replaces the 'nets' given before"},
+            "rise_ns": {"type": "number", "description": "edge of ordinary logic (default 1)"},
+            "loss_tangent": {"type": "number", "description": "of the insulation, in place of the file's; null: the file's again"},
+            "outer_gap_mm": {"type": "number", "description": "insulation under the outer copper layers, in place of the file's; null: the file's again"}
+        }), &[]),
+        t("pcb_eyes_map", "Picture of the last pcb_eyes: with 'net' the eye diagram of one signal, else one layer with its tracks coloured by how open their eyes are.", json!({
+            "net": {"type": "string", "description": "a signal, for its eye"}, "layer": {"type": "string", "description": "e.g. F.Cu (default: the one with most fast tracks)"},
             "width": {"type": "number"}, "height": {"type": "number"}
         }), &[]),
         t("board_bending", "How a circuit board bends from uneven copper when its temperature changes. A layered plate on the imported board's outline: every cell has the real copper coverage of each layer at its real height. Gives bow and twist in % (IPC-TM-650 2.4.22; 0.75 % is the usual limit for boards with surface-mount parts) and how far the board is out of flat. The board lies free; parts ride along.", json!({

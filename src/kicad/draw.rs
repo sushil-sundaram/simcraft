@@ -153,7 +153,9 @@ fn begins(text: &str, name: &str) -> bool {
 
 /// Ohms of "330", "4k7", "10k 1%", "0R1", "2.2M".
 pub(super) fn ohms(value: &str) -> Option<f64> {
-    let t = value.trim_start_matches("R_").split([' ', '/', ',', '_']).next()?.trim_end_matches(['Ω', 'Ω']);
+    // the size of the part may come first: "R0402_240R_1%"
+    let sized = |t: &&str| t.strip_prefix('R').is_some_and(|n| ["0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512"].contains(&n));
+    let t = value.trim_start_matches("R_").split([' ', '/', ',', '_']).find(|t| !sized(t))?.trim_end_matches(['Ω', 'Ω']);
     let t = t.strip_suffix("ohm").or(t.strip_suffix("Ohm")).unwrap_or(t);
     let Some(i) = t.find(|c: char| c.is_alphabetic()) else { return t.parse().ok() };
     let unit = match &t[i..i + t[i..].chars().next()?.len_utf8()] {

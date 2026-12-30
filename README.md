@@ -50,6 +50,10 @@ parts that lose too much) marked. Direct current only.
 neighbours, from cross-sections of the board's own copper and stack-up, without placing ports. What each net is and
 which impedance it wants comes from its net class or its name (type over what you know); weak spots come with the
 width or distance that would mend them.
+`pcb_eyes` / **SOLVE ▸ PCB ▸ Eyes** draws the eye diagram of every fast signal (USB, HDMI, PCI Express, MIPI, memory): it is
+followed from the chip through tracks, vias, parts and branches to the far end, with losses, crosstalk and jitter, and
+compared with what the receiver needs. Speeds, drivers and receivers are estimated and can be typed over; for each eye
+the answer says what closes it most.
 `pcb_supply` / **SOLVE ▸ PCB ▸ Supply noise** tells how steady the capacitors keep the voltage at every chip when its
 current jumps: the impedance over frequency at its pins, from the capacitors as they really are (less capacitance under
 voltage, resistance, inductance), the way to them through the board's copper, and what feeds the supply. All of that is
@@ -185,6 +189,9 @@ density, permanent magnet, velocity inlet, pressure outlet.
 | KiCad power check: 1 A and 0.5 A on a shared trunk, drop to the first part on the way there | 33.50 mV | 33.54 mV (Σ I·ρL/wt) |
 | KiCad signal check: track 0.2 mm wide between planes 0.6 mm apart, εr 4.3 | 58.8 Ω | 59.5 Ω (Cohn, exact for flat strips) |
 | KiCad signal check: crosstalk of two such tracks 0.2 mm apart, 100 mm long | 7.3 % | 7.0 % (even and odd mode) |
+| KiCad eye diagrams: a bit through chip, line, open via end, pad, resistor, line and receiver, at its peak | 0.4216 V | 0.4216 V (ngspice) |
+| KiCad eye diagrams: what a loss tangent of 0.02 takes over 100 mm between planes at 2.5 GHz | 0.970 dB | 0.944 dB (exact) |
+| KiCad eye diagrams: impedance of a pair of vias through many planes, odd mode | 31.2 Ω | 32.8 Ω (Simonovich, published model that fits a field solver) |
 | KiCad supply noise check: loop along 79 mm of a supply 20 mm wide, 0.2 mm over ground | 0.936 nH | 0.950 nH (Hammerstad) |
 | KiCad supply noise check: peak of 100 µF against 100 nF on that supply | 0.67 Ω at 10.0 MHz | 0.70 Ω at 10.2 MHz (circuit by hand) |
 | KiCad emissions check: track 60 mm long, 1.5 mm over a board of 100 × 40 mm with a cable of 0.3 m, at the cable's resonances | 71.6 / 79.9 dBµV/m | 68.5 / 80.3 dBµV/m (broadband field solver, 335 / 715 MHz) |
@@ -253,7 +260,7 @@ Tools: `get_model`, `new_model`, `add_box`, `add_cylinder`, `add_sphere`, `impor
 `get_help`, `edit_body`, `edit_load`, `transform_body`, `undo`, `redo`, `cancel`, `import_kicad`, `add_port`, `clear_loads`, `set_mesh`, `solve`, `fatigue_life`, `make_report`, `get_results`, `probe`, `set_display` (incl. cut plane, dark mode),
 `render_image` (PNG), `screenshot_gui` (PNG of the window), `export_vtk`, `save_project`, `open_project`,
 `get_selection`, `get_status`, `launch_gui`, `plan_simulation`, `get_plan`, `set_plan_step`,
-`list_local_models`, `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`, `fit_surrogate`, `predict_surrogate`, `pcb_nets`, `pcb_dc`, `pcb_rails`, `pcb_power`, `pcb_power_map`, `pcb_signals`, `pcb_signals_map`, `pcb_supply`, `pcb_supply_map`, `pcb_emissions`, `pcb_emissions_map`,
+`list_local_models`, `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`, `fit_surrogate`, `predict_surrogate`, `pcb_nets`, `pcb_dc`, `pcb_rails`, `pcb_power`, `pcb_power_map`, `pcb_signals`, `pcb_signals_map`, `pcb_eyes`, `pcb_eyes_map`, `pcb_supply`, `pcb_supply_map`, `pcb_emissions`, `pcb_emissions_map`,
 `topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`.
 
 Example prompt: *"In SimCraft, make a 150×30×8 mm aluminium bracket with two 6 mm holes, fix the left
