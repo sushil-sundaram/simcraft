@@ -2,6 +2,7 @@
 
 use super::SimApp;
 use super::theme::{Pal, primary};
+use crate::kicad::checkup::Check;
 use crate::kicad::power::{HOT, Power, Show};
 use crate::render::{band_color, fmt_val};
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, vec2};
@@ -34,7 +35,9 @@ struct RailUi {
 /// What the drawer shows of the imported board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BoardView {
+    /// All checks at once.
     #[default]
+    All,
     Power,
     Signals,
     Eyes,
@@ -111,7 +114,7 @@ pub struct PowerUi {
 }
 impl Default for PowerUi {
     fn default() -> Self {
-        PowerUi { view: BoardView::Power, path: String::new(), rails: vec![], rail: 0, ground: None, ambient: 25.0, film: 10.0, limit: 5.0, finding: None, job: None, error: None, show: Show::Drop, layer: 0, seen: 0, at: MapView::default(), tex: None, key: String::new() }
+        PowerUi { view: BoardView::All, path: String::new(), rails: vec![], rail: 0, ground: None, ambient: 25.0, film: 10.0, limit: 5.0, finding: None, job: None, error: None, show: Show::Drop, layer: 0, seen: 0, at: MapView::default(), tex: None, key: String::new() }
     }
 }
 
@@ -167,6 +170,11 @@ impl PowerUi {
             }
         }
         self.rail = self.rails.iter().position(|r| r.loads.iter().any(|l| l.amps > 0.0)).unwrap_or(0);
+    }
+
+    /// What was typed for this board, as `pcb_power` takes it; None: nothing yet, or something is missing.
+    pub(super) fn typed(&self, path: &str) -> Option<Value> {
+        (self.path == path && self.finding.is_none()).then(|| self.question().ok())?
     }
 
     fn feeds(&self, part: &str, rail: usize) -> bool {
@@ -286,7 +294,8 @@ impl SimApp {
             ui.label(RichText::new("Import a KiCad board first (GEOMETRY, KiCad PCB).").color(p.weak));
             return;
         };
-        if self.power.path != path {
+        // the parts are read as soon as no other job runs
+        if self.power.path != path && !self.core.is_busy() {
             let (show, view) = (self.power.show, self.power.view);
             self.power = PowerUi { path: path.clone(), show, view, ..Default::default() };
             self.power.finding = Some(self.board_job("pcb_rails", json!({"path": path})));
@@ -299,10 +308,16 @@ impl SimApp {
         if let Some(r) = take(&mut self.power.job) {
             self.power.error = r.err();
         }
-        if self.power.finding.is_some() || self.power.job.is_some() {
+        if self.power.finding.is_some() || self.power.job.is_some() || self.power.path != path {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
         }
         let result = result.filter(|r| r.path == path);
+        if let Some(r) = result.as_ref().filter(|_| self.power.path == path)
+            && let Some(i) = self.opened(Check::Power)
+        {
+            self.power.seen = Arc::as_ptr(r) as usize;
+            self.show_power_spot(r, i);
+        }
         let h = ui.available_height().max(330.0);
         let mut go = None;
         ui.horizontal_top(|ui| {
@@ -339,7 +354,7 @@ impl SimApp {
 
     fn power_form(&mut self, ui: &mut egui::Ui, p: &Pal) -> Option<Value> {
         let m = &mut self.power;
-        if m.finding.is_some() {
+        if m.finding.is_some() || m.path.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Reading the board");
@@ -541,6 +556,13 @@ impl SimApp {
         });
     }
 
+    /// Bring a weak spot into sight.
+    fn show_power_spot(&mut self, r: &Power, i: usize) {
+        let Some(s) = r.spots.get(i) else { return };
+        self.power.layer = s.layer.unwrap_or_else(|| self.power.layer.min(r.layers.len() - 1));
+        self.power.at.go_to(s.at);
+    }
+
     fn power_answer(&mut self, ui: &mut egui::Ui, r: &Arc<Power>, p: &Pal) {
         let a = &r.answer;
         if a["ok"] == json!(true) {
@@ -561,10 +583,7 @@ impl SimApp {
             for (i, s) in r.spots.iter().enumerate() {
                 let t = RichText::new(format!("{}  {}", i + 1, s.text)).color(if s.hot { p.err } else { p.warn });
                 if ui.add(egui::Label::new(t).sense(egui::Sense::click()).wrap()).on_hover_text("Show it on the map").clicked() {
-                    if let Some(l) = s.layer {
-                        self.power.layer = l;
-                    }
-                    self.power.at.go_to(s.at);
+                    self.show_power_spot(r, i);
                 }
             }
         }

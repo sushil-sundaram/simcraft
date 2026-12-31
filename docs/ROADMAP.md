@@ -102,6 +102,7 @@ loads from motion, whole-robot check, print warping, boards, more motors, drop t
 | P5.3 | Supply noise check of a whole board: impedance over frequency at every chip from its capacitors, the copper over its ground and what feeds it; capacitor losses, currents and feeds estimated, each with its origin; weak spots with the capacitor that mends them; `pcb_supply`, `pcb_supply_map` (`tests/supply.rs`) | done |
 | P5.4 | Emissions check of a whole board: field at 3 m of every signal from 30 MHz to 1 GHz against FCC and CISPR 32, by its track, the board, cables that the board drives and signals that leave on them; rates, edges and cables estimated, each with its origin; `pcb_emissions`, `pcb_emissions_map` (`tests/emissions.rs`) | done |
 | P5.5 | Eye diagrams of a whole board: every fast signal followed from its chip to the far end, with skin, roughness and dielectric losses, vias with open ends, pads, parts, branches, skew, crosstalk and jitter; the eye of the worst pattern against what the receiver needs, and what closes it; rates, drivers and receivers estimated; `pcb_eyes`, `pcb_eyes_map` (`tests/eyes.rs`) | done |
+| P5.6 | All checks of a whole board with one button: power, supply noise, signals, emissions and eyes in one list, worst first by how far each is past its limit, guesses last; each opens in its check; `pcb_check`, `pcb_check_map` (`tests/checkup.rs`) | done |
 
 Later: high-permeability magnetostatics, component 3D models, benchmark results published with each release.
 

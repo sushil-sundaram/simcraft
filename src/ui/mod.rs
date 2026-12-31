@@ -13,6 +13,7 @@ mod charts;
 mod dialogs;
 mod emissions;
 mod eyes;
+mod checkup;
 mod gl_viewport;
 mod header;
 mod motor;
@@ -690,6 +691,7 @@ pub struct SimApp {
     pub(super) supply: supply::SupplyUi,
     pub(super) emissions: emissions::EmissionsUi,
     pub(super) eyes: eyes::EyesUi,
+    pub(super) checkup: checkup::CheckupUi,
     pub(super) motor: motor::MotorUi,
     pub(super) probe_mode: bool,
     pub(super) probes: Vec<(u32, u64)>,
@@ -783,6 +785,7 @@ impl SimApp {
             supply: Default::default(),
             emissions: Default::default(),
             eyes: Default::default(),
+            checkup: Default::default(),
             pcb: PcbUi { current: 1.0, temp: 20.0, ..Default::default() },
             motor: motor::MotorUi::default(),
             probe_mode: false,
@@ -1369,6 +1372,10 @@ impl eframe::App for SimApp {
             }
             if let Some(t) = q["help"].as_str() {
                 self.open_help(t);
+            }
+            if let Some(d) = q.get("pcb_check") {
+                self.open_board(power::BoardView::All);
+                self.checkup_request(d);
             }
             if let Some(d) = q.get("pcb_power") {
                 self.open_board(power::BoardView::Power);

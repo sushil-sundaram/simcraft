@@ -791,7 +791,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Supply> {
         let cure = cure.as_ref().map_or(String::new(), |(what, z)| format!("; {what} would bring it to {}", ohm(*z)));
         // a guess alone is no reason to change a board
         let sure = r.volts_why.is_none() && (r.given || r.why.starts_with(How::Datasheet.name()) || r.why.starts_with(How::Circuit.name()));
-        spots.push(Spot { at: r.at, layer: None, text: format!("{} on {}: up to {:.0} mV of noise ({percent:.0} % of the supply). It sees {} at {}, and {} or less keeps to {} %{near}{cure}", r.part, r.net, noise * 1e3, ohm(r.worst.1), hertz(r.worst.0), ohm(t), float(ask.ripple_percent)), hot: sure && rank(r) > 1.5 });
+        spots.push(Spot { at: r.at, layer: None, text: format!("{} on {}: up to {:.0} mV of noise ({percent:.0} % of the supply). It sees {} at {}, and {} or less keeps to {} %{near}{cure}", r.part, r.net, noise * 1e3, ohm(r.worst.1), hertz(r.worst.0), ohm(t), float(ask.ripple_percent)), hot: sure && rank(r) > 1.5, grade: rank(r), sure });
         spot_rows.push(i);
     }
     // ---- answer

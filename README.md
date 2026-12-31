@@ -42,6 +42,9 @@ the local-AI Planner and MCP setup.
 tracks, pads, filled zones and vias become a board body with homogenised **orthotropic** copper
 conductivity per cell; footprints become component boxes named by reference with optional power in W.
 Solve it with thermal analyses (convection) or conjugate heat transfer (real airflow).
+`pcb_check` / **SOLVE ▸ PCB ▸ Check all** runs all five checks below with one button and puts what they find in one list,
+worst first; each problem opens in the check it comes from. Nothing has to be entered first, and what rests on a guess is
+marked and comes last.
 `pcb_power` / **SOLVE ▸ PCB ▸ Power** checks the whole board: SimCraft fills in what feeds each rail and what each part
 probably draws (marked as worked out, from a datasheet, or a guess; type over what you know), and you
 see voltage lost, current and heat on the copper, with the ground return and the weak spots (thin tracks, lone vias,
@@ -260,7 +263,7 @@ Tools: `get_model`, `new_model`, `add_box`, `add_cylinder`, `add_sphere`, `impor
 `get_help`, `edit_body`, `edit_load`, `transform_body`, `undo`, `redo`, `cancel`, `import_kicad`, `add_port`, `clear_loads`, `set_mesh`, `solve`, `fatigue_life`, `make_report`, `get_results`, `probe`, `set_display` (incl. cut plane, dark mode),
 `render_image` (PNG), `screenshot_gui` (PNG of the window), `export_vtk`, `save_project`, `open_project`,
 `get_selection`, `get_status`, `launch_gui`, `plan_simulation`, `get_plan`, `set_plan_step`,
-`list_local_models`, `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`, `fit_surrogate`, `predict_surrogate`, `pcb_nets`, `pcb_dc`, `pcb_rails`, `pcb_power`, `pcb_power_map`, `pcb_signals`, `pcb_signals_map`, `pcb_eyes`, `pcb_eyes_map`, `pcb_supply`, `pcb_supply_map`, `pcb_emissions`, `pcb_emissions_map`,
+`list_local_models`, `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`, `fit_surrogate`, `predict_surrogate`, `pcb_nets`, `pcb_dc`, `pcb_check`, `pcb_check_map`, `pcb_rails`, `pcb_power`, `pcb_power_map`, `pcb_signals`, `pcb_signals_map`, `pcb_eyes`, `pcb_eyes_map`, `pcb_supply`, `pcb_supply_map`, `pcb_emissions`, `pcb_emissions_map`,
 `topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`.
 
 Example prompt: *"In SimCraft, make a 150×30×8 mm aluminium bracket with two 6 mm holes, fix the left

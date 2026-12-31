@@ -20,6 +20,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Cells across the smallest measure of a track, at its edges.
 pub(super) const FINE: f64 = 12.0;
@@ -172,13 +173,22 @@ pub(super) struct Cuts {
     pub samples: Vec<Sample>,
     /// Samples of each net.
     pub of_net: Vec<Vec<usize>>,
-    solved: HashMap<Key, Lines>,
+    solved: Arc<HashMap<Key, Lines>>,
     /// Squares of skin per metre of the lines in a cut, where losses were asked for.
     pub skins: HashMap<Key, Vec<Vec<f64>>>,
     /// Length of all signal tracks, and the distance between cuts [mm].
     total: f64,
     step: f64,
 }
+/// The fields that were solved last, for the stack-up they belong to: the emissions check needs the same cuts as the signal
+/// check, and so does a second look with other edges.
+static LAST: Mutex<Option<(Vec<u64>, Arc<HashMap<Key, Lines>>)>> = Mutex::new(None);
+/// All of a stack-up that a field depends on.
+fn mark(s: &Stack) -> Vec<u64> {
+    let gaps = s.gaps.iter().flat_map(|g| [g.0, g.1]);
+    [s.gaps.len() as f64].into_iter().chain(gaps).chain(s.copper.iter().copied()).chain([s.mask.0, s.mask.1]).map(f64::to_bits).collect()
+}
+
 /// What a net is taken for: kind, swing and where that comes from, and which of impedance, edge and swing were given.
 pub(super) type Taken = (Kind, f64, String, [bool; 3]);
 
@@ -194,7 +204,7 @@ impl Cuts {
         // ground and supplies: a way back for every signal
         let supply = supplies(b);
         let wiring = Wiring::new(b, |n| is_ground(n) || supply(n));
-        Ok(Cuts { stack: Stack::read(b, outer_gap), of_net: vec![vec![]; wiring.names.len()], wiring, samples: vec![], solved: HashMap::new(), skins: HashMap::new(), total: 0.0, step: STEP })
+        Ok(Cuts { stack: Stack::read(b, outer_gap), of_net: vec![vec![]; wiring.names.len()], wiring, samples: vec![], solved: Arc::default(), skins: HashMap::new(), total: 0.0, step: STEP })
     }
     /// The number of a net that the user names.
     pub fn net(&self, n: &str) -> Result<usize> {
@@ -243,10 +253,14 @@ impl Cuts {
         let mut keys: Vec<&Key> = asked.iter().map(|i| &samples[*i]).filter(|s| s.cut.state == State::Line).map(|s| &s.cut.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        let mut solved: HashMap<Key, Lines> = HashMap::with_capacity(keys.len());
+        let stamp = mark(stack);
+        let last = LAST.lock().unwrap_or_else(PoisonError::into_inner).clone().filter(|l| only.is_none() && l.0 == stamp).map(|l| l.1);
+        let mut solved: HashMap<Key, Lines> = keys.iter().filter_map(|k| Some(((*k).clone(), last.as_ref()?.get(*k)?.clone()))).collect();
+        keys.retain(|k| !solved.contains_key(k));
+        let ready = solved.len();
         let mut skins: HashMap<Key, Vec<Vec<f64>>> = HashMap::new();
         for part in keys.chunks(256) {
-            prog.report(0.3 + 0.6 * solved.len() as f64 / keys.len() as f64, &format!("fields in {} of {} cross-sections", solved.len(), keys.len()))?;
+            prog.report(0.3 + 0.6 * (solved.len() - ready) as f64 / keys.len() as f64, &format!("fields in {} of {} cross-sections", solved.len(), ready + keys.len()))?;
             let done: Vec<(Lines, Vec<Vec<f64>>)> = part.par_iter().map(|k| if only.is_some() { k.section(stack).solve_lossy(FINE) } else { (k.section(stack).solve(FINE), vec![]) }).collect();
             for (k, (l, m)) in part.iter().zip(done) {
                 if only.is_some() {
@@ -261,6 +275,10 @@ impl Cuts {
             if s.cut.state == State::Line && !solved.get(&s.cut.key).is_some_and(|l| l.l[0][0] < NO_GROUND) {
                 s.cut.state = State::Alone;
             }
+        }
+        let solved = Arc::new(solved);
+        if only.is_none() {
+            *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some((stamp, solved.clone()));
         }
         (self.solved, self.skins) = (solved, skins);
         Ok(())
@@ -575,18 +593,18 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Signals> {
                 let mate = partner[s.cut.nets[0]].and_then(|q| s.cut.nets.iter().position(|x| *x == q)).map(|j| j + 1);
                 let remedy = (mate.is_some() == partner[i].is_some()).then(|| Remedy::Width { key: s.cut.key.clone(), mate, target: t, now: w });
                 let guess = if given[0] { String::new() } else if let Some(c) = &class[i] { format!(" of its net class {c}") } else { format!(", taking it for {}", k.what) };
-                spots.push((echo / (tol / 2.0), Spot { at: middle(typical), layer: Some(wiring.pieces[s.piece].layer), text: format!("{title}: {value:.0} Ω on {} over {len:.0} mm instead of {t:.0} Ω{guess}", mm_near(typical)), hot: echo > 0.75 * tol && (given[0] || k.sure) }, remedy));
+                spots.push((echo / (tol / 2.0), Spot { at: middle(typical), layer: Some(wiring.pieces[s.piece].layer), text: format!("{title}: {value:.0} Ω on {} over {len:.0} mm instead of {t:.0} Ω{guess}", mm_near(typical)), hot: echo > 0.75 * tol && (given[0] || k.sure), grade: echo / (tol / 2.0), sure: given[0] || k.sure }, remedy));
             }
         } else if let (Some(u), true) = (usual, is_long && partner[i].is_none()) {
             // without a target, only a change on the way counts
             let (echo, len, at) = seen(&|x| (x / u[0] - 1.0).abs() > 0.3, u[0]);
             if let Some(at) = at.filter(|_| echo > 0.1) {
                 let there = z.iter().find(|x| x.2 == at).map_or(0.0, |x| x.0);
-                spots.push((echo / 0.1, Spot { at: middle(at), layer: Some(wiring.pieces[samples[at].piece].layer), text: format!("{title}: impedance changes from {:.0} to {there:.0} Ω over {len:.0} mm; look for a gap or a change of the ground beside, above or below it", u[0]), hot: false }, None));
+                spots.push((echo / 0.1, Spot { at: middle(at), layer: Some(wiring.pieces[samples[at].piece].layer), text: format!("{title}: impedance changes from {:.0} to {there:.0} Ω over {len:.0} mm; look for a gap or a change of the ground beside, above or below it", u[0]), hot: false, grade: echo / 0.1, sure: given[1] || k.sure }, None));
             }
         }
         if 2.0 * alone_ps > 0.5 * rise * both.len() as f64 {
-            spots.push((2.0 * alone_ps / rise, Spot { at: middle(lonely), layer: Some(wiring.pieces[samples[lonely].piece].layer), text: format!("{title}: {alone:.0} mm run without any ground or supply copper within 12 mm; its return current has to take a detour, which radiates"), hot: false }, None));
+            spots.push((2.0 * alone_ps / rise, Spot { at: middle(lonely), layer: Some(wiring.pieces[samples[lonely].piece].layer), text: format!("{title}: {alone:.0} mm run without any ground or supply copper within 12 mm; its return current has to take a detour, which radiates"), hot: false, grade: 2.0 * alone_ps / (0.5 * rise * both.len() as f64), sure: given[1] || k.sure }, None));
         }
         // noise from each neighbour, a pair counting as one; what reaches both tracks of a pair alike cancels
         let from = near_by.noise(&both, volts, &kind, &partner, &first);
@@ -608,7 +626,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Signals> {
                     let line = s.cut.nets.iter().position(|x| x == y)? + 1;
                     Some(Remedy::Gap { key: s.cut.key.clone(), line, share: 0.98 * ask.max_noise_percent / noise, now: g.1 })
                 });
-                spots.push((noise / ask.max_noise_percent, Spot { at: middle(r.worst.1), layer: Some(s.cut.key.own), text: format!("{title}: noise of {most:.0} % of its swing from {}, {mm:.0} mm long {place}{others}", names[*y]), hot: noise > 1.5 * ask.max_noise_percent && k.rise < 10.0 }, remedy));
+                spots.push((noise / ask.max_noise_percent, Spot { at: middle(r.worst.1), layer: Some(s.cut.key.own), text: format!("{title}: noise of {most:.0} % of its swing from {}, {mm:.0} mm long {place}{others}", names[*y]), hot: noise > 1.5 * ask.max_noise_percent && k.rise < 10.0, grade: noise / ask.max_noise_percent, sure: given[1] || k.sure }, remedy));
             }
         }
         both.iter().for_each(|n| row_of[*n] = Some(rows.len()));

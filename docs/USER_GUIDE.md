@@ -303,6 +303,34 @@ Copper and laminate change size by different amounts, so a board with more coppe
 - Not covered: the parts' own stiffness and shrinkage, creep of the laminate and yielding of the copper, screws (the board
   lies free), sag by its own weight, and stress left from pressing.
 
+#### All checks of a whole board
+
+**SOLVE ▸ PCB ▸ Check all** answers "is anything wrong with this board?" with one button. It runs the five checks that
+the next sections describe, one after the other: power, supply noise, signals, EMI and eyes. The first time it starts by
+itself, and there is nothing to enter first. Small boards take some seconds, large ones a few minutes. **Stop** ends it.
+
+All problems then stand in **one list, the worst first**, and numbered on the board:
+
+- **Red: to fix.** Bad enough, and not on a guess alone.
+- **Orange: to look at.** Milder, or resting on a guess, such as a current or a clock rate that SimCraft took from a name.
+  Those that rest on a guess come last: check the guess before you change the board.
+- Within each group they are ordered by how many times a problem is past its own limit: a track that warms by 40 °C
+  where 10 °C is allowed stands at 4. For EMI 6 dB over the limit is 2, and for an eye it is what the receiver needs
+  against what it gets. This puts problems of different kinds in an order; it does not say that they do equal harm.
+
+Click a problem to see its place. **Open** shows it in the check it comes from, with that check's map and the estimates
+behind it. Type over what you know better there, then come back and press **Check everything** again: it uses all that is
+typed in all windows, and the project keeps it. The panel on the left says how each check went and what its answers rest on.
+
+A check that cannot run, such as the power check on a board without a supply, says why and does not stop the others.
+"Nothing to fix" means that these checks found nothing. What each of them leaves out is in its own section below.
+
+A problem may be red in its own check and orange here: power and crosstalk mark there what is past the limit, also when
+a guess is behind it.
+
+MCP: `pcb_check` (`power`, `supply`, `signals`, `emissions` and `eyes` take what the single checks take) and
+`pcb_check_map` (a picture of the board with the problems numbered). Tests: `tests/checkup.rs`.
+
 #### Power check of a whole board
 
 **SOLVE ▸ PCB ▸ Power** (the PCB group appears once a board is imported) answers "does every chip get
@@ -1635,7 +1663,7 @@ Solves the current model at three mesh sizes ($h$, $h / 1.4$, $h / 2$), computes
 
 MCP tools: `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`,
 `fit_surrogate`, `predict_surrogate`, `mesh_convergence`, `topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`; for boards,
-`pcb_dc` (DC drop and current density in a net), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board), `pcb_signals` and `pcb_signals_map` (impedance and crosstalk of all its tracks), `pcb_eyes` and `pcb_eyes_map` (eye diagrams of its fast signals), `pcb_supply` and `pcb_supply_map` (supply noise at all its chips), `pcb_emissions` and `pcb_emissions_map` (what its signals and cables radiate).
+`pcb_dc` (DC drop and current density in a net), `pcb_check` and `pcb_check_map` (all checks of a board in one list), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board), `pcb_signals` and `pcb_signals_map` (impedance and crosstalk of all its tracks), `pcb_eyes` and `pcb_eyes_map` (eye diagrams of its fast signals), `pcb_supply` and `pcb_supply_map` (supply noise at all its chips), `pcb_emissions` and `pcb_emissions_map` (what its signals and cables radiate).
 
 ---
 

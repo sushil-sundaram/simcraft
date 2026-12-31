@@ -5,6 +5,7 @@ use super::SimApp;
 use super::power::{Job, MapView, color_bar, tag, take};
 use super::supply::{number, rgb, short};
 use super::theme::{Pal, primary};
+use crate::kicad::checkup::Check;
 use crate::kicad::eyes::{Eyes, Row, tick};
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, vec2};
 use serde_json::{Map, Value, json};
@@ -45,6 +46,17 @@ pub struct EyesUi {
 const MORE: [&str; 3] = ["rise_ns", "outer_gap_mm", "loss_tangent"];
 
 impl EyesUi {
+    /// What was typed for this board, as its tool takes it; None: the window has not been open for it.
+    pub(super) fn typed(&self, path: &str) -> Option<Value> {
+        (self.path == path).then(|| self.question())
+    }
+    pub(super) fn is_changed(&self) -> bool {
+        self.changed
+    }
+    /// All checks ran, this one among them.
+    pub(super) fn checked(&mut self) {
+        (self.changed, self.error) = (false, None);
+    }
     /// Settings of an earlier check of this board.
     fn fill(&mut self, old: &Value) {
         for (n, v) in old["nets"].as_object().into_iter().flatten() {
@@ -139,6 +151,12 @@ impl SimApp {
         }
         if let Some(r) = take(&mut self.eyes.job) {
             self.eyes.error = r.err();
+        }
+        if let Some(r) = result.as_ref().filter(|_| self.eyes.path == path)
+            && let Some(i) = self.opened(Check::Eyes)
+        {
+            self.eyes.seen = Arc::as_ptr(r) as usize;
+            self.show_eyes_spot(r, i);
         }
         if self.eyes.job.is_some() || self.eyes.path != path {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
@@ -396,6 +414,17 @@ impl SimApp {
         }
     }
 
+    /// Bring a weak spot into sight.
+    fn show_eyes_spot(&mut self, r: &Eyes, i: usize) {
+        let Some(s) = r.spots.get(i) else { return };
+        let m = &mut self.eyes;
+        m.show(r, r.spot_rows[i]);
+        if let Some(l) = s.layer {
+            m.layer = l;
+        }
+        m.at.go_to(s.at);
+    }
+
     fn eyes_answer(&mut self, ui: &mut egui::Ui, r: &Arc<Eyes>, p: &Pal) {
         let a = &r.answer;
         if a["ok"] == json!(true) {
@@ -447,12 +476,7 @@ impl SimApp {
             for (i, s) in r.spots.iter().enumerate() {
                 let t = RichText::new(format!("{}  {}", i + 1, s.text)).color(if s.hot { p.err } else { p.warn });
                 if ui.add(egui::Label::new(t).sense(egui::Sense::click()).wrap()).on_hover_text("Show it on the map").clicked() {
-                    let m = &mut self.eyes;
-                    m.show(r, r.spot_rows[i]);
-                    if let Some(l) = s.layer {
-                        m.layer = l;
-                    }
-                    m.at.go_to(s.at);
+                    self.show_eyes_spot(r, i);
                 }
             }
         }
