@@ -173,6 +173,8 @@ pub(super) struct Cuts {
     /// Samples of each net.
     pub of_net: Vec<Vec<usize>>,
     solved: HashMap<Key, Lines>,
+    /// Squares of skin per metre of the lines in a cut, where losses were asked for.
+    pub skins: HashMap<Key, Vec<Vec<f64>>>,
     /// Length of all signal tracks, and the distance between cuts [mm].
     total: f64,
     step: f64,
@@ -192,7 +194,7 @@ impl Cuts {
         // ground and supplies: a way back for every signal
         let supply = supplies(b);
         let wiring = Wiring::new(b, |n| is_ground(n) || supply(n));
-        Ok(Cuts { stack: Stack::read(b, outer_gap), of_net: vec![vec![]; wiring.names.len()], wiring, samples: vec![], solved: HashMap::new(), total: 0.0, step: STEP })
+        Ok(Cuts { stack: Stack::read(b, outer_gap), of_net: vec![vec![]; wiring.names.len()], wiring, samples: vec![], solved: HashMap::new(), skins: HashMap::new(), total: 0.0, step: STEP })
     }
     /// The number of a net that the user names.
     pub fn net(&self, n: &str) -> Result<usize> {
@@ -205,6 +207,11 @@ impl Cuts {
     }
     /// Cut all signal tracks and solve the fields, once for each different cut.
     pub fn solve(&mut self, prog: Progress) -> Result<()> {
+        self.cut(prog)?;
+        self.fields(prog, None)
+    }
+    /// Cut all signal tracks: who runs beside whom.
+    pub fn cut(&mut self, prog: Progress) -> Result<()> {
         let Cuts { stack, wiring, .. } = &*self;
         let signal: Vec<usize> = (0..wiring.pieces.len()).filter(|&i| !wiring.quiet[wiring.pieces[i].net]).collect();
         if signal.is_empty() {
@@ -222,25 +229,40 @@ impl Cuts {
                 (0..n).map(move |k| Sample { piece: i, from: k as f64 / n as f64, to: (k + 1) as f64 / n as f64, cut: wiring.cut(p, (k as f64 + 0.5) / n as f64, stack) })
             }).collect::<Vec<_>>());
         }
-        let mut keys: Vec<&Key> = samples.iter().filter(|s| s.cut.state == State::Line).map(|s| &s.cut.key).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        let mut solved: HashMap<Key, Lines> = HashMap::with_capacity(keys.len());
-        for part in keys.chunks(256) {
-            prog.report(0.3 + 0.6 * solved.len() as f64 / keys.len() as f64, &format!("fields in {} of {} cross-sections", solved.len(), keys.len()))?;
-            solved.extend(part.par_iter().map(|k| ((*k).clone(), k.section(stack).solve(FINE))).collect::<Vec<_>>());
-        }
-        // ground that is thinner than the grid is no way back
-        for s in &mut samples {
-            if s.cut.state == State::Line && !solved.get(&s.cut.key).is_some_and(|l| l.l[0][0] < NO_GROUND) {
-                s.cut.state = State::Alone;
-            }
-        }
         let mut of_net: Vec<Vec<usize>> = vec![vec![]; wiring.names.len()];
         for (i, s) in samples.iter().enumerate() {
             of_net[wiring.pieces[s.piece].net].push(i);
         }
-        (self.samples, self.of_net, self.solved, self.total, self.step) = (samples, of_net, solved, total, step);
+        (self.samples, self.of_net, self.total, self.step) = (samples, of_net, total, step);
+        Ok(())
+    }
+    /// The fields in the cuts, once for each different one; with `only`, those of some nets, and what their skin costs.
+    pub fn fields(&mut self, prog: Progress, only: Option<&[usize]>) -> Result<()> {
+        let Cuts { stack, samples, of_net, .. } = &*self;
+        let asked: Vec<usize> = only.map_or_else(|| (0..samples.len()).collect(), |nets| nets.iter().flat_map(|n| &of_net[*n]).copied().collect());
+        let mut keys: Vec<&Key> = asked.iter().map(|i| &samples[*i]).filter(|s| s.cut.state == State::Line).map(|s| &s.cut.key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut solved: HashMap<Key, Lines> = HashMap::with_capacity(keys.len());
+        let mut skins: HashMap<Key, Vec<Vec<f64>>> = HashMap::new();
+        for part in keys.chunks(256) {
+            prog.report(0.3 + 0.6 * solved.len() as f64 / keys.len() as f64, &format!("fields in {} of {} cross-sections", solved.len(), keys.len()))?;
+            let done: Vec<(Lines, Vec<Vec<f64>>)> = part.par_iter().map(|k| if only.is_some() { k.section(stack).solve_lossy(FINE) } else { (k.section(stack).solve(FINE), vec![]) }).collect();
+            for (k, (l, m)) in part.iter().zip(done) {
+                if only.is_some() {
+                    skins.insert((*k).clone(), m);
+                }
+                solved.insert((*k).clone(), l);
+            }
+        }
+        // ground that is thinner than the grid is no way back
+        for i in asked {
+            let s = &mut self.samples[i];
+            if s.cut.state == State::Line && !solved.get(&s.cut.key).is_some_and(|l| l.l[0][0] < NO_GROUND) {
+                s.cut.state = State::Alone;
+            }
+        }
+        (self.solved, self.skins) = (solved, skins);
         Ok(())
     }
     pub fn field(&self, s: &Sample) -> Option<&Lines> {
@@ -338,10 +360,70 @@ impl Run {
     }
 }
 
+/// The coupling between all signals that run side by side.
+pub(super) struct Neighbours {
+    runs: HashMap<(usize, usize), Run>,
+    around: Vec<Vec<usize>>,
+}
+impl Cuts {
+    pub fn neighbours(&self) -> Neighbours {
+        let mut runs: HashMap<(usize, usize), Run> = HashMap::new();
+        for (n, s) in self.samples.iter().enumerate() {
+            let Some(l) = self.field(s) else { continue };
+            let d = l.delay(0) * self.long(s) * 1e-3 * 1e12;
+            for j in 1..s.cut.nets.len() {
+                let (kb, kf) = l.coupling(0, j);
+                let r = runs.entry((s.cut.nets[0], s.cut.nets[j])).or_default();
+                r.back.push((kb, d, self.long(s)));
+                r.ahead += kf * d;
+                if kb * d > r.worst.0 {
+                    r.worst = (kb * d, n);
+                }
+            }
+        }
+        runs.values_mut().for_each(|r| r.back.sort_by(|a, b| b.0.total_cmp(&a.0)));
+        let mut around: Vec<Vec<usize>> = vec![vec![]; self.wiring.names.len()];
+        for &(i, j) in runs.keys() {
+            around[i].push(j);
+        }
+        Neighbours { runs, around }
+    }
+}
+impl Neighbours {
+    /// Noise that each neighbour makes on a net or a pair [% of `volts`], the strongest first, and how long an edge of it
+    /// makes noise [ps].
+    pub fn noise(&self, both: &[usize], volts: f64, kind: &[Option<Taken>], partner: &[Option<usize>], first: &dyn Fn(usize) -> usize) -> Vec<(f64, usize, f64)> {
+        let mut makers: Vec<usize> = both.iter().flat_map(|n| &self.around[*n]).map(|j| first(*j)).filter(|j| *j != both[0]).collect();
+        makers.sort_unstable();
+        makers.dedup();
+        let mut from: Vec<(f64, usize, f64)> = makers
+            .into_iter()
+            .filter_map(|j| {
+                let (kj, vj, ..) = kind[j].as_ref()?;
+                let (mut near, mut far, mut long) = (0.0, 0.0, 0.0f64);
+                for (a, &x) in both.iter().enumerate() {
+                    for (c, y) in [Some(j), partner[j]].into_iter().flatten().enumerate() {
+                        if let Some(r) = self.runs.get(&(x, y)) {
+                            let (n, f) = r.peaks(kj.rise * 1e3);
+                            let sign = if (a + c) % 2 == 0 { 1.0 } else { -1.0 };
+                            near += sign * n;
+                            far += sign * f;
+                            long = long.max(2.0 * r.back.iter().map(|b| b.1).sum::<f64>());
+                        }
+                    }
+                }
+                Some((100.0 * (near.abs().max(far.abs())) * vj / volts, j, long + kj.rise * 1e3))
+            })
+            .collect();
+        from.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        from
+    }
+}
+
 /// Tells nets that hold still: those with a poured area of 1 cm² or more or a part's power output, and those named as
 /// supplies. A voltage at the end of a name can also be a signal's level ("SCL_1V8"): then a capacitor to ground or a
 /// power pin decides.
-fn supplies(b: &BoardNets) -> impl Fn(&str) -> bool + '_ {
+pub(super) fn supplies(b: &BoardNets) -> impl Fn(&str) -> bool + '_ {
     let mut area: HashMap<String, f64> = HashMap::new();
     for z in b.root.all("zone") {
         let Some(n) = super::dc::net_name(z, &b.table) else { continue };
@@ -407,7 +489,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Signals> {
     }
     all.solve(prog)?;
     prog.report(0.9, "impedance and crosstalk")?;
-    let Cuts { stack, wiring, samples, of_net, solved, total, step } = &all;
+    let Cuts { stack, wiring, samples, of_net, solved, total, step, .. } = &all;
     let (total, step, names, nn) = (*total, *step, &wiring.names, wiring.names.len());
     let cuts = samples.iter().filter(|s| s.cut.state == State::Line).count();
     let field = |s: &Sample| all.field(s);
@@ -418,25 +500,8 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Signals> {
     let (kind, class): (Vec<Option<Taken>>, Vec<Option<String>>) = all.kinds(b, &partner, &own, ask.rise_ns).into_iter().map(|k| k.map_or((None, None), |k| (Some(k.0), k.1))).unzip();
 
     // ---- coupling, net by net
-    let mut runs: HashMap<(usize, usize), Run> = HashMap::new();
-    for (n, s) in samples.iter().enumerate() {
-        let Some(l) = field(s) else { continue };
-        let d = ps(s, l);
-        for j in 1..s.cut.nets.len() {
-            let (kb, kf) = l.coupling(0, j);
-            let r = runs.entry((s.cut.nets[0], s.cut.nets[j])).or_default();
-            r.back.push((kb, d, long(s)));
-            r.ahead += kf * d;
-            if kb * d > r.worst.0 {
-                r.worst = (kb * d, n);
-            }
-        }
-    }
-    runs.values_mut().for_each(|r| r.back.sort_by(|a, b| b.0.total_cmp(&a.0)));
-    let mut around: Vec<Vec<usize>> = vec![vec![]; nn];
-    for &(i, j) in runs.keys() {
-        around[i].push(j);
-    }
+    let near_by = all.neighbours();
+    let runs = &near_by.runs;
 
     // ---- row by row
     let mut rows: Vec<Row> = Vec::new();
@@ -524,31 +589,10 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Signals> {
             spots.push((2.0 * alone_ps / rise, Spot { at: middle(lonely), layer: Some(wiring.pieces[samples[lonely].piece].layer), text: format!("{title}: {alone:.0} mm run without any ground or supply copper within 12 mm; its return current has to take a detour, which radiates"), hot: false }, None));
         }
         // noise from each neighbour, a pair counting as one; what reaches both tracks of a pair alike cancels
-        let mut makers: Vec<usize> = both.iter().flat_map(|n| &around[*n]).map(|j| first(*j)).filter(|j| *j != i).collect();
-        makers.sort_unstable();
-        makers.dedup();
-        let mut from: Vec<(f64, usize)> = makers
-            .into_iter()
-            .filter_map(|j| {
-                let (kj, vj, ..) = kind[j].as_ref()?;
-                let (mut near, mut far) = (0.0, 0.0);
-                for (a, &x) in both.iter().enumerate() {
-                    for (c, y) in [Some(j), partner[j]].into_iter().flatten().enumerate() {
-                        if let Some(r) = runs.get(&(x, y)) {
-                            let (n, f) = r.peaks(kj.rise * 1e3);
-                            let sign = if (a + c) % 2 == 0 { 1.0 } else { -1.0 };
-                            near += sign * n;
-                            far += sign * f;
-                        }
-                    }
-                }
-                Some((100.0 * (near.abs().max(far.abs())) * vj / volts, j))
-            })
-            .collect();
-        from.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let from = near_by.noise(&both, volts, &kind, &partner, &first);
         // weak coupling added up: beyond the whole swing the sum says no more than that
         let noise: f64 = from.iter().map(|x| x.0).sum::<f64>().clamp(0.0, 100.0);
-        if let (true, Some(&(most, j))) = (noise > ask.max_noise_percent, from.first()) {
+        if let (true, Some(&(most, j, _))) = (noise > ask.max_noise_percent, from.first()) {
             let near: Vec<(&Run, usize)> = both.iter().flat_map(|x| [Some(j), partner[j]].into_iter().flatten().filter_map(|y| Some((runs.get(&(*x, y))?, y)))).collect();
             if let Some((r, y)) = near.iter().max_by(|p, q| p.0.worst.0.total_cmp(&q.0.worst.0)) {
                 let s = &samples[r.worst.1];

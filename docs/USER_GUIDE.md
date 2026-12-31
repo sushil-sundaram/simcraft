@@ -391,7 +391,8 @@ What it rests on:
   Ground and supplies count as quiet copper that carries the way back.
 - Crosstalk is the peak at ends that match the track, with all neighbours switching at once in the worst way. An open
   or badly matched end can double it. Above some 20 % the numbers only say "far too much".
-- **Not covered**: vias, pads, connectors, bends, crossing tracks, losses, the drivers themselves and eye diagrams.
+- **Not covered**: vias, pads, connectors, bends, crossing tracks, losses and the drivers themselves. The eye diagrams
+  below take in most of these for the fast signals.
   For one short structure in full, with S-parameters and radiation, use **Broadband EM**.
 - "Fix" is said only for what a net class, a standard or you ask for, and for crosstalk far above the limit. The
   rest is for you to look at.
@@ -401,6 +402,57 @@ crosstalk within 5 %. On KiCad's demo boards that were laid out for 90 and 100 �
 
 MCP: `pcb_signals` (the check; `nets`, `rise_ns`, `outer_gap_mm` … replace estimates and are kept in the project) and
 `pcb_signals_map` (a picture of one layer).
+
+#### Eye diagrams of a whole board
+
+**SOLVE ▸ PCB ▸ Eyes** answers "does each fast signal still arrive cleanly at the far end?". Lay all bits of a signal over
+each other, and an open space is left between the ones and the zeros: the **eye**. The receiver reads in the middle of
+it. The higher and wider the eye, the surer it reads. The check starts by itself, and there is nothing to enter first.
+
+SimCraft finds the fast signals (40 Mbit/s and more), follows each one from the chip that drives it to the chip or
+connector at its other end, also through capacitors, small resistors and chokes, and draws its eye there:
+
+- **blue**: all bits of a pattern of 127, laid over each other,
+- **orange**: what is left for the worst pattern, with the noise of the neighbours and the jitter of the driver,
+- **red**: what the receiver needs. The orange line must stay outside of it.
+
+The map colours the tracks by how open their eye is in percent of what is needed: 100 % is just enough. The panel on the
+right says **what closes the eye**: how much higher and wider it would be without losses, without vias, with tracks of
+the right impedance, without pads, parts and branches, with two tracks of the same length, without neighbours or without
+jitter. The numbered **weak spots** are eyes that are too small, and inputs where the voltage goes more than 30 % of its
+swing beyond the supply, with what would help.
+
+Pick a signal to see what SimCraft takes for it, and type over what you know better, then press **Check eyes** again:
+
+- **From, to**: the driver, and the part where the eye is looked at.
+- **Bits, Edge, Swing**: usual values for what the name says (USB 2: 480 Mbit/s and 0.4 V; PCI Express: 5 Gbit/s), or
+  an oscillator's own frequency. Edges and swings typed in the signal check are used here too.
+- **Driver, Receiver**: their resistance. Both fit the track on fast links. Ordinary logic has a driver of 30 Ω and
+  an open input of 5 pF.
+- **Needs**: least height and width. For USB 2, PCI Express at 2.5 Gbit/s and MIPI they are the limits that chip makers
+  quote from the standards. For HDMI, USB 3, DisplayPort and memory they are only usual values: take the real ones from
+  the datasheet.
+- **Jitter**: how much the driver's edges move, a tenth of a bit (half of that for USB 2).
+
+What it rests on:
+- Tracks are cut as in the signal check. Losses are those of the skin (with rough copper of 1.5 µm) and of the insulation;
+  the board's file or you give the **loss tangent**, else it is 0.02 as for ordinary FR-4.
+- A via is a short line between its layers, from the nearest via that takes the current back and the holes in the planes.
+  What goes on behind the layer where the track leaves is an open end (stub) that swallows high frequencies.
+- Crosstalk is the worst case, all neighbours at once. Tracks of the same bus switch together, so their noise counts only
+  for as long as it lasts after an edge.
+- **Not covered**: cables, chip packages, equalisers and pre-emphasis, protection diodes that cut off overshoot, and noise
+  on the supply. Ethernet is left out, since it uses more than two levels. So is USB at 12 Mbit/s, where such tracks do
+  no harm. Signals through filled areas instead of tracks are listed as not followed.
+- "Fix" is said only for a signal whose kind or rate is known for sure and whose eye is less than 80 % of what it needs.
+
+Against other results (`src/kicad/channel.rs`, `src/kicad/eyes.rs`, `tests/eyes.rs`): a link with a via's open end, a pad, a
+resistor and both chips gives the same voltages as ngspice to four digits, and the losses of the insulation are within 3 %
+of the exact ones. For a published pair of vias the impedance is 5 % lower and the delay 7 % longer. It has not been
+compared with a measured board yet.
+
+MCP: `pcb_eyes` (the check; `nets`, `rise_ns`, `outer_gap_mm`, `loss_tangent` replace estimates and are kept in the
+project) and `pcb_eyes_map` (a picture of one layer, or with `net` the eye of one signal).
 
 #### Supply noise check of a whole board
 
@@ -1583,7 +1635,7 @@ Solves the current model at three mesh sizes ($h$, $h / 1.4$, $h / 2$), computes
 
 MCP tools: `list_parameter_targets`, `run_parameter_study`, `optimize_design`, `surrogate_optimize`,
 `fit_surrogate`, `predict_surrogate`, `mesh_convergence`, `topology_optimize`, `explore_outcomes`, `open_outcome`, `get_study`, `apply_design`; for boards,
-`pcb_dc` (DC drop and current density in a net), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board), `pcb_signals` and `pcb_signals_map` (impedance and crosstalk of all its tracks), `pcb_supply` and `pcb_supply_map` (supply noise at all its chips), `pcb_emissions` and `pcb_emissions_map` (what its signals and cables radiate).
+`pcb_dc` (DC drop and current density in a net), `pcb_rails`, `pcb_power` and `pcb_power_map` (power check of the whole board), `pcb_signals` and `pcb_signals_map` (impedance and crosstalk of all its tracks), `pcb_eyes` and `pcb_eyes_map` (eye diagrams of its fast signals), `pcb_supply` and `pcb_supply_map` (supply noise at all its chips), `pcb_emissions` and `pcb_emissions_map` (what its signals and cables radiate).
 
 ---
 
@@ -2021,7 +2073,7 @@ mesh too, and check its licence terms before publishing comparisons.
   fluid). Thermal analyses without flow support both.
 - KiCad boards: copper is homogenised per cell for heat conduction; `pcb_power` solves the rails and
   their ground, `pcb_dc` one net, for direct current only (no AC / skin effect); `pcb_signals` knows straight
-  cross-sections only (no vias, connectors, losses or drivers); `pcb_supply` takes the ground as whole and leaves out
+  cross-sections only (no vias, connectors, losses or drivers); `pcb_eyes` has vias, losses and drivers, but no cables, chip packages or equalisers; `pcb_supply` takes the ground as whole and leaves out
   the chips' packages; `pcb_emissions` is an estimate from 30 MHz to 1 GHz without supply noise, housing or slits in the ground. Warpage from copper/FR-4 expansion mismatch and component 3D
   models are not imported (components are boxes).
 - Full-wave EM solves one frequency per run with free-space far fields; use Broadband EM for a whole

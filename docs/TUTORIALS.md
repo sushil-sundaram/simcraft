@@ -110,6 +110,8 @@ press **B** (fill all zones) and save first.
     curve and its capacitors: blue ones reach it quickly, red ones are too far away to help.
 11. **SOLVE ▸ PCB ▸ EMI** estimates how much radio noise the board makes. First correct the list of cables, then
     click the numbered weak spots to see which signal is loud and why.
+12. **SOLVE ▸ PCB ▸ Eyes** shows whether fast signals such as USB or HDMI arrive cleanly. Pick one to see its eye: the
+    orange line is what is left at worst, and it must stay outside the red shape.
 
 **Try next:** widen a hot track in KiCad, save, re-import and compare. For the board's real
 temperature with that copper loss, add it as heat generation and solve the thermal model again.

@@ -156,6 +156,17 @@ impl Band {
 impl Section {
     /// `fine`: cells across the smallest measure of the first line (its width or thickness), at its edges.
     pub fn solve(&self, fine: f64) -> Lines {
+        self.run(fine, false).0
+    }
+
+    /// Also how much of the skin's resistance each line has per metre: R = Rs·m, with Rs the resistance of a square of
+    /// copper as deep as the current. By Wheeler's rule it is what the inductance gains when all copper loses a thin skin.
+    pub fn solve_lossy(&self, fine: f64) -> (Lines, Vec<Vec<f64>>) {
+        let (l, m) = self.run(fine, true);
+        (l, m.unwrap_or_default())
+    }
+
+    fn run(&self, fine: f64, lossy: bool) -> (Lines, Option<Vec<Vec<f64>>>) {
         let n_lines = self.bars.iter().map(|b| b.line).max().unwrap_or(0);
         let mut z = vec![0.0];
         for b in &self.bands {
@@ -168,6 +179,11 @@ impl Section {
         // a narrow gap to a neighbour needs fine cells as much as a narrow track
         let gap = self.bars.iter().filter(|b| b.line != 1 && b.band == mine[0].band).flat_map(|b| mine.iter().map(move |m| (b.x0 - m.x1).max(m.x0 - b.x1))).filter(|g| *g > 1e-6).fold(f64::INFINITY, f64::min);
         let h0 = small.min(gap) / fine;
+        // the skin that is taken off: thin, but as thick as the grid can tell
+        let skin = lossy.then(|| {
+            let t = mine.iter().map(|b| self.bands[b.band].0).fold(f64::INFINITY, f64::min);
+            (0.45 * h0).min(t / 4.0)
+        });
         let far = |x: f64, zz: f64| mine.iter().map(|b| (b.x0 - x).max(x - b.x1).max(0.0).hypot((z[b.band] - zz).max(zz - z[b.band + 1]).max(0.0))).fold(f64::INFINITY, f64::min);
         let mut xs: Vec<(f64, f64)> = Vec::new();
         let mut zs: Vec<(f64, f64)> = Vec::new();
@@ -194,6 +210,15 @@ impl Section {
                 hard.push(*x);
             }
         }
+        for b in self.bars.iter().filter(|_| lossy) {
+            for (x, side) in [(b.x0, 1.0), (b.x1, -1.0)] {
+                let Some(d) = skin.filter(|d| 2.5 * d < b.x1 - b.x0 && x.abs() < self.half * (1.0 - 1e-9)) else { continue };
+                let to = hard.iter().copied().min_by(|p, q| (p - x).abs().total_cmp(&(q - x).abs())).unwrap_or(x) + side * d;
+                if hard.iter().all(|q| (q - to).abs() > 0.5 * d) {
+                    hard.push(to);
+                }
+            }
+        }
         hard.sort_by(f64::total_cmp);
         let snap = |x: f64| hard.iter().copied().min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs())).unwrap_or(x);
         let bars: Vec<Bar> = self.bars.iter().map(|b| Bar { x0: snap(b.x0), x1: snap(b.x1), ..*b }).filter(|b| b.x1 > b.x0).collect();
@@ -207,6 +232,11 @@ impl Section {
                     level.push(q);
                 }
             }
+        }
+        // faces of the copper without its skin
+        let peel = |b: &Bar| skin.map_or(0.0, |d| d.min(0.25 * self.bands[b.band].0));
+        if lossy {
+            level.extend(bars.iter().flat_map(|b| [z[b.band] + peel(b), z[b.band + 1] - peel(b)]));
         }
         level.sort_by(f64::total_cmp);
         level.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
@@ -247,7 +277,7 @@ impl Section {
         // and, without insulation, what field from outside ends on it: one line of it for each mm of width
         let above = self.coat.iter().any(|c| c.1);
         let below = self.coat.iter().any(|c| !c.1);
-        let charges = |er: &dyn Fn(usize, usize) -> f64| -> (Vec<Vec<f64>>, Vec<f64>) {
+        let charges = |own: &[usize], er: &dyn Fn(usize, usize) -> f64| -> (Vec<Vec<f64>>, Vec<f64>) {
             let mut a = ROOM.take();
             a.clear();
             a.resize(nx * nz * (nz + 1), 0.0);
@@ -310,10 +340,23 @@ impl Section {
             ROOM.set(m.a);
             (q, open)
         };
-        let (c, _) = charges(&|i, k| er[i * (nz - 1) + k]);
-        let (empty, open) = charges(&|_, _| 1.0);
-        let l = inverse(empty).into_iter().map(|r| r.into_iter().map(|v| v * MU0 * EPS0).collect()).collect();
-        Lines { c, l, open }
+        let (c, _) = charges(&own, &|i, k| er[i * (nz - 1) + k]);
+        let (empty, open) = charges(&own, &|_, _| 1.0);
+        let l: Vec<Vec<f64>> = inverse(empty).into_iter().map(|r| r.into_iter().map(|v| v * MU0 * EPS0).collect()).collect();
+        let more = skin.map(|d| {
+            let mut bare = vec![FREE; nx * nz];
+            for b in &bars {
+                let side = |x: f64, to: f64| if x.abs() > self.half * (1.0 - 1e-9) || 2.5 * d >= b.x1 - b.x0 { x } else { snap(to) };
+                let (i0, i1) = (near(&gx, side(b.x0, b.x0 + d)), near(&gx, side(b.x1, b.x1 - d)));
+                let (k0, k1) = (near(&gz, z[b.band] + peel(b)), near(&gz, z[b.band + 1] - peel(b)));
+                for i in i0..=i1 {
+                    bare[i * nz + k0..=i * nz + k1].fill(b.line);
+                }
+            }
+            let m = inverse(charges(&bare, &|_, _| 1.0).0);
+            (0..n_lines).map(|i| (0..n_lines).map(|j| (m[i][j] * EPS0 - l[i][j] / MU0) / (d * 1e-3)).collect()).collect()
+        });
+        (Lines { c, l, open }, more)
     }
 }
 
@@ -363,6 +406,25 @@ mod tests {
         (1..4).for_each(|b| bars.extend(wall(b)));
         let s = Section { half: 1.2, bands: vec![(0.2, 1.0), (0.5, 1.0), (1.0, 1.0), (0.5, 1.0), (0.2, 1.0)], bars, ..Default::default() };
         near("square coax C/ε₀", s.solve(FINE).c[0][0] / EPS0, 10.2341, 0.015);
+    }
+
+    /// The skin's resistance: between wide plates as by hand, and in a square tube, where 4w/g + 2.2341 is the capacitance.
+    #[test]
+    fn resistance_of_the_skin() {
+        let wall = |band| [Bar { x0: -1.2, x1: -1.0, band, line: 0 }, Bar { x0: 1.0, x1: 1.2, band, line: 0 }];
+        let mut bars = vec![Bar { x0: -1.2, x1: 1.2, band: 0, line: 0 }, Bar { x0: -1.2, x1: 1.2, band: 4, line: 0 }, Bar { x0: -0.5, x1: 0.5, band: 2, line: 1 }];
+        (1..4).for_each(|b| bars.extend(wall(b)));
+        // the walls end at the edge of the picture: their outer skin is not looked at
+        let s = Section { half: 1.2, bands: vec![(0.2, 1.0), (0.5, 1.0), (1.0, 1.0), (0.5, 1.0), (0.2, 1.0)], bars, ..Default::default() };
+        let l = |w: f64, g: f64| 1.0 / (4.0 * w / g + 2.2341);
+        let d = 1e-6;
+        let want = (l(1.0 - 2.0 * d, 0.5 + 2.0 * d) - l(1.0, 0.5)) / d * 1e3;
+        near("square tube [1/m]", s.solve_lossy(FINE).1[0][0], want, 0.04);
+        // a wide strip over a plane: 1/w on each side, and a little at the edges
+        let s = Section { half: 12.0, bands: vec![(0.035, 1.0), (0.1, 1.0), (0.035, 1.0), (3.0, 1.0)], bars: vec![Bar { x0: -12.0, x1: 12.0, band: 0, line: 0 }, Bar { x0: -4.0, x1: 4.0, band: 2, line: 1 }], ..Default::default() };
+        let m = s.solve_lossy(FINE).1[0][0];
+        println!("wide strip {m} against {}", 2.0 / 8e-3);
+        assert!((0.9..1.05).contains(&(m / (2.0 / 8e-3))));
     }
 
     /// Flat strips midway between two planes: Cohn's exact results.

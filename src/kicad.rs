@@ -107,6 +107,7 @@ impl Sx {
 
 pub mod bend;
 mod caps;
+mod channel;
 mod copper;
 mod cut;
 mod draw;
@@ -114,8 +115,10 @@ mod kinds;
 mod loops;
 pub mod dc;
 pub mod emissions;
+pub mod eyes;
 pub mod power;
 mod rates;
+mod route;
 mod section;
 pub mod signals;
 pub mod supply;

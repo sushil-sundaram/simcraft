@@ -37,6 +37,7 @@ pub enum BoardView {
     #[default]
     Power,
     Signals,
+    Eyes,
     Supply,
     Emissions,
     /// Direct current in one net between two pads.

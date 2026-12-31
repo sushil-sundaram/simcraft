@@ -63,6 +63,8 @@ fn by_name(net: &str, kind: &Kind) -> Option<Rate> {
         "I²C" => (0.4, 0.4),
         "crystal" => (16.0, 16.0),
         "memory" => (400.0, 800.0),
+        // picks a chip and holds still while the data runs
+        "fast bus" if any(&["CS", "CSN", "NCS", "CE", "NCE", "SS", "NSS"]) => (1.0, 1.0),
         "fast bus" if any(&["RGMII", "GMII"]) => (125.0, 250.0),
         "fast bus" => (50.0, 50.0),
         _ if any(&["MCLK"]) => (12.288, 10.0),
@@ -80,6 +82,12 @@ fn by_name(net: &str, kind: &Kind) -> Option<Rate> {
     Some(Rate { mega: if clock { fast } else { slow }, clock, rise: None, volts: None, sure: false, why })
 }
 
+/// Chips whose USB port runs at 12 Mbit/s.
+const FULL_SPEED: [&str; 39] = [
+    "FT220X", "FT221X", "FT230X", "FT231X", "FT232R", "FT234X", "FT240X", "FT245R", "CH340", "CH330", "CH9102", "CP210", "PL2303", "MCP2221", "MCP2200", "RP2040", "RP2350", "ESP32-S2", "ESP32-S3", "ESP32-C3", "ESP32-C6", "NRF52", "NRF53", "ATSAMD", "SAMD21", "SAMD51",
+    "STM32F0", "STM32F1", "STM32F3", "STM32F4", "STM32G0", "STM32G4", "STM32L", "STM32WB", "ATMEGA", "CH32V203", "CH32X035", "MAX3421", "PIC18",
+];
+
 /// Rates of the nets of a board. `supply`: tells grounds and supplies.
 pub fn rates(b: &BoardNets, nets: &[(String, Kind)], supply: impl Fn(&str) -> bool) -> HashMap<String, Rate> {
     // ---- crystals and oscillators say it themselves
@@ -91,9 +99,11 @@ pub fn rates(b: &BoardNets, nets: &[(String, Kind)], supply: impl Fn(&str) -> bo
         }
         let Some(mega) = megahertz(&f.value).or_else(|| megahertz(&f.number)) else { continue };
         let on: Vec<&str> = b.pads.iter().filter(|p| p.reference == f.reference).filter_map(|p| p.net.as_deref()).filter(|n| !n.is_empty() && !is_ground(n)).collect();
+        // where the pins say what they are, only the output has the clock, and not what steers it
+        let out: Vec<&str> = b.pads.iter().filter(|p| p.reference == f.reference && ["output", "tri_state"].iter().any(|k| p.kind.starts_with(k))).filter_map(|p| p.net.as_deref()).collect();
         // with a supply of its own it is an oscillator, and its edges are those of logic; a bare crystal swings gently
         let own = on.iter().any(|n| supply(n));
-        for n in on.into_iter().filter(|n| !supply(n)) {
+        for n in on.into_iter().filter(|n| !supply(n) && (out.is_empty() || out.contains(n))) {
             let (rise, volts, what) = if own { (None, None, "oscillator") } else { (Some(250.0 / mega), Some(1.0), "crystal") };
             timed.insert(n, Rate { mega, clock: true, rise, volts, sure: true, why: format!("{what} {} ({})", f.reference, f.value) });
         }
@@ -109,6 +119,7 @@ pub fn rates(b: &BoardNets, nets: &[(String, Kind)], supply: impl Fn(&str) -> bo
     }
     timed.extend(behind);
     // ---- the switching side of a regulator: a coil hangs on it
+    let plain: HashMap<&str, &str> = b.board.footprints.iter().filter(|f| f.fitted && is_chip(&f.reference)).filter(|f| { let v = format!("{} {}", f.value, f.number).to_uppercase(); FULL_SPEED.iter().any(|w| v.contains(w)) }).map(|f| (f.reference.as_str(), f.value.as_str())).collect();
     let coils: HashSet<&str> = b.pads.iter().filter(|p| letters(&p.reference) == "L").filter_map(|p| p.net.as_deref()).collect();
     nets.iter()
         .filter_map(|(n, kind)| {
@@ -132,6 +143,12 @@ pub fn rates(b: &BoardNets, nets: &[(String, Kind)], supply: impl Fn(&str) -> bo
             far.for_each(|q| driven |= q.iter().any(acts) || plugs(&q) > 0);
             if kind.what == "ordinary logic" && !driven {
                 return None;
+            }
+            if kind.what == "USB 2" {
+                let behind = parts.iter().filter(|p| letters(p) == "R").filter_map(|p| other_net(b, p, n)).flat_map(|m| b.parts_on(m));
+                if let Some((chip, value)) = parts.iter().copied().chain(behind).find_map(|p| plain.get_key_value(p)) {
+                    return Some((n.clone(), Rate { mega: 12.0, clock: false, rise: Some(10.0), volts: Some(3.3), sure: false, why: format!("USB of {chip} ({value})") }));
+                }
             }
             Some((n.clone(), by_name(n, kind)?))
         })
