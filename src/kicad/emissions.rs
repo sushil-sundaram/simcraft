@@ -847,7 +847,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Emissions> {
         };
         let guess = if r.rate.sure { "" } else { ", a guess" };
         let help = remedy(r, ask.class, &cables).map_or(String::new(), |h| format!("; {h}"));
-        spots.push(Spot { at: r.at.0, layer: if matches!(t.way, Way::Out(_)) { None } else { Some(r.at.1) }, text: format!("{} ({speed}{guess}): {:.0} dB over the limit at {}: {how}{help}", title(r), r.over.max(1.0), hertz(t.f)), hot: r.rate.sure && certain && r.over > 6.0 });
+        spots.push(Spot { at: r.at.0, layer: if matches!(t.way, Way::Out(_)) { None } else { Some(r.at.1) }, text: format!("{} ({speed}{guess}): {:.0} dB over the limit at {}: {how}{help}", title(r), r.over.max(1.0), hertz(t.f)), hot: r.rate.sure && certain && r.over > 6.0, grade: 10f64.powf(r.over / 20.0), sure: r.rate.sure && certain });
     }
     if loud > LISTED {
         warnings.push(format!("{} more nets over the limit are not listed", loud - LISTED));

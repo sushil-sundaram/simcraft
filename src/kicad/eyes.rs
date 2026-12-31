@@ -938,8 +938,9 @@ fn eye_of(l: &Link, m: &Maker, cables: &HashSet<String>, near_by: &super::signal
         if help.is_empty() { String::new() } else { format!("; {help}") },
     ) };
     // a guess alone is no reason to change a board
-    let hot = margin < 0.8 && (kind.sure || l.rate.sure);
-    Ok((row, Spot { at, layer, text, hot }))
+    let sure = kind.sure || l.rate.sure;
+    let grade = if row.ok() { row.over / BEYOND } else { 1.0 / margin.max(0.0) };
+    Ok((row, Spot { at, layer, text, hot: margin < 0.8 && sure, grade, sure }))
 }
 
 impl Eyes {

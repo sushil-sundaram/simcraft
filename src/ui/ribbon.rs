@@ -295,6 +295,9 @@ impl SimApp {
                 let board = self.core.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pcb_path();
                 if let Some(path) = board {
                     group(ui, &p, "PCB", |ui| {
+                        if tool(ui, &p, "✔", "Check all", Some(p.accent), true) {
+                            self.open_board(BoardView::All);
+                        }
                         if tool(ui, &p, "⚡", "Power", Some(p.ok), true) {
                             self.open_board(BoardView::Power);
                         }

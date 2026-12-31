@@ -102,15 +102,17 @@ press **B** (fill all zones) and save first.
    corners), and the tracks carrying the most current with their **IPC-2221 temperature rise** —
    orange above 10 °C, red above 20 °C. *Width for 10 °C* is the width IPC-2221 recommends.
 
-8. For all chips at once, open **SOLVE ▸ PCB ▸ Power**: look over the currents SimCraft filled in, press
+8. To check everything at once, press **SOLVE ▸ PCB ▸ Check all**. The list on the right has all problems, the worst
+   first, and **Open** shows one in the check it comes from. Steps 9 to 13 go through those checks one by one.
+9. For all chips at once, open **SOLVE ▸ PCB ▸ Power**: look over the currents SimCraft filled in, press
    **Check power** and click the numbered weak spots.
-9. **SOLVE ▸ PCB ▸ Signals** shows the impedance of every track and how much neighbours disturb each other. Pick a
+10. **SOLVE ▸ PCB ▸ Signals** shows the impedance of every track and how much neighbours disturb each other. Pick a
    net in the list to correct what SimCraft took for it, and enter your board maker's insulation thickness.
-10. **SOLVE ▸ PCB ▸ Supply noise** shows how steady each chip's supply stays when its current jumps. Pick a chip to see its
+11. **SOLVE ▸ PCB ▸ Supply noise** shows how steady each chip's supply stays when its current jumps. Pick a chip to see its
     curve and its capacitors: blue ones reach it quickly, red ones are too far away to help.
-11. **SOLVE ▸ PCB ▸ EMI** estimates how much radio noise the board makes. First correct the list of cables, then
+12. **SOLVE ▸ PCB ▸ EMI** estimates how much radio noise the board makes. First correct the list of cables, then
     click the numbered weak spots to see which signal is loud and why.
-12. **SOLVE ▸ PCB ▸ Eyes** shows whether fast signals such as USB or HDMI arrive cleanly. Pick one to see its eye: the
+13. **SOLVE ▸ PCB ▸ Eyes** shows whether fast signals such as USB or HDMI arrive cleanly. Pick one to see its eye: the
     orange line is what is left at worst, and it must stay outside the red shape.
 
 **Try next:** widen a hot track in KiCad, save, re-import and compare. For the board's real

@@ -386,6 +386,10 @@ pub struct Spot {
     pub layer: Option<usize>,
     pub text: String,
     pub hot: bool,
+    /// How far past its limit, as a factor: 1 is just at it. So the spots of different checks can be put in one order.
+    pub grade: f64,
+    /// It does not rest on a mere guess of an input.
+    pub sure: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -891,6 +895,15 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
     let mut worst: Option<(f64, String, String)> = None;
     let mut worst_mv = 0.0f64;
     let mut out_rails = Vec::new();
+    // rails whose current is a guess in part, their own or that of a rail they feed
+    let mut shaky: Vec<bool> = rails.iter().map(|r| r.why.iter().flatten().any(|w| w.starts_with(How::Guess.name()))).collect();
+    for _ in 0..rails.len() {
+        for i in 0..rails.len() {
+            shaky[i] = shaky[i] || rails[i].loads.iter().filter(|l| l.2.is_none()).any(|l| (0..rails.len()).any(|q| q != i && shaky[q] && (rails[q].regulator == l.0 || b.pads[rails[q].source[0]].reference == l.0)));
+        }
+    }
+    let sure = |net: usize| shaky.get(net).map_or(!shaky.contains(&true), |s| !s);
+    let centre = |pads: &[usize]| pads.iter().map(|p| b.to_board(b.pads[*p].centre)).fold([0.0; 2], |s, p| [s[0] + p[0] / pads.len() as f64, s[1] + p[1] / pads.len() as f64]);
     for (i, r) in rails.iter().enumerate() {
         // the ground that the rail's voltage is measured from: behind links, that of the part that makes it
         let mut maker = i;
@@ -902,6 +915,7 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
         for ((((part, pads, given), a), d), why) in r.loads.iter().zip(&amps[i]).zip(&drops[i]).zip(&r.why) {
             let Some(d) = d else {
                 ok = false;
+                spots.push(Spot { at: centre(pads), layer: None, text: format!("{part} on {}: no copper joins it to {}, which feeds it (a missing track, or a zone that is not filled)", r.net, b.pads[r.source[0]].reference), hot: true, grade: f64::INFINITY, sure: true });
                 loads.push(json!({"part": part, "amps": float(*a), "estimate": why, "joined": false}));
                 continue;
             };
@@ -917,8 +931,7 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
             }
             if fine == Some(false) {
                 ok = false;
-                let c = pads.iter().map(|p| b.to_board(b.pads[*p].centre)).fold([0.0; 2], |s, p| [s[0] + p[0] / pads.len() as f64, s[1] + p[1] / pads.len() as f64]);
-                spots.push(Spot { at: c, layer: None, text: format!("{part} gets {:.3} V of {} V on {}", r.volts.unwrap_or(0.0) - all, float(r.volts.unwrap_or(0.0)), r.net), hot: true });
+                spots.push(Spot { at: centre(pads), layer: None, text: format!("{part} gets {:.3} V of {} V on {}", r.volts.unwrap_or(0.0) - all, float(r.volts.unwrap_or(0.0)), r.net), hot: true, grade: percent.unwrap_or(0.0) / ask.max_drop_percent, sure: sure(i) });
             }
             loads.push(json!({
                 "part": part, "amps": float(*a), "amps_worked_out": given.is_none(), "estimate": why, "joined": true, "pads": pads.len(),
@@ -930,10 +943,10 @@ fn check_on(b: &BoardNets, ask: &Ask, laminate_k: f64, prog: Progress) -> Result
     }
     let long = |t: &&Track| t.length >= SHORT_MM;
     for t in tracks.iter().filter(long).filter(|t| t.rise > WARM).take(12) {
-        spots.push(Spot { at: t.at, layer: Some(t.layer), text: format!("{}: {:.2} A in a {:.2} mm track, about {:.0} °C hotter; {:.2} mm wide keeps it to 10 °C", solved[t.net].0, t.amps, t.width, t.rise, ipc2221_width(t.amps, board.layers[t.layer].1, WARM, outer(t.layer))), hot: t.rise > HOT });
+        spots.push(Spot { at: t.at, layer: Some(t.layer), text: format!("{}: {:.2} A in a {:.2} mm track, about {:.0} °C hotter; {:.2} mm wide keeps it to 10 °C", solved[t.net].0, t.amps, t.width, t.rise, ipc2221_width(t.amps, board.layers[t.layer].1, WARM, outer(t.layer))), hot: t.rise > HOT, grade: t.rise / WARM, sure: sure(t.net) });
     }
     for v in vias.iter().filter(|v| v.4 > WARM).take(8) {
-        spots.push(Spot { at: v.1, layer: None, text: format!("{}: {:.2} A in one via or hole ({:.2} mm drill), about {:.0} °C hotter; add more beside it", solved[v.0].0, v.3, v.2, v.4), hot: v.4 > HOT });
+        spots.push(Spot { at: v.1, layer: None, text: format!("{}: {:.2} A in one via or hole ({:.2} mm drill), about {:.0} °C hotter; add more beside it", solved[v.0].0, v.3, v.2, v.4), hot: v.4 > HOT, grade: v.4 / WARM, sure: sure(v.0) });
     }
     if spots.iter().any(|s| s.hot) {
         ok = false;

@@ -4,6 +4,7 @@
 use super::SimApp;
 use super::power::{Job, MapView, color_bar, tag, take};
 use super::theme::{Pal, primary};
+use crate::kicad::checkup::Check;
 use crate::kicad::signals::{Row, Show, Signals};
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, vec2};
 use serde_json::{Value, json};
@@ -43,6 +44,17 @@ impl Default for SignalsUi {
 }
 
 impl SignalsUi {
+    /// What was typed for this board, as its tool takes it; None: the window has not been open for it.
+    pub(super) fn typed(&self, path: &str) -> Option<Value> {
+        (self.path == path).then(|| self.question())
+    }
+    pub(super) fn is_changed(&self) -> bool {
+        self.changed
+    }
+    /// All checks ran, this one among them.
+    pub(super) fn checked(&mut self) {
+        (self.changed, self.error) = (false, None);
+    }
     /// Settings of an earlier check of this board.
     fn fill(&mut self, old: &Value) {
         for (net, v) in old["nets"].as_object().into_iter().flatten() {
@@ -120,6 +132,12 @@ impl SimApp {
         }
         if let Some(r) = take(&mut self.signals.job) {
             self.signals.error = r.err();
+        }
+        if let Some(r) = result.as_ref().filter(|_| self.signals.path == path)
+            && let Some(i) = self.opened(Check::Signals)
+        {
+            self.signals.seen = Arc::as_ptr(r) as usize;
+            self.show_signals_spot(r, i);
         }
         if self.signals.job.is_some() || self.signals.path != path {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
@@ -329,6 +347,17 @@ impl SimApp {
         });
     }
 
+    /// Bring a weak spot into sight.
+    fn show_signals_spot(&mut self, r: &Signals, i: usize) {
+        let Some(s) = r.spots.get(i) else { return };
+        let m = &mut self.signals;
+        if let Some(l) = s.layer {
+            m.layer = l;
+            m.row = r.near(l, s.at, 0.05).and_then(|s| r.row_index(s.net));
+        }
+        m.at.go_to(s.at);
+    }
+
     fn signals_answer(&mut self, ui: &mut egui::Ui, r: &Arc<Signals>, p: &Pal) {
         let a = &r.answer;
         if a["ok"] == json!(true) {
@@ -350,12 +379,7 @@ impl SimApp {
             for (i, s) in r.spots.iter().enumerate() {
                 let t = RichText::new(format!("{}  {}", i + 1, s.text)).color(if s.hot { p.err } else { p.warn });
                 if ui.add(egui::Label::new(t).sense(egui::Sense::click()).wrap()).on_hover_text("Show it on the map").clicked() {
-                    let m = &mut self.signals;
-                    if let Some(l) = s.layer {
-                        m.layer = l;
-                        m.row = r.near(l, s.at, 0.05).and_then(|s| r.row_index(s.net));
-                    }
-                    m.at.go_to(s.at);
+                    self.show_signals_spot(r, i);
                 }
             }
         }

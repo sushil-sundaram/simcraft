@@ -4,6 +4,7 @@
 use super::SimApp;
 use super::power::{Job, MapView, color_bar, tag, take};
 use super::theme::{Pal, primary};
+use crate::kicad::checkup::Check;
 use crate::kicad::supply::{Cap, FROM, Row, Supply, hertz, ohm};
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, vec2};
 use serde_json::{Value, json};
@@ -59,6 +60,17 @@ fn written(own: &Own, keys: [&str; 3]) -> Value {
 }
 
 impl SupplyUi {
+    /// What was typed for this board, as its tool takes it; None: the window has not been open for it.
+    pub(super) fn typed(&self, path: &str) -> Option<Value> {
+        (self.path == path).then(|| self.question())
+    }
+    pub(super) fn is_changed(&self) -> bool {
+        self.changed
+    }
+    /// All checks ran, this one among them.
+    pub(super) fn checked(&mut self) {
+        (self.changed, self.error) = (false, None);
+    }
     /// Settings of an earlier check of this board.
     fn fill(&mut self, old: &Value) {
         for (net, parts) in old["amps"].as_object().into_iter().flatten() {
@@ -152,6 +164,12 @@ impl SimApp {
         }
         if let Some(r) = take(&mut self.supply.job) {
             self.supply.error = r.err();
+        }
+        if let Some(r) = result.as_ref().filter(|_| self.supply.path == path)
+            && let Some(i) = self.opened(Check::Supply)
+        {
+            self.supply.seen = Arc::as_ptr(r) as usize;
+            self.show_supply_spot(r, i);
         }
         if self.supply.job.is_some() || self.supply.path != path {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
@@ -380,6 +398,13 @@ impl SimApp {
         };
     }
 
+    /// Bring a weak spot into sight.
+    fn show_supply_spot(&mut self, r: &Supply, i: usize) {
+        let Some(s) = r.spots.get(i) else { return };
+        self.supply.choose(r, r.spot_rows[i]);
+        self.supply.at.go_to(s.at);
+    }
+
     fn supply_answer(&mut self, ui: &mut egui::Ui, r: &Arc<Supply>, p: &Pal) {
         let a = &r.answer;
         if a["ok"] == json!(true) {
@@ -401,8 +426,7 @@ impl SimApp {
             for (i, s) in r.spots.iter().enumerate() {
                 let t = RichText::new(format!("{}  {}", i + 1, s.text)).color(if s.hot { p.err } else { p.warn });
                 if ui.add(egui::Label::new(t).sense(egui::Sense::click()).wrap()).on_hover_text("Show it on the map").clicked() {
-                    self.supply.choose(r, r.spot_rows[i]);
-                    self.supply.at.go_to(s.at);
+                    self.show_supply_spot(r, i);
                 }
             }
         }
