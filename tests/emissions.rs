@@ -101,9 +101,21 @@ fn what_must_follow_from_the_physics() {
     assert!(way(&none, "/CLK") != "cable");
     let a = check(&c, json!({"path": b, "nets": {"/CLK": base}, "class": "A"}));
     assert!(over(&a, "/CLK") < over(&r, "/CLK") - 7.0);
-    // between two grounds the same track is quiet
-    let deep = check(&c, json!({"path": clock("inner", "In2.Cu", &[plane("B.Cu")]), "nets": {"/CLK": {"mhz": 50, "rise_ns": 1, "volts": 3.3}}}));
-    assert!(over(&deep, "/CLK") < over(&r, "/CLK") - 40.0, "{} against {}", over(&deep, "/CLK"), over(&r, "/CLK"));
+    // between two grounds the same track is quieter, but its vias still drive the space between them
+    let deep = |name: &str, mhz: f64, more: &[String]| check(&c, json!({"path": clock(name, "In2.Cu", &[&[plane("B.Cu")], more].concat()), "nets": {"/CLK": {"mhz": mhz, "rise_ns": 1, "volts": 3.3}}}));
+    let beside = [20.0, 100.0].map(|x| [(-2, 0), (2, 0), (0, -2), (0, 2)].map(|(a, b)| format!(r#"(via (at {} {}) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net_name "GND"))"#, x + a as f64, 20 + b))).concat();
+    // ground vias all around its own keep that in at most frequencies. Not at all: they shift the resonances, and the worst line
+    // of this symmetric board is no better, as the track's two ends happen to cancel its own resonance
+    let (open, kept) = (deep("open", 5.0, &[]), deep("kept", 5.0, &beside));
+    let level = |r: &Value| r["spectrum"].as_array().unwrap().iter().filter(|p| f(&p[0]) > 200.0).map(|p| f(&p[1])).collect::<Vec<f64>>();
+    let mut less: Vec<f64> = level(&open).iter().zip(level(&kept)).map(|(a, b)| a - b).collect();
+    less.sort_by(f64::total_cmp);
+    println!("ground vias take off {:.1} to {:.1} dB, half of the time {:.1} or more", less[0], less[less.len() - 1], less[less.len() / 2]);
+    assert!(less[less.len() / 2] > 10.0);
+    let deep = deep("inner", 50.0, &[]);
+    assert_eq!(way(&deep, "/CLK"), "space between planes");
+    assert_eq!(net(&deep, "/CLK")["worst"]["way"]["planes"], json!(["In1.Cu", "B.Cu"]));
+    assert!(over(&deep, "/CLK") < over(&r, "/CLK") - 15.0, "{} against {}", over(&deep, "/CLK"), over(&r, "/CLK"));
     assert_eq!(f(&net(&deep, "/CLK")["open_length_mm"]), 0.0);
     assert!(f(&net(&r, "/CLK")["open_length_mm"]) > 75.0);
 }

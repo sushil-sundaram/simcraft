@@ -6,11 +6,13 @@
 //! * How much each stretch of track has to do with the outside comes from its cross-section (`section`): the width of bare
 //!   plane that would catch as many field lines. Between planes it is nothing. It gives the moments that radiate directly,
 //!   and the share of the current of the whole board that flows in the track.
+//! * Signals between planes get out by their vias: those drive the space between the planes, whose edges radiate (`cavity`).
 //! * That share, by reciprocity, is the voltage with which the track drives board and cable against each other as an antenna:
 //!   the "imbalance difference" of Hubing and Su. Its antenna formulas are those of the Clemson University emission
 //!   calculators (CVEL-13-045, CVEL-13-051): 37 Ω and the cable as long, and lying, as is worst.
 //! * What a net is, how often it switches and what cables there are is estimated (`kinds`, `rates`) unless given.
 
+use super::cavity::{Cavities, Pass};
 use super::copper::BoardNets;
 use super::power::{Picture, Spot, disc, is_chip, is_ground, letters, other_net};
 use super::rates::{self, Cable, Rate};
@@ -129,6 +131,8 @@ pub enum Way {
     Track,
     /// The board as an antenna by itself.
     Board,
+    /// Its vias drive the space between two planes, by the layers of those, and the planes' edges radiate.
+    Planes(usize, usize),
     /// Board against a cable, by its number.
     Cable(usize),
     /// One cable against another.
@@ -239,6 +243,8 @@ struct Net {
     load: Option<f64>,
     /// Cables that it leaves on, unshielded: cable, distance from the driver.
     out: Vec<(usize, f64)>,
+    /// Where its current passes between planes, how far from the driver, and the place.
+    passes: Vec<(Pass, f64, P2)>,
 }
 impl Net {
     /// Voltage, its change per mm and current at a distance from the driver, for 1 V of the source.
@@ -364,6 +370,15 @@ fn distances(pieces: &[cut::Piece], from: P2, vias: &[(P2, f64)], pads: &[(P2, f
     ends.iter().map(|e| (way[e.0], way[e.1])).collect()
 }
 
+/// What meets at a via or plated hole: layer, distance from the driver there, and at the other end of what goes on from it.
+type Meets = (usize, f64, f64);
+/// The way of a signal's current through a via: from what comes from the driver to what leads farthest.
+fn through(meets: &[Meets]) -> Option<(usize, usize, f64)> {
+    let up = meets.iter().min_by(|a, b| a.2.total_cmp(&b.2))?;
+    let down = meets.iter().max_by(|a, b| a.2.total_cmp(&b.2))?;
+    (up.0 != down.0).then_some((up.0, down.0, up.1))
+}
+
 /// Amplitude of a signal of 1 V at a frequency, as a receiver sees it, but for its edges.
 fn strength(r: &Rate, f: f64) -> f64 {
     let rate = r.mega * 1e6;
@@ -417,17 +432,24 @@ fn db(e: f64) -> f64 {
 /// A signal, ready for `ways`: its halves with their signs, and what it puts on others.
 struct Lot<'a> {
     halves: Vec<(&'a Net, f64)>,
-    rate: &'a Rate,
+    rate: Rate,
     rise: f64,
     volts: f64,
     /// Nets that leave on a cable and take up its noise: net, cable, sum of coefficient times delay [s], largest coefficient.
     onto: Vec<(usize, usize, f64, f64)>,
 }
 
+impl Lot<'_> {
+    /// Voltage of its driver at a frequency [V].
+    fn amplitude(&self, f: f64) -> f64 {
+        self.volts * strength(&self.rate, f) * edge(self.rise * 1e-9, f)
+    }
+}
+
 /// Field of one signal at one frequency by each way out, loudest first.
 fn ways(lot: &Lot, f: f64, antennas: &[Antenna], cables: &[Cable], middle: P2) -> Vec<(Way, f64)> {
     let k = TAU * f / LIGHT; // 1/m
-    let amp = lot.volts * strength(lot.rate, f) * edge(lot.rise * 1e-9, f);
+    let amp = lot.amplitude(f);
     let mut drive = vec![C(0.0, 0.0); antennas.len()];
     // moments for each direction of view: electric (up), magnetic (x and y)
     let views: Vec<[f64; 3]> = [0.0f64, 30.0, 60.0].iter().flat_map(|up| (0..12).map(move |a| (up.to_radians(), a as f64 * PI / 6.0))).map(|(u, a)| [u.cos() * a.cos(), u.cos() * a.sin(), u.sin()]).collect();
@@ -627,6 +649,8 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Emissions> {
         let given = own.get(&i).or_else(|| own.get(&partner[i]?)).and_then(|o| o.mhz);
         given.map_or(rate_of(i).is_some() || partner[i].is_some_and(|q| rate_of(q).is_some()), |v| v > 0.0) && kinds[i].is_some()
     }).collect();
+    let cavities = Cavities::find(b, wiring, &all.stack);
+    let turned: std::collections::HashSet<&str> = board.footprints.iter().filter(|f| f.bottom).map(|f| f.reference.as_str()).collect();
     let nets: Vec<Option<Net>> = (0..nn).into_par_iter().map(|i| {
         // nets that leave on a cable count too, for what others put on them
         kinds[i].as_ref()?;
@@ -694,7 +718,37 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Emissions> {
             let k = (0..pieces.len()).flat_map(|k| [(pieces[k].a, way[k].0), (pieces[k].b, way[k].1)]).min_by(|p, q| (p.0[0] - at[0]).hypot(p.0[1] - at[1]).total_cmp(&(q.0[0] - at[0]).hypot(q.0[1] - at[1])))?;
             Some((*c, k.1))
         }).collect();
-        Some(Net { elements, fills: fills.get(&names[i]).cloned().unwrap_or_default(), z, slow, long, source: DRIVER + series, load: kind.target.is_none().then_some(INPUT * inputs.max(1) as f64), out: plugs })
+        // where it changes layers: tracks, and the pads of parts on their side of the board
+        let side = |p: usize| if b.pads[p].drill.is_none() { b.pads[p].layers[0] } else if turned.contains(b.pads[p].reference.as_str()) { board.layers.len() - 1 } else { 0 };
+        let holes = pads.iter().zip(&near).filter(|(p, _)| b.pads[**p].drill.is_some()).map(|(_, n)| *n);
+        let mut passes = Vec::new();
+        for (at, r) in vias.get(&names[i]).into_iter().flatten().copied().chain(holes) {
+            let off = |p: P2| (p[0] - at[0]).hypot(p[1] - at[1]);
+            let mut meets: Vec<Meets> = Vec::new();
+            for (p, w) in pieces.iter().zip(&way) {
+                let t = (((at[0] - p.a[0]) * (p.b[0] - p.a[0]) + (at[1] - p.a[1]) * (p.b[1] - p.a[1])) / p.length().powi(2)).clamp(0.0, 1.0);
+                if off(p.a) <= r {
+                    meets.push((p.layer, w.0, w.1));
+                } else if off(p.b) <= r {
+                    meets.push((p.layer, w.1, w.0));
+                } else if off(p.at(t)) <= 0.5 * p.w {
+                    let s = w.0 + t * (w.1 - w.0);
+                    meets.extend([(p.layer, s, w.0), (p.layer, s, w.1)]);
+                }
+            }
+            let s = meets.iter().map(|m| m.1).fold(f64::INFINITY, f64::min);
+            if !s.is_finite() {
+                continue;
+            }
+            for (p, _) in pads.iter().zip(&near).filter(|(_, n)| off(n.0) <= r.max(n.1)) {
+                // the driver's before all, that of another part behind this place, but nearer than tracks that go on
+                meets.push((side(*p), s, if Some(*p) == driver { -1.0 } else { s + 1e-3 }));
+            }
+            if let Some((from, to, s)) = through(&meets) {
+                passes.extend(cavities.passes(&all.stack, at, from, to).into_iter().map(|p| (p, s, at)));
+            }
+        }
+        Some(Net { passes, elements, fills: fills.get(&names[i]).cloned().unwrap_or_default(), z, slow, long, source: DRIVER + series, load: kind.target.is_none().then_some(INPUT * inputs.max(1) as f64), out: plugs })
     }).collect();
 
     // ---- what couples onto the nets that leave on a cable
@@ -713,7 +767,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Emissions> {
     // ---- row by row
     prog.report(0.93, "fields of every signal")?;
     let heads: Vec<usize> = (0..nn).filter(|i| kinds[*i].is_some() && live[*i] && first(*i) == *i).collect();
-    let mut rows: Vec<(Row, Vec<usize>)> = heads.par_iter().filter_map(|&i| {
+    let lots: Vec<(usize, Lot, String, [bool; 3])> = heads.par_iter().filter_map(|&i| {
         let (k, volts, swing_from, _) = kinds[i].clone()?;
         let both: Vec<usize> = [Some(i), partner[i]].into_iter().flatten().collect();
         let mine = both.iter().find_map(|n| own.get(n));
@@ -742,11 +796,50 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Emissions> {
                 onto.push((v, *c, part * (p.0 - q.0).abs(), part * (p.1 - q.1).abs()));
             }
         }
-        let lot = Lot { halves, rate: &rate, rise, volts, onto };
+        Some((i, Lot { halves, rate, rise, volts, onto }, swing_from, given))
+    }).collect();
+
+    // ---- by the space between planes: the middle of each band stands for all of it, as resonances shift with the laminate
+    let passes = |lot: &Lot| lot.halves.iter().map(|h| h.0.passes.len()).sum::<usize>();
+    let deep: Vec<usize> = (0..lots.len()).filter(|i| passes(&lots[*i].1) > 0).collect();
+    let ratio = (TO / FROM).powf(1.0 / BANDS as f64);
+    let mut between: Vec<HashMap<usize, (f64, usize)>> = vec![HashMap::new(); lots.len()];
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let found: Vec<Vec<(usize, usize, f64, usize)>> = (0..BANDS).into_par_iter().map(|band| {
+        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        prog.report(0.93 + 0.06 * n as f64 / BANDS as f64, "between the planes")?;
+        let here: Vec<(usize, f64)> = deep.iter().filter_map(|i| Some((*i, lines(&lots[*i].1.rate).into_iter().find(|l| l.0 == band)?.1))).collect();
+        if here.is_empty() {
+            return Ok(vec![]);
+        }
+        let amps: Vec<Vec<(Pass, C)>> = here.iter().map(|(i, f)| {
+            let (lot, f) = (&lots[*i].1, *f);
+            lot.halves.iter().flat_map(|(net, sign)| {
+                let wave = net.wave(f);
+                net.passes.iter().map(move |p| (p.0, wave(p.1).1 * C(sign * lot.amplitude(f), 0.0))).collect::<Vec<_>>()
+            }).collect()
+        }).collect();
+        // the floor of the test site doubles it at most
+        Ok(cavities.fields(FROM * ratio.powf(band as f64 + 0.5), &amps).into_iter().zip(&here).map(|((e, k), (i, _))| (*i, band, 2.0 * e / 2f64.sqrt(), k)).collect())
+    }).collect::<Result<_>>()?;
+    for (i, band, e, k) in found.into_iter().flatten() {
+        between[i].insert(band, (e, k));
+    }
+
+    let mut rows: Vec<(Row, Vec<usize>)> = lots.par_iter().zip(&between).filter_map(|((i, lot, swing_from, given), between)| {
+        let (i, given, rate, rise, volts, swing_from) = (*i, *given, &lot.rate, lot.rise, lot.volts, swing_from.clone());
+        let k = &kinds[i].as_ref()?.0;
+        let both: Vec<usize> = [Some(i), partner[i]].into_iter().flatten().collect();
+        // a pass, by its number among those of both halves
+        let pass = |n: usize| lot.halves.iter().flat_map(|h| &h.0.passes).nth(n);
         let mut tones: Vec<Tone> = Vec::new();
         let mut bands = Vec::new();
-        for (band, f) in lines(&rate) {
-            let (way, e) = ways(&lot, f, &antennas, &cables, middle)[0];
+        for (band, f) in lines(rate) {
+            let (mut way, mut e) = ways(lot, f, &antennas, &cables, middle)[0];
+            if let Some((p, (v, _))) = between.get(&band).and_then(|b| Some((pass(b.1)?, b))).filter(|b| b.1.0 > e) {
+                let c = &cavities.list[p.0.cavity].gaps[p.0.gap];
+                (way, e) = (Way::Planes(c.upper, c.lower), *v);
+            }
             tones.push(Tone { f, e: db(e), way });
             bands.push(band);
         }
@@ -755,6 +848,10 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Emissions> {
         // the stretch that does most of it
         let at = match worst.way {
             Way::Out(c) => (cables[c].at, 0),
+            Way::Planes(..) => {
+                let band = tones.iter().zip(&bands).find(|t| t.0.f == worst.f).map(|t| *t.1);
+                band.and_then(|b| pass(between.get(&b)?.1)).map_or((middle, 0), |p| (p.2, 0))
+            }
             way => {
                 let a = antennas.iter().find(|a| a.way == way);
                 let kk = TAU * worst.f / LIGHT * 1e-3;
@@ -833,6 +930,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Emissions> {
         let how = match t.way {
             Way::Track => "straight from its track".to_string(),
             Way::Board => "with the board as the antenna".to_string(),
+            Way::Planes(p, q) => format!("its vias drive the space between the planes on {} and {}, whose edges radiate", board.layers[p].0, board.layers[q].0),
             Way::Cable(c) => format!("its track drives the board against the {}", on_cable(c)),
             Way::Between(c, q) => format!("its track drives a current from the {} to the {}", on_cable(c), on_cable(q)),
             Way::Out(c) => format!("it leaves on the {}, which has no shield", on_cable(c)),
@@ -846,7 +944,8 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Emissions> {
             _ => true,
         };
         let guess = if r.rate.sure { "" } else { ", a guess" };
-        let help = remedy(r, ask.class, &cables).map_or(String::new(), |h| format!("; {h}"));
+        let same = |p: usize, q: usize| cavities.gap(p, q).is_some_and(|g| g.one_net());
+        let help = remedy(r, ask.class, &cables, same).map_or(String::new(), |h| format!("; {h}"));
         spots.push(Spot { at: r.at.0, layer: if matches!(t.way, Way::Out(_)) { None } else { Some(r.at.1) }, text: format!("{} ({speed}{guess}): {:.0} dB over the limit at {}: {how}{help}", title(r), r.over.max(1.0), hertz(t.f)), hot: r.rate.sure && certain && r.over > 6.0, grade: 10f64.powf(r.over / 20.0), sure: r.rate.sure && certain });
     }
     if loud > LISTED {
@@ -873,6 +972,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Emissions> {
     let way = |w: Way| match w {
         Way::Track => json!({"by": "track"}),
         Way::Board => json!({"by": "board"}),
+        Way::Planes(p, q) => json!({"by": "space between planes", "planes": [board.layers[p].0, board.layers[q].0]}),
         Way::Cable(c) => json!({"by": "cable", "cable": cables[c].part}),
         Way::Between(c, q) => json!({"by": "two cables", "cable": cables[c].part, "against": cables[q].part}),
         Way::Out(c) => json!({"by": "its own wire in a cable", "cable": cables[c].part}),
@@ -908,7 +1008,7 @@ fn check_on(b: &BoardNets, ask: &Ask, prog: Progress) -> Result<Emissions> {
             {"name": "Weak spots", "value": spots.len(), "unit": ""},
         ],
         "warnings": warnings,
-        "note": "An estimate for finding what to look at, not a test: the cable lies and is as long as is worst, and the board has no housing. From 30 MHz to 1 GHz, at 3 m, against the stricter of FCC part 15 and CISPR 32. Noise of the supplies and of the chips themselves is not in it.",
+        "note": "An estimate for finding what to look at, not a test: the cable lies and is as long as is worst, and the board has no housing. From 30 MHz to 1 GHz, at 3 m, against the stricter of FCC part 15 and CISPR 32. Signals between planes count by their vias, which drive the space between the planes. Noise of the supplies and of the chips themselves is not in it.",
     });
 
     let res = (board.size[0].max(board.size[1]) / LONGER).max(0.02);
@@ -929,7 +1029,7 @@ fn is_plug(cables: &[Cable], part: &str) -> bool {
 }
 
 /// A change that would bring a net under the limit.
-fn remedy(r: &Row, class: Class, cables: &[Cable]) -> Option<String> {
+fn remedy(r: &Row, class: Class, cables: &[Cable], same: impl Fn(usize, usize) -> bool) -> Option<String> {
     // edges as slow as every one of its lines asks for, as long as the signal bears it
     let need = r.tones.iter().map(|t| (t, t.e - limit(class, t.f))).filter(|t| t.1 > 0.0).map(|(t, over)| 1.0 / (PI * t.f * edge(r.rise * 1e-9, t.f) * 10f64.powf(-over / 20.0))).fold(0.0, f64::max) * 1e9;
     if need > r.rise && need <= if r.rate.clock { 200.0 } else { 300.0 } / r.rate.mega {
@@ -937,7 +1037,9 @@ fn remedy(r: &Row, class: Class, cables: &[Cable]) -> Option<String> {
     }
     match r.worst.way {
         Way::Out(c) | Way::Onto(_, c) => Some(format!("a shielded cable at {}, or a filter right at the connector", cables[c].part)),
-        Way::Cable(_) | Way::Between(..) | Way::Board if r.open > 0.0 => Some("run it between two ground layers, or along the ground's middle and away from the connector".into()),
+        Way::Cable(_) | Way::Between(..) | Way::Board if r.open > 0.0 => Some("run it between two ground layers, with ground vias around each place where it changes layers, or along the ground's middle and away from the connector".into()),
+        Way::Planes(p, q) if same(p, q) => Some("several ground vias close around each place where it changes layers (a single one may only shift the resonance), or no change of layer".into()),
+        Way::Planes(..) => Some("a small capacitor between the two planes right beside each place where it changes layers, or no change of layer".into()),
         Way::Track => Some("run it on a layer between ground layers, or closer to its ground".into()),
         _ => None,
     }
@@ -1073,7 +1175,7 @@ mod tests {
         let s = Section { half: 20.0, bands: vec![(0.035, 1.0), (1.5, 4.4), (0.035, 1.0), (18.0, 1.0)], bars: vec![Bar { x0: -20.0, x1: 20.0, band: 0, line: 0 }, Bar { x0: -1.0, x1: 1.0, band: 2, line: 1 }], coat: vec![(2, true)], mask: (0.0, 1.0) };
         let l = s.solve(super::super::signals::FINE);
         let elements = (0..12).map(|i| Element { at: [22.5 + 5.0 * i as f64, y], dr: [5.0, 0.0], s: 2.5 + 5.0 * i as f64, open: l.open[0], l: l.l[0][0], layer: 0 }).collect();
-        Net { elements, fills: vec![], z: l.z0(0), slow: l.delay(0) * 1e-3, long: 60.0, source: 50.0, load: Some(0.0), out: vec![] }
+        Net { elements, fills: vec![], z: l.z0(0), slow: l.delay(0) * 1e-3, long: 60.0, source: 50.0, load: Some(0.0), out: vec![], passes: vec![] }
     }
     fn cable(length: f64) -> Cable {
         Cable { part: "J1".into(), what: "wires", attached: true, length, shielded: true, ferrite: 0.0, wires: 1, at: [100.0, 20.0], lo: [98.0, 15.0], hi: [100.0, 25.0], given: [false; 4] }
@@ -1088,7 +1190,7 @@ mod tests {
             antennas.push(Antenna { way: Way::Cable(0), ..end });
         }
         let rate = Rate { mega: f * 1e-6, clock: true, rise: None, volts: None, sure: true, why: String::new() };
-        let lot = Lot { halves: vec![(net, 1.0)], rate: &rate, rise: 1e-9, volts: PI / 2.0, onto: vec![] };
+        let lot = Lot { halves: vec![(net, 1.0)], rate, rise: 1e-9, volts: PI / 2.0, onto: vec![] };
         let w = ways(&lot, f, &antennas, &cables, [50.0, 20.0]);
         db(w[0].1)
     }

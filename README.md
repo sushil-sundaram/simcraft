@@ -62,7 +62,7 @@ current jumps: the impedance over frequency at its pins, from the capacitors as 
 voltage, resistance, inductance), the way to them through the board's copper, and what feeds the supply. All of that is
 estimated from the board and can be typed over; weak spots come with the capacitor that would mend them.
 `pcb_emissions` / **SOLVE ▸ PCB ▸ EMI** estimates the radio noise of the board against the legal limits (FCC, CISPR 32), signal by
-signal: how much each one radiates by itself, by driving the board against a cable, or because it leaves on one. How
+signal: how much each one radiates by itself, by driving the board against a cable or the space between its planes, or because it leaves on a cable. How
 often signals switch, their edges and which cables hang on the board is filled in from parts, names and connectors and
 can be typed over; weak spots come with what would help. An estimate for finding trouble early, not a test.
 `pcb_dc` solves the DC current in one net between two pads: resistance, IR drop, Joule power, peak
@@ -199,6 +199,7 @@ density, permanent magnet, velocity inlet, pressure outlet.
 | KiCad supply noise check: peak of 100 µF against 100 nF on that supply | 0.67 Ω at 10.0 MHz | 0.70 Ω at 10.2 MHz (circuit by hand) |
 | KiCad emissions check: track 60 mm long, 1.5 mm over a board of 100 × 40 mm with a cable of 0.3 m, at the cable's resonances | 71.6 / 79.9 dBµV/m | 68.5 / 80.3 dBµV/m (broadband field solver, 335 / 715 MHz) |
 | KiCad emissions check: voltage between board and cable for 1 V on a track of 50 mm | 11.8 mV | 9.7 mV (Shim and Hubing 2005) |
+| KiCad emissions check: 1 mA through two planes of 120 × 80 mm, 1.5 mm apart, at 400 / 700 / 1000 MHz | 36.0 / 50.3 / 54.2 dBµV/m | 36.4 / 50.9 / 55.9 dBµV/m (broadband field solver) |
 | Short dipole far field (FDTD + NTFF): directivity, radiated/input | 1.516, 96.1 % (41 cells/λ) → 99.8 % (82) | 1.5, 100 % |
 | KiCad board, copper plane in-plane conduction | 0.034817 W | 0.034861 W (Σkt) |
 | KiCad board, through-plane with 40 thermal vias | 3.0395 W | 3.0333 W (series ∥ via copper) |
