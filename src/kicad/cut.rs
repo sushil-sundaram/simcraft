@@ -251,6 +251,11 @@ impl Wiring {
         Wiring { names, pieces, quiet, zones, lines, edges }
     }
 
+    /// The ground or supply whose fill covers a place.
+    pub fn quiet_at(&self, layer: usize, p: P2) -> Option<usize> {
+        self.zones[layer].iter().find(|z| self.quiet[z.net] && z.holds(p)).map(|z| z.net)
+    }
+
     /// Copper of a layer along the cut through `p`, across the direction `t`, out to `half` on both sides.
     pub fn spans(&self, layer: usize, p: P2, t: P2, half: f64) -> Vec<Span> {
         let n = [-t[1], t[0]];

@@ -107,6 +107,7 @@ impl Sx {
 
 pub mod bend;
 mod caps;
+mod cavity;
 mod channel;
 pub mod checkup;
 mod copper;

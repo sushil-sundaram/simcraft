@@ -560,6 +560,11 @@ To say that a net does not switch, enter 0. To say that a grey one does, click i
 How a signal gets out:
 - **Its track drives the board against a cable**, or one cable against another. It depends on how much of the track's field
   reaches past the ground under it. Between two ground layers that is almost nothing.
+- **Its vias drive the space between two planes**. A signal on an inner layer is not silent: where a via carries it
+  through the planes, its current comes back between them, and the edges of the board radiate, most at the resonances of
+  the board's size (some hundred MHz). Several ground vias close around the signal's via keep it in. A single one
+  may only shift the resonance and can even make it louder. Between a ground and a supply a small capacitor there helps.
+  Extra ground vias help only near the places where signals change layers.
 - **It leaves on a cable** without a shield, or it couples onto a neighbour that does.
 - **Straight from the track**, or **with the board as the antenna**, which counts at high frequencies.
 
@@ -569,6 +574,11 @@ What it rests on:
 - A source of 30 Ω, 5 pF for each input, and tracks without losses. The two halves of a pair differ by 5 %.
 - All connectors' shields are taken as well joined to the board's ground. A bad joint makes them far worse.
 - Data is taken as random and as an average reading; a test receiver can read a few dB more.
+- The space between planes is computed on a grid of the planes as they are filled, with the ground vias, and the
+  capacitors between supply and ground, that are on the board. A layer counts as a plane when ground and supplies fill half
+  of it. The chips' own capacitance is left out, and so is what these planes drive into a cable.
+  Its resonances are sharp, and they shift by some percent with the laminate and with every via. A clock whose lines
+  just miss one on the map can hit it on the real board, so do not count on a small margin there.
 - **Not covered**: noise from the supplies and from the chips themselves, slits in the ground under a track, housings and
   filters, and everything above 1 GHz.
 - "Fix" is said only for a rate that is known and more than 6 dB over the limit, and never because of a cable
@@ -576,8 +586,13 @@ What it rests on:
 
 Against SimCraft's own broadband field solver (`src/kicad/emissions.rs`), for a track on a board with and without a
 cable: within 3.5 dB where the cable resonates, and above it in between. A published case (Shim and Hubing 2005) comes
-out 1.7 dB higher. It has not been compared with a measured board yet, so take it as a guide to what matters and
-not as a test result.
+out 1.7 dB higher. The space between planes comes out within 3.5 dB of the field solver from
+400 MHz to 1 GHz, with one or four vias that join the planes too, but for the flanks of a resonance: that lies up to 2.5 % apart.
+
+One measured board has been rebuilt from its figures: five 25 MHz clocks on an inner layer (Texas Instruments SNAA416A,
+variant 3). With edges of 1 ns, which is a guess, SimCraft gives 31 dBµV/m at 725 MHz where 39 was measured, and 28 to 34 at the
+other lines from 675 MHz up where 23 to 27 were measured. Its loudest line is 49 at 575 MHz, some 10 dB above the
+loudest one measured. So expect errors of 10 dB and more: take it as a guide to what matters and not as a test result.
 
 MCP: `pcb_emissions` (the check; `nets`, `cables`, `class` … replace estimates and are kept in the project) and
 `pcb_emissions_map` (a picture of one layer, or with `net` the spectrum of one signal).
